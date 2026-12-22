@@ -46,6 +46,29 @@ class ExchangeAdapter(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def fetch_funding_rate_history(
+        self,
+        *,
+        symbol: str,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 100,
+        funding_interval_hours: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """拉取历史已结算资金费率 (SETTLED)，严格限定在请求时间区间内，绝不混入当前观察快照。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def fetch_current_funding_snapshot(
+        self,
+        *,
+        symbol: str,
+        funding_interval_hours: int | None = None,
+    ) -> dict[str, Any]:
+        """拉取当前指示性资金费率观察快照 (INDICATIVE)。"""
+        raise NotImplementedError
+
+    @abstractmethod
     def fetch_funding_rate(
         self,
         *,
@@ -55,7 +78,7 @@ class ExchangeAdapter(ABC):
         end_time: datetime | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """拉取 USDT 本位永续合约资金费率（区分 PREDICTED 与 SETTLED）。"""
+        """兼容接口：传入历史区间时不得混入当前实时观察快照。"""
         raise NotImplementedError
 
     @abstractmethod
