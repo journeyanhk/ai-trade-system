@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.orm import Session
 
 from core.config_schema import BundleConfig, load_and_validate_config_dir
@@ -70,11 +70,11 @@ class ConfigService:
         db: Session,
         *,
         config_dir: Path,
-        approved_by: str,
+        approved_by: str = "SYSTEM_BOOTSTRAP",
         trace: TraceContext,
         scope: str = "GLOBAL",
     ) -> tuple[ConfigSnapshot, bool]:
-        """仅当数据库尚未初始化过任何配置快照时从 YAML 初始化；已初始化库缺少 ACTIVE 时严禁自动激活 YAML。"""
+        """仅当数据库尚未初始化过任何配置快照时从 YAML 初始化；明确标记 SYSTEM_BOOTSTRAP，不伪装人工审批。"""
         existing = ConfigService.get_active_snapshot(db, scope=scope)
         if existing is not None:
             return existing, False
@@ -92,6 +92,7 @@ class ConfigService:
         )
 
         now = utc_now()
+        bootstrap_identity = "SYSTEM_BOOTSTRAP"
         snapshot = ConfigSnapshot(
             config_version_id=new_id("cfg"),
             scope=scope,
@@ -99,8 +100,8 @@ class ConfigService:
             config_hash=bundle.compute_hash(),
             payload_json=bundle.model_dump(mode="json"),
             status="ACTIVE",
-            change_reason="首次系统初始化默认配置基线 (V2.2)",
-            approved_by=approved_by,
+            change_reason="首次系统初始化默认配置基线 (SYSTEM_BOOTSTRAP)",
+            approved_by=bootstrap_identity,
             approved_at=now,
             effective_at=now,
             created_at=now,
@@ -115,7 +116,7 @@ class ConfigService:
                 pool_type="CORE_POOL",
                 symbols_json=core_symbols,
                 effective_at=now,
-                approved_by=approved_by,
+                approved_by=bootstrap_identity,
                 created_at=now,
             )
         )
@@ -129,13 +130,17 @@ class ConfigService:
         AuditService.append(
             db,
             event_type="CONFIG_BOOTSTRAP",
-            actor_role=ActorRole.HUMAN_ADMIN.value,
-            actor_id=approved_by,
+            actor_role=ActorRole.SYSTEM_CORE.value,
+            actor_id=bootstrap_identity,
             action="INIT_CONFIG_SNAPSHOT",
             resource_type="config_snapshot",
             resource_id=snapshot.config_version_id,
             trace=cfg_trace,
-            detail={"version_num": 1, "config_hash": snapshot.config_hash, "bootstrap_only": True},
+            detail={
+                "version_num": 1,
+                "config_hash": snapshot.config_hash,
+                "approval_type": "SYSTEM_BOOTSTRAP",
+            },
         )
         return snapshot, True
 
@@ -151,14 +156,20 @@ class ConfigService:
         trace: TraceContext,
         scope: str = "GLOBAL",
     ) -> ConfigSnapshot:
-        """经人工审批后在同一事务中原子发布新配置快照并记录审批与审计日志。"""
+        """经人工审批后完整重校验配置，并在同一事务中原子发布新配置快照。"""
         PermissionGuard.assert_can_approve_config_or_risk(
             actor_role, is_human_approved=is_human_approved
         )
+        # 发布前完整重新校验（防止构造后被外部修改属性绕过 Pydantic 校验）
+        validated_bundle = BundleConfig.model_validate(bundle.model_dump(mode="json"))
         PermissionGuard.assert_paper_only(
-            bundle.rules.system.trading_mode,
-            bundle.rules.system.allow_live_trading,
+            validated_bundle.rules.system.trading_mode,
+            validated_bundle.rules.system.allow_live_trading,
         )
+
+        # PostgreSQL 事务级咨询锁，串行化同一 scope 的版本分配与 ACTIVE 切换
+        if db.bind and db.bind.dialect.name != "sqlite":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:sc))"), {"sc": f"cfg:{scope}"})
 
         latest_stmt = (
             select(ConfigSnapshot)
@@ -190,11 +201,11 @@ class ConfigService:
             config_version_id=new_id("cfg"),
             scope=scope,
             version_num=next_ver,
-            config_hash=bundle.compute_hash(),
-            payload_json=bundle.model_dump(mode="json"),
+            config_hash=validated_bundle.compute_hash(),
+            payload_json=validated_bundle.model_dump(mode="json"),
             status="ACTIVE",
             change_reason=change_reason,
-            approved_by=actor_id,
+            approved_by=f"HUMAN_APPROVED:{actor_id}",
             approved_at=now,
             effective_at=now,
             created_at=now,
@@ -207,7 +218,11 @@ class ConfigService:
                 target_id=new_snap.config_version_id,
                 requested_by=actor_id,
                 reason=change_reason,
-                payload_json={"version_num": next_ver, "config_hash": new_snap.config_hash},
+                payload_json={
+                    "version_num": next_ver,
+                    "config_hash": new_snap.config_hash,
+                    "approval_type": "HUMAN_APPROVED",
+                },
                 status="APPROVED",
                 reviewed_by=actor_id,
                 reviewed_at=now,
@@ -230,7 +245,12 @@ class ConfigService:
                 event_id=new_id("evt"),
                 config_version_id=new_snap.config_version_id,
             ),
-            detail={"version_num": next_ver, "config_hash": new_snap.config_hash, "reason": change_reason},
+            detail={
+                "version_num": next_ver,
+                "config_hash": new_snap.config_hash,
+                "approval_type": "HUMAN_APPROVED",
+                "reason": change_reason,
+            },
         )
         return new_snap
 

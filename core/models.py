@@ -30,6 +30,7 @@ RATIO_TYPE = Numeric(10, 6)
 class ConfigSnapshot(Base):
     __tablename__ = "config_snapshots"
     __table_args__ = (
+        UniqueConstraint("scope", "version_num", name="uq_config_scope_version"),
         Index(
             "uq_config_active_per_scope",
             "scope",
@@ -41,7 +42,7 @@ class ConfigSnapshot(Base):
 
     config_version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     scope: Mapped[str] = mapped_column(String(32), nullable=False, default="GLOBAL")
-    version_num: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    version_num: Mapped[int] = mapped_column(Integer, nullable=False)
     config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
