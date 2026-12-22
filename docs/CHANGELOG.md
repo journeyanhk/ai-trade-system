@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.1-patch2] - 2026-12-22 (PHASE 2.1 FINAL REVIEW PATCH)
+- `R2-P0-01`：支持同版本跨批反序写入保留最早 `received_time` 证据；三类模型统一重算并校验 `content_hash` 与 `revision_id`。
+- `R2-P0-02`：所有正式读取入口统一 `_authorize_formal_data_access` 边界；支持 `freeze_resource_registry` 与冲突重绑定拒绝；`Sealed Holdout` 原始数据默认关闭。
+- `P1-A/P1-B/P1-C`：`dataset_version_id` 非空抛 `NotImplementedError`；微秒非零周期对齐拒绝；`P1-C` 登记至 PHASE 2.3 验收要求；本地 `87 passed`（93% 覆盖率）。
+
 ## [0.2.1-patch1] - 2026-12-22 (PHASE 2.1 审查整改)
 - `CI`：工作流重命名为 `AI Trade System CI`，增加 `feature/**` 触发。
 - `P0-01`：区分 `OBSERVED_AS_OF`（同时约束 `available_time` 与 `received_time`）与 `MARKET_AS_OF`（`source_publish_time` 校验与未验证终值过滤）。

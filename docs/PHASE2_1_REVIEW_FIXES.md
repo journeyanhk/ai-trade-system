@@ -29,3 +29,14 @@
 
 ## 3. 明确延期与未完成限制
 - 完整历史回补与交易所采集：留 **PHASE 2.2 / 2.3**；多周期合成：留 **PHASE 2.4**；完整资金费与盘口：留 **PHASE 2.5**；数据质量监控：留 **PHASE 2.6**；完整冻结 `dataset_version_id` 与回放复现声明：留 **PHASE 2.7**。当前未完成冻结快照前，不宣称具备完整回测复现能力。
+
+---
+
+## PHASE 2.1 FINAL REVIEW PATCH（基线 `d407b8c`）
+
+| 编号 | 问题描述 | 修改方式 | 涉及文件 | Commit ID |
+| :--- | :--- | :--- | :--- | :--- |
+| **R2-P0-01 (A/B)** | 同版本跨批反序丢失最早 `received_time`；派生字段未校验 | 若新记录 `received_time < first_rx` 且非未验证终值，追加更早观察证据并按 `received_time ASC` 选取；统一重算并严格校验 `content_hash` / `revision_id` | `data/contracts.py`, `data/storage/duckdb_store.py`, `tests/test_phase2_1_pit_contracts.py` | `f5ec873` |
+| **R2-P0-02 (A/B/C)** | 监控接口缺区域检查；注册表可变；封存未默认关闭 | 提取统一 `_authorize_formal_data_access` 覆盖全部正式读取入口；增加 `freeze_resource_registry` 与冲突重绑定拒绝；`Sealed Holdout` 原始数据默认关闭 | `data/storage/duckdb_store.py`, `tests/test_phase2_1_pit_contracts.py` | `5b538e3` |
+| **P1-A / P1-B** | `dataset_version_id` 仅回传；微秒非零截断 | `dataset_version_id` 非空抛 `NotImplementedError`；周期对齐要求 `open_time.microsecond == 0` | `data/contracts.py`, `data/storage/duckdb_store.py`, `tests/test_phase2_1_pit_contracts.py` | `2db9a99` |
+| **P1-C** | 历史指纹增量优化与并发协调 | 登记至 `DEVELOPMENT_PLAN.md` PHASE 2.3 验收要求 | `docs/DEVELOPMENT_PLAN.md` | 本次文档提交 |

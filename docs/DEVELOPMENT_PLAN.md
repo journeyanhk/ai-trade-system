@@ -5,6 +5,7 @@
    - **PHASE 2.1**：数据契约及 Point-in-Time（`data/contracts.py`、`query_latest` vs `query_point_in_time`、整型 `data_version_num` 排序、`TD-01` 落地）—— **已完成**
    - **PHASE 2.2**：交易所公开行情适配器（`ExchangeAdapter`、`BinancePublicAdapter`）
    - **PHASE 2.3**：历史行情下载与增量补齐（不可变批次、断点续传、禁止静默填补）
+     - **前置验收要求（P1-C）**：历史指纹增量读取优化（避免每次追加扫描全部历史文件）、同分区写入并发协调、大规模重复批次幂等验证、中断恢复及批次发布完整性。
    - **PHASE 2.4**：多周期 K 线生成（仅聚合已完成 K 线，`available_time = max(component available/received_time)`）
    - **PHASE 2.5**：永续合约及资金费用数据（Funding Rate 事前/事后区分、OI、Mark Price、Spread）
    - **PHASE 2.6**：数据质量及异常监控（缺失、重复、迟到、修订、5 倍异常价差、`TD-05` 同步）
