@@ -1,11 +1,26 @@
-# HANDOVER.md — 阶段交接文档 (PHASE 1 -> PHASE 2)
+# HANDOVER.md — PHASE 1 最终验收交接文档
 
-- **当前阶段**：PHASE 1（项目规则与基础设施）已完成并验证通过。
-- **关键入口**：
-  - CLI：`.venv/bin/python cli.py {bootstrap|status|verify-audit|serve}`
-  - Web 状态页：启动 `serve` 后访问 `http://127.0.0.1:8000/ui` 或 `/health`
-  - 自动化测试：`.venv/bin/pytest`
-- **已知技术债务**：
-  1. 本机未安装 Docker 与 PostgreSQL 服务，当前本地测试在持久化 SQLite 后端上完成；部署至云端/本地 Docker 后需在 PostgreSQL 16 上执行一次 `alembic upgrade head` 与 `pytest` 回归。
-  2. `Dockerfile` 与 `docker-compose.yml` 已按 4 vCPU / 8GB RAM 规范编写，待宿主机具备 Docker 环境后执行 `docker compose up -d` 实测。
-- **下一阶段建议**：获得批准后进入 PHASE 2（数据中心），实现 `ExchangeAdapter`、Binance 现货/永续公开行情采集、缺口检测与 Parquet/DuckDB 历史复现。
+## 1. 最终验收基线
+- **审查分支**：`fix/phase1-review`
+- **最终审查 Commit ID**：`59bcd61f0f8f8931926cf982c12a27d6eef195d2`
+- **GitHub Actions Run ID**：`51044036770`（`unit-and-sqlite-tests` / `postgres-16-integration` / `docker-compose-verification` 全部 `SUCCESS`）
+- **独立审查结论**：`APPROVED WITH NON-BLOCKING COMMENTS`（PHASE 1 正式验收通过）
+- **待负责人合并动作**：
+  1. 创建并审批合并 PR（`main <- fix/phase1-review`）
+  2. 同步最新 `main`，记录 Merge Commit ID
+  3. 经授权后建立稳定标签 `v0.1.0` 与 Release `AI Trade System v0.1.0 Infrastructure Foundation`
+  4. 后续 PHASE 2 必须基于验收合并后的 `main` 切出 `feature/phase2-data-center` 分支，不得继续在 `fix/phase1-review` 开发
+
+## 2. 已确认的后续技术债务（TD-01 ~ TD-09）
+- **TD-01**：Point-in-Time 市场数据查询（PHASE 2 首批强制任务）。
+- **TD-02**：空月份 AI 预算并发预占保护（PHASE 3 首次接入任何付费 AI 模型前完成）。
+- **TD-03**：封存数据访问的强制审计持久化（研究数据权限正式开放前完成）。
+- **TD-04**：扩充多版本配置、非零预算及复杂业务状态备份恢复测试。
+- **TD-05**：新增重要业务表后，同步更新数据库初始化完整性判断（`_is_truly_empty_database`）。
+- **TD-06**：后续建立定期全量审计检查及检查结果持久化机制。
+- **TD-07**：`main` 分支保护和必需 CI 检查。
+- **TD-08**：数据库连接及其他敏感参数在错误信息和日志中统一脱敏。
+- **TD-09**：正式服务器长期运行前，完善恢复文件完整性验证与恢复后状态核对。
+
+## 3. 永久有效的项目限制
+- 强制 `Paper Only`，不实现真实交易执行器，不申请真实交易密钥，不接触真实资金，不擅自购买付费服务，不自动提高风险限额，不自动批准策略运行，不伪造任何测试/行情/研究结果，严格保持 V2.2 架构与风险基线。

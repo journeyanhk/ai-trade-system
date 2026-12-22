@@ -1,9 +1,23 @@
 # CHANGELOG.md — 变更日志
 
+## [0.1.3] - 2026-12-22 (PHASE 1.2 FINAL PATCH)
+- **R3-01**：移除已初始化系统对本地 YAML 的强制依赖；`bootstrap_system` 仅在全 10 张核心表均为空时才读取 YAML，正常重启完全以数据库 `ACTIVE` 快照为准。
+- **R3-02**：彻底删除 `backup_db.sh` / `restore_db.sh` 自动搜索 PostgreSQL 容器逻辑，强制显式指定模式与完整容器参数。
+- **R3-03**：取消 `DROP SCHEMA public CASCADE`，PG 集成测试改为动态创建并清理隔离临时空库 `aitradersys_tmp_test_<hex>`，CI 缺变量/不安全条件/全量 `SKIPPED` 直接失败。
+
+## [0.1.2] - 2026-12-22 (PHASE 1.2 二次审查最终整改)
+- **R2-P0-01**：新增 `system_bootstrap_state` 与 `BootstrapPhase` 四态机，禁止已初始化库缺状态时自动重建，区分 `risk_reduction_permitted` 与 `risk_reduction_available`。
+- **R2-P0-02**：新增 `pg_test_guard` 防止测试误清理正式数据库，CI 缺 PG 变量直接失败。
+- **R2-P0-03**：配置发布前完整重校验、`(scope, version_num)` 组合唯一、PG 并发咨询锁、明确 `SYSTEM_BOOTSTRAP` 与 `HUMAN_APPROVED` 身份。
+- **R2-P0-04 & R2-P1-05**：生成 `requirements-runtime.lock` / `requirements-dev.lock`；CI 补全真实容器重启/数据卷重建、PG16 备份恢复演练与原始 `a8d8de4e9b06` 老库升级兼容测试。
+- **R2-P1-03 & R2-P1-04**：拒绝访问审计采用独立短事务持久化；明确区分 `audit_tail_valid` 与 `audit_full_last_status`。
+
+## [0.1.1] - 2026-12-22 (PHASE 1.1 审查整改)
+- **P0-01**：新增 `OperationalReadinessService`，移除硬编码 `allow_new_risk=True`，Kill Switch 缺失视为阻断。
+- **P0-02**：新增数据库级部分唯一索引 `uq_config_active_per_scope`、并发审批锁、哈希校验与已初始化无 `ACTIVE` 保护。
+- **P0-03**：补全 V2.2 全部风险硬上限、跨字段约束与超精度拒绝。
+- **P0-04**：新增不回退 SQLite 的 PostgreSQL 16 集成测试与 GitHub Actions CI（PG16 + Docker Compose）。
+- **P1-01~P1-07 & P2-01~P2-05**：完善 AI 预算预占结算、月度增量分区 Parquet、审计链并发锁、生产凭据校验、只读/初始化分离、ValidationRunner vs AI Verifier 隔离、备份恢复脚本、依赖分离、可配置 Compose 与覆盖率报告。
+
 ## [0.1.0] - 2026-12-22 (PHASE 1)
-- 初始化项目目录结构、`AGENTS.md`、`pyproject.toml`、`requirements.lock` 与 `config/*.yaml`。
-- 实现 `core/`（精度、时间、Paper Only 守卫、配置快照/回滚、防篡改审计、数据库与启动降级）。
-- 实现 Alembic 初始迁移 `a8d8de4e9b06_initial_v22_schema.py`（20 张 V2.2 核心表）。
-- 实现 A/B/C 隔离账户、Kill Switch 持久化、AI 预算账本、策略生命周期枚举与 DuckDB/Parquet 存储验证。
-- 实现 FastAPI 状态服务（`/health`, `/status`, `/accounts`, `/config/*`, `/risk/kill-switch`, `/audit`, `/ui`）与 CLI 工具。
-- 编写 `Dockerfile`、`docker-compose.yml`、备份恢复脚本与 14 份开发文档。
+- 初始化 V2.2 基础设施、Alembic 初始迁移、核心模型、测试与文档。

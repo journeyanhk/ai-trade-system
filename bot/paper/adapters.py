@@ -37,7 +37,8 @@ class PaperExecutionAdapter(ExecutionAdapter):
 
     def submit_order(self, intent: PaperOrderIntent) -> dict:
         return {
-            "status": "PHASE1_STUB_ACCEPTED",
+            "status": "EXECUTION_DISABLED",
+            "reason": "PHASE 1.1 尚未启用交易执行系统",
             "mode": self.mode,
             "account_id": intent.account_id,
             "symbol": intent.symbol,
@@ -52,7 +53,8 @@ class HistoricalReplayAdapter(ExecutionAdapter):
 
     def submit_order(self, intent: PaperOrderIntent) -> dict:
         return {
-            "status": "PHASE1_REPLAY_STUB",
+            "status": "NOT_IMPLEMENTED",
+            "reason": "历史回放执行引擎将在 PHASE 6 实现",
             "mode": self.mode,
             "symbol": intent.symbol,
         }

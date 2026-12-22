@@ -192,7 +192,23 @@ class RiskLimitsConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_hard_ceilings(self) -> "RiskLimitsConfig":
-        # 硬上限检查（防止错误或超限风控配置）
+        # 1. 正数下限检查（禁止为 0 或负数）
+        positive_fields = [
+            ("default_risk_per_trade_ratio", self.default_risk_per_trade_ratio),
+            ("max_risk_per_trade_ratio", self.max_risk_per_trade_ratio),
+            ("max_total_planned_risk_ratio", self.max_total_planned_risk_ratio),
+            ("daily_loss_reduce_ratio", self.daily_loss_reduce_ratio),
+            ("drawdown_reduce_ratio", self.drawdown_reduce_ratio),
+            ("max_single_symbol_exposure_ratio", self.max_single_symbol_exposure_ratio),
+            ("max_single_strategy_exposure_ratio", self.max_single_strategy_exposure_ratio),
+            ("max_total_exposure_ratio", self.max_total_exposure_ratio),
+            ("max_correlated_group_exposure_ratio", self.max_correlated_group_exposure_ratio),
+        ]
+        for fname, val in positive_fields:
+            if val <= Decimal("0"):
+                raise ConfigValidationError(f"风控参数 '{fname}' 必须大于 0，当前为 {val}")
+
+        # 2. 单笔与组合计划风险硬上限
         if self.default_risk_per_trade_ratio > self.max_risk_per_trade_ratio:
             raise ConfigValidationError("默认单笔风险不得高于单笔硬上限")
         if self.max_risk_per_trade_ratio > Decimal("0.005"):
@@ -203,6 +219,36 @@ class RiskLimitsConfig(BaseModel):
             raise ConfigValidationError(
                 f"超限风险配置拒绝：max_total_planned_risk_ratio={self.max_total_planned_risk_ratio} 超过 0.01"
             )
+        if self.max_total_planned_risk_ratio < self.max_risk_per_trade_ratio:
+            raise ConfigValidationError("组合总计划风险上限不得小于单笔最大计划风险")
+
+        # 3. 多维度敞口硬上限与跨字段约束
+        if self.max_single_symbol_exposure_ratio > Decimal("0.20"):
+            raise ConfigValidationError(
+                f"超限风险配置拒绝：max_single_symbol_exposure_ratio={self.max_single_symbol_exposure_ratio} 超过硬上限 0.20"
+            )
+        if self.max_single_strategy_exposure_ratio > Decimal("0.15"):
+            raise ConfigValidationError(
+                f"超限风险配置拒绝：max_single_strategy_exposure_ratio={self.max_single_strategy_exposure_ratio} 超过硬上限 0.15"
+            )
+        if self.max_total_exposure_ratio > Decimal("0.50"):
+            raise ConfigValidationError(
+                f"超限风险配置拒绝：max_total_exposure_ratio={self.max_total_exposure_ratio} 超过硬上限 0.50"
+            )
+        if self.max_correlated_group_exposure_ratio > Decimal("0.30"):
+            raise ConfigValidationError(
+                f"超限风险配置拒绝：max_correlated_group_exposure_ratio={self.max_correlated_group_exposure_ratio} 超过硬上限 0.30"
+            )
+        if self.max_single_strategy_exposure_ratio > self.max_total_exposure_ratio:
+            raise ConfigValidationError("单策略最大敞口不得超过组合总敞口")
+        if self.max_single_symbol_exposure_ratio > self.max_total_exposure_ratio:
+            raise ConfigValidationError("单标的最大敞口不得超过组合总敞口")
+        if self.max_correlated_group_exposure_ratio > self.max_total_exposure_ratio:
+            raise ConfigValidationError("高相关组最大敞口不得超过组合总敞口")
+        if self.max_single_symbol_exposure_ratio > self.max_correlated_group_exposure_ratio:
+            raise ConfigValidationError("单标的最大敞口不得超过高相关组最大敞口")
+
+        # 4. 单日亏损与历史回撤分级递增约束
         if not (
             self.daily_loss_reduce_ratio
             < self.daily_loss_pause_ratio
@@ -217,6 +263,8 @@ class RiskLimitsConfig(BaseModel):
             <= Decimal("0.10")
         ):
             raise ConfigValidationError("账户回撤分级阈值必须严格递增且全局熔断上限 <= 0.10")
+
+        # 5. 硬禁令
         if not (self.forbid_martingale and self.forbid_loss_averaging_down and self.forbid_ai_risk_increase):
             raise ConfigValidationError("禁止马丁格尔、禁止亏损加倍、禁止AI上调风险必须全为 true")
         return self

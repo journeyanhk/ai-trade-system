@@ -9,12 +9,14 @@ from sqlalchemy import (
     Boolean,
     Date,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,9 +29,20 @@ RATIO_TYPE = Numeric(10, 6)
 
 class ConfigSnapshot(Base):
     __tablename__ = "config_snapshots"
+    __table_args__ = (
+        UniqueConstraint("scope", "version_num", name="uq_config_scope_version"),
+        Index(
+            "uq_config_active_per_scope",
+            "scope",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
+    )
 
     config_version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    version_num: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False, default="GLOBAL")
+    version_num: Mapped[int] = mapped_column(Integer, nullable=False)
     config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
@@ -151,6 +164,15 @@ class RiskEvent(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
 
 
+class AuditChainHead(Base):
+    __tablename__ = "audit_chain_head"
+
+    chain_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="GLOBAL")
+    last_seq_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
@@ -164,7 +186,7 @@ class AuditLog(Base):
     resource_id: Mapped[str] = mapped_column(String(64), nullable=False)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
     correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     strategy_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     config_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -172,6 +194,20 @@ class AuditLog(Base):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     record_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
+class SystemBootstrapState(Base):
+    """持久化系统首次初始化标记，用于区分 FIRST_INITIALIZATION 与 INCOMPLETE_STATE。"""
+
+    __tablename__ = "system_bootstrap_state"
+
+    bootstrap_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="GLOBAL")
+    initialized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    bootstrap_version: Mapped[str] = mapped_column(String(16), nullable=False, default="V2.2")
+    expected_accounts_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    expected_kill_switches_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    initialized_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
 
 
 class SystemHeartbeat(Base):
@@ -183,10 +219,27 @@ class SystemHeartbeat(Base):
     details_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
+class AIBudgetReservation(Base):
+    __tablename__ = "ai_budget_reservations"
+
+    reservation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    billing_month: Mapped[str] = mapped_column(String(7), nullable=False)
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(MONEY_TYPE, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESERVED")  # RESERVED | SETTLED | RELEASED
+    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class AIBudgetUsage(Base):
     __tablename__ = "ai_budget_usage"
 
     usage_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    reservation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ai_budget_reservations.reservation_id"), nullable=True, unique=True
+    )
     billing_month: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM (Asia/Shanghai)
     task_type: Mapped[str] = mapped_column(String(64), nullable=False)
     model_tier: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -1,0 +1,15 @@
+.venv/
+.git/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/storage/*.db
+data/storage/*.duckdb*
+data/parquet/*
+logs/*.log
+logs/*.jsonl
+backups/
+.DS_Store

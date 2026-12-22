@@ -52,9 +52,16 @@ def validate_ratio(
     field_name: str = "ratio",
     min_val: Decimal = Decimal("0"),
     max_val: Decimal = Decimal("1"),
+    max_scale: int = 6,
 ) -> Decimal:
-    """校验小数比例（如 0.25% = 0.0025），禁止百分比数值（如 25）混用。"""
-    d = to_decimal(value, field_name=field_name).quantize(RATIO_QUANT, rounding=ROUND_HALF_UP)
+    """校验小数比例（如 0.25% = 0.0025），拒绝负数、超限、百分比混用及超精度值。"""
+    raw = to_decimal(value, field_name=field_name)
+    exponent = raw.as_tuple().exponent
+    if isinstance(exponent, int) and -exponent > max_scale:
+        raise PrecisionError(
+            f"比例字段 '{field_name}'={raw} 小数位数超出最大精度 {max_scale} 位"
+        )
+    d = raw.quantize(RATIO_QUANT, rounding=ROUND_HALF_UP)
     if d < min_val or d > max_val:
         raise PrecisionError(
             f"比例字段 '{field_name}'={d} 超出允许范围 [{min_val}, {max_val}]（必须使用小数比例，如 0.0025 表示 0.25%）"

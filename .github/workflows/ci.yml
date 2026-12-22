@@ -1,0 +1,238 @@
+name: PHASE 1.2 CI (SQLite + PG16 + Legacy Upgrade + Backup/Restore + Docker Compose)
+
+on:
+  push:
+    branches: ["main", "fix/phase1-review"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  unit-and-sqlite-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements-runtime.lock -r requirements-dev.lock
+      - name: Run SQLite & unit tests with JUnit and coverage
+        run: |
+          mkdir -p reports
+          pytest --ignore=tests/test_postgres_integration.py \
+            --junitxml=reports/junit-sqlite.xml \
+            --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api \
+            --cov-report=term-missing --cov-report=xml:reports/coverage.xml
+      - name: Run minimal closed-loop CLI verification
+        run: |
+          alembic upgrade head
+          python cli.py bootstrap
+          python cli.py readiness
+          python cli.py status
+          python cli.py verify-audit
+      - name: Upload SQLite test & coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-test-reports
+          path: |
+            reports/junit-sqlite.xml
+            reports/coverage.xml
+
+  postgres-16-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: aitradersys_test
+          POSTGRES_USER: aitrader
+          POSTGRES_PASSWORD: ci_pg_strong_password_2026
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Setup matching postgres:16-alpine client tools and locked Python dependencies
+        run: |
+          mkdir -p /tmp/pg16bin
+          cat <<'EOF' > /tmp/pg16bin/pg_dump
+          #!/usr/bin/env bash
+          exec docker run --rm --network host -e PGPASSWORD="${PGPASSWORD:-}" postgres:16-alpine pg_dump "$@"
+          EOF
+          cat <<'EOF' > /tmp/pg16bin/psql
+          #!/usr/bin/env bash
+          exec docker run --rm -i --network host -e PGPASSWORD="${PGPASSWORD:-}" postgres:16-alpine psql "$@"
+          EOF
+          chmod +x /tmp/pg16bin/pg_dump /tmp/pg16bin/psql
+          echo "/tmp/pg16bin" >> "$GITHUB_PATH"
+          /tmp/pg16bin/pg_dump --version && /tmp/pg16bin/psql --version
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements-runtime.lock -r requirements-dev.lock
+
+      - name: Run PostgreSQL 16 integration, concurrency & recovery tests
+        env:
+          CI: "true"
+          PG_TEST_DATABASE_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_test
+          PG_TEST_ISOLATED_INSTANCE: "1"
+        run: |
+          mkdir -p reports
+          pytest tests/test_postgres_integration.py -v --junitxml=reports/junit-pg16.xml
+          # R3-03: 严禁全量 SKIPPED 获得绿色结果
+          python3 -c "import xml.etree.ElementTree as ET; r=ET.parse('reports/junit-pg16.xml').getroot(); ts=r if r.tag=='testsuite' else r.find('testsuite'); tests=int(ts.attrib['tests']); skipped=int(ts.attrib['skipped']); assert tests>0 and skipped==0, f'PG16 tests={tests}, skipped={skipped}'"
+
+      - name: Verify Legacy PHASE 1 (a8d8de4e9b06) Upgrade & Data Preservation
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          LEGACY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
+        run: |
+          psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_legacy_test;"
+          PYTHONPATH=. python scripts/ci_verify_legacy_upgrade.py
+
+      - name: Create isolated PG restore target DB and run backup
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          SRC_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
+        run: |
+          psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_restore_verify;"
+          BAK_OUT=$(BACKUP_MODE=pg_url PG_DATABASE_URL="$SRC_PG" bash scripts/backup_db.sh ./backups)
+          echo "BAK_FILE=${BAK_OUT#BACKUP_OK:}" >> "$GITHUB_ENV"
+
+      - name: Restore backup into isolated PG target DB
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+        run: |
+          if ! RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE" 2>/tmp/restore_err.log; then
+            ERR_MSG=$(tr '\n' ' ' < /tmp/restore_err.log | head -c 500)
+            echo "::error::RESTORE_FAILED: BAK_FILE=$BAK_FILE ERR=$ERR_MSG"
+            cat /tmp/restore_err.log >&2
+            exit 1
+          fi
+
+      - name: Verify restored PG DB state
+        env:
+          RESTORE_VERIFY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+        run: |
+          PYTHONPATH=. python scripts/ci_verify_backup_restore.py
+
+      - name: Upload PG16 test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg16-test-reports
+          path: reports/junit-pg16.xml
+
+  docker-compose-verification:
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: production
+      POSTGRES_PASSWORD: ci_compose_strong_password_2026
+      ADMIN_API_TOKEN: ci_admin_token_at_least_16_chars
+      API_PORT: "18000"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, start, and run real container restart & volume recovery verification
+        run: |
+          wait_ready() {
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:18000/readiness >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "ERROR: core_api /readiness timed out" >&2
+            docker compose logs --tail=50 >&2 || true
+            return 1
+          }
+
+          verify_all_9_invariants() {
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/status > /tmp/st.json
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/accounts > /tmp/acc.json
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/risk/kill-switch > /tmp/ks.json
+            docker compose exec -T core_api python cli.py verify-audit > /tmp/aud.json
+            python3 - <<'PY'
+          import json
+          from decimal import Decimal
+          st = json.load(open("/tmp/st.json"))
+          accs = {a["account_id"]: a for a in json.load(open("/tmp/acc.json"))}
+          ks = {k["scope"]: k for k in json.load(open("/tmp/ks.json"))}
+          aud = json.load(open("/tmp/aud.json"))
+
+          assert len(accs) == 3 and set(accs.keys()) == {"A_SPOT", "B_PERP", "C_PORTFOLIO"}
+          assert Decimal(accs["A_SPOT"]["current_equity"]) == Decimal("9875.25000000")
+          assert Decimal(accs["A_SPOT"]["peak_equity"]) == Decimal("10320.50000000")
+          assert Decimal(accs["B_PERP"]["current_equity"]) == Decimal("10125.75000000")
+          assert Decimal(accs["B_PERP"]["peak_equity"]) == Decimal("10250.00000000")
+          assert Decimal(accs["C_PORTFOLIO"]["current_equity"]) == Decimal("10000.00000000")
+          assert Decimal(accs["C_PORTFOLIO"]["peak_equity"]) == Decimal("10000.00000000")
+          assert ks["A_SPOT"]["is_active"] is True
+          assert ks["B_PERP"]["is_active"] is False
+          assert ks["C_PORTFOLIO"]["is_active"] is False
+          assert ks["GLOBAL"]["is_active"] is False
+          assert st["active_config"]["version_num"] == 1
+          assert st["allow_new_risk"] is False
+          assert aud["valid"] is True
+          print("COMPOSE_9_INVARIANTS_OK")
+          PY
+          }
+
+          docker compose build
+          docker compose up -d
+          wait_ready
+
+          # 写入测试 Fixture 状态
+          docker compose exec -T core_api python - <<'PY'
+          from decimal import Decimal
+          from core.database import DatabaseManager
+          from core.models import PaperAccount
+          from core.settings import get_settings
+          from core.types import TraceContext
+          from risk.kill_switch.service import KillSwitchService
+
+          mgr = DatabaseManager(get_settings().database_url)
+          with mgr.session() as db:
+              a = db.get(PaperAccount, "A_SPOT")
+              b = db.get(PaperAccount, "B_PERP")
+              a.current_equity = Decimal("9875.25000000")
+              a.peak_equity = Decimal("10320.50000000")
+              b.current_equity = Decimal("10125.75000000")
+              b.peak_equity = Decimal("10250.00000000")
+              KillSwitchService.trigger(
+                  db, scope="A_SPOT", trigger_level="DAILY_BREAKER_2PCT",
+                  reason="compose test", actor_id="risk_engine", trace=TraceContext(account_id="A_SPOT")
+              )
+          PY
+
+          echo "=== Step 1: Repeat bootstrap ==="
+          docker compose exec -T core_api python cli.py bootstrap
+          verify_all_9_invariants
+
+          echo "=== Step 2: Restart core_api container ==="
+          docker compose restart core_api
+          wait_ready
+          verify_all_9_invariants
+
+          echo "=== Step 3: Restart postgres container ==="
+          docker compose restart postgres
+          sleep 5
+          wait_ready
+          verify_all_9_invariants
+
+          echo "=== Step 4: Force recreate containers keeping volumes ==="
+          docker compose up -d --force-recreate
+          wait_ready
+          verify_all_9_invariants
+
+      - name: Cleanup Compose stack
+        if: always()
+        run: docker compose down -v
