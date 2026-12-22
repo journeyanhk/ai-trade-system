@@ -199,21 +199,29 @@ class DuckDBParquetStore:
             chash = str(rec["content_hash"])
 
             if fp_key in existing:
-                old_hash, _ = existing[fp_key]
+                old_hash, first_rx = existing[fp_key]
                 if old_hash != chash:
                     raise DataConflictError(
                         f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
                     )
-                continue  # 完全相同，幂等跳过并保留历史首次 received_time
+                if rec["received_time"] >= first_rx:
+                    continue  # 接收时间不早于已有首次观察时间，幂等跳过
+                # 仅对可信观察记录追加更早的首次可见时间证据（保持原分片不可变）
+                if rec["availability_basis"] == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value:
+                    continue
+                existing[fp_key] = (old_hash, rec["received_time"])
+                to_write.append(rec)
+                continue
 
             if fp_key in seen_in_batch:
                 if seen_in_batch[fp_key] != chash:
                     raise DataConflictError(
                         f"同批次同版本内容冲突: key={fp_key}"
                     )
-                continue  # 同批重复，幂等跳过并保留最早 received_time
+                continue  # 因 validated 已按 received_time 升序，同批后续重复直接跳过
 
             seen_in_batch[fp_key] = chash
+            existing[fp_key] = (chash, rec["received_time"])
             to_write.append(rec)
 
         if not to_write:

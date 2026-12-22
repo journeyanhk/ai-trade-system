@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Any
 
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from core.types import PrecisionError, new_id, quantize_money, quantize_price, quantize_qty, to_decimal
 
@@ -112,6 +112,27 @@ def compute_record_content_hash(payload: dict[str, Any], *, exclude_fields: set[
             clean[k] = v
     raw = json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _finalize_derived_identity(record: BaseModel) -> None:
+    """统一计算并验证 content_hash 与 revision_id，禁止外部传入与业务内容不一致的派生字段。"""
+    expected_hash = compute_record_content_hash(
+        record.model_dump(mode="python"),
+        exclude_fields={"received_time", "revision_id", "content_hash"},
+    )
+    expected_rev = f"rev_{expected_hash[:12]}"
+    cur_hash = getattr(record, "content_hash", None)
+    cur_rev = getattr(record, "revision_id", None)
+    if cur_hash is not None and cur_hash != expected_hash:
+        raise DataContractError(
+            f"外部传入 content_hash ({cur_hash}) 与规范化业务内容指纹 ({expected_hash}) 不一致"
+        )
+    if cur_rev is not None and cur_rev != expected_rev:
+        raise DataContractError(
+            f"外部传入 revision_id ({cur_rev}) 与规范化身份 ({expected_rev}) 不一致"
+        )
+    object.__setattr__(record, "content_hash", expected_hash)
+    object.__setattr__(record, "revision_id", expected_rev)
 
 
 class BaseMarketRecord(BaseModel):
@@ -272,13 +293,7 @@ class OHLCVRecord(BaseMarketRecord):
         if not self.is_final and self.available_time < self.open_time:
             raise DataContractError("未完成 K 线 available_time 不得早于 open_time")
 
-        if self.content_hash is None:
-            self.content_hash = compute_record_content_hash(
-                self.model_dump(mode="python"),
-                exclude_fields={"received_time", "revision_id", "content_hash"},
-            )
-        if self.revision_id is None:
-            self.revision_id = f"rev_{self.content_hash[:12]}"
+        _finalize_derived_identity(self)
         return self
 
 
@@ -313,13 +328,7 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("FundingRateRecord 仅适用于 perp 永续合约市场")
         if self.rate_kind == "SETTLED" and self.available_time < self.event_time:
             raise DataContractError("SETTLED 资金费率不得早于结算时间 event_time 对外可用")
-        if self.content_hash is None:
-            self.content_hash = compute_record_content_hash(
-                self.model_dump(mode="python"),
-                exclude_fields={"received_time", "revision_id", "content_hash"},
-            )
-        if self.revision_id is None:
-            self.revision_id = f"rev_{self.content_hash[:12]}"
+        _finalize_derived_identity(self)
         return self
 
 
@@ -350,13 +359,7 @@ class SpreadSnapshotRecord(BaseMarketRecord):
                 f"spread ({self.spread}) 与 ask - bid ({expected_spread}) 不一致"
             )
         self.spread = expected_spread
-        if self.content_hash is None:
-            self.content_hash = compute_record_content_hash(
-                self.model_dump(mode="python"),
-                exclude_fields={"received_time", "revision_id", "content_hash"},
-            )
-        if self.revision_id is None:
-            self.revision_id = f"rev_{self.content_hash[:12]}"
+        _finalize_derived_identity(self)
         return self
 
 
@@ -424,11 +427,14 @@ def validate_market_row(data_type: str, row: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedDataContractError(
             f"数据类型 {data_type!r} 未知或尚未实现专用契约，禁止正式写入"
         )
-    if dtype == MarketDataType.OHLCV.value:
-        return OHLCVRecord(**row).model_dump(mode="python")
-    if dtype == MarketDataType.FUNDING_RATE.value:
-        return FundingRateRecord(**row).model_dump(mode="python")
-    return SpreadSnapshotRecord(**row).model_dump(mode="python")
+    try:
+        if dtype == MarketDataType.OHLCV.value:
+            return OHLCVRecord(**row).model_dump(mode="python")
+        if dtype == MarketDataType.FUNDING_RATE.value:
+            return FundingRateRecord(**row).model_dump(mode="python")
+        return SpreadSnapshotRecord(**row).model_dump(mode="python")
+    except ValidationError as exc:
+        raise DataContractError(f"行情数据契约校验失败: {exc}") from exc
 
 
 def to_arrow_table(data_type: str, rows: list[dict[str, Any]]) -> pa.Table:

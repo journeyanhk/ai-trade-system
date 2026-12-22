@@ -441,3 +441,101 @@ def test_pit_17_18_cross_month_explicit_schema_and_naive_datetime_rejected(tmp_p
             decision_time=datetime(2026, 12, 1, 2, 0, 0),  # naive
             actor_role=ActorRole.HUNTER_AGENT,
         )
+
+
+@pytest.mark.parametrize("mode", ["ab_same", "ba_same", "a_then_b", "b_then_a", "dup_ab"])
+def test_r2_p0_01_A_out_of_order_same_version_preserves_earliest_received_time(tmp_path: Path, mode: str):
+    store = _new_store(tmp_path, f"r2_a_{mode}")
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_close = t0 + timedelta(hours=1)
+    rx_a = t_close + timedelta(seconds=3)   # 01:00:03 UTC
+    rx_b = t_close + timedelta(seconds=30)  # 01:00:30 UTC
+
+    rec_a = _ohlcv(open_time=t0, close="90500.00", data_version="v1", available_time=t_close, received_time=rx_a)
+    rec_b = _ohlcv(open_time=t0, close="90500.00", data_version="v1", available_time=t_close, received_time=rx_b)
+
+    def write(rows):
+        store.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=rows,
+        )
+
+    if mode == "ab_same":
+        write([rec_a, rec_b])
+    elif mode == "ba_same":
+        write([rec_b, rec_a])
+    elif mode == "a_then_b":
+        write([rec_a])
+        write([rec_b])
+    elif mode == "b_then_a":
+        write([rec_b])
+        write([rec_a])
+    elif mode == "dup_ab":
+        write([rec_b])
+        write([rec_a, rec_b])
+        write([rec_a])
+
+    def q(dt: datetime):
+        return store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=dt, actor_role=ActorRole.HUNTER_AGENT,
+        )
+
+    # 01:00:02 查询为空
+    assert q(t_close + timedelta(seconds=2)) == []
+    # 01:00:03, 01:00:10, 01:00:35 均返回 v1，且首次 received_time 均为 01:00:03
+    for check_dt in [
+        t_close + timedelta(seconds=3),
+        t_close + timedelta(seconds=10),
+        t_close + timedelta(seconds=35),
+    ]:
+        res = q(check_dt)
+        assert len(res) == 1
+        assert res[0]["data_version"] == "v1"
+        assert res[0]["close"] == "90500.00000000"
+        assert res[0]["received_time"] == rx_a
+
+
+def test_r2_p0_01_B_derived_hash_and_revision_id_mismatch_rejected(tmp_path: Path):
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    # 1. OHLCV 外部传入篡改的 content_hash / revision_id 拒绝
+    bad_ohlcv = _ohlcv(open_time=t0, close="90500.00")
+    bad_ohlcv["content_hash"] = "0" * 64
+    with pytest.raises(DataContractError, match="content_hash"):
+        validate_market_row("ohlcv", bad_ohlcv)
+
+    bad_rev = _ohlcv(open_time=t0, close="90500.00")
+    bad_rev["revision_id"] = "rev_tampered123"
+    with pytest.raises(DataContractError, match="revision_id"):
+        validate_market_row("ohlcv", bad_rev)
+
+    # 2. Funding Rate 与 Spread 同样校验派生字段
+    bad_fr = {
+        "source": "binance_fapi", "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "funding_rate", "timeframe": "8h", "event_time": t0,
+        "available_time": t0, "received_time": t0, "data_version": "v1", "is_final": True,
+        "funding_rate": "0.0001", "rate_kind": "SETTLED", "next_funding_time": t0 + timedelta(hours=8),
+        "content_hash": "f" * 64,
+    }
+    with pytest.raises(DataContractError, match="content_hash"):
+        validate_market_row("funding_rate", bad_fr)
+
+    bad_sp = {
+        "source": "binance_ws", "exchange": "binance", "market_type": "spot", "symbol": "BTCUSDT",
+        "data_type": "spread", "timeframe": "1m", "event_time": t0,
+        "available_time": t0, "received_time": t0, "data_version": "v1", "is_final": True,
+        "bid_price": "90000", "ask_price": "90010", "revision_id": "rev_fake",
+    }
+    with pytest.raises(DataContractError, match="revision_id"):
+        validate_market_row("spread", bad_sp)
+
+    # 3. 同批次同版本不同内容冲突拒绝
+    store = _new_store(tmp_path, "r2_b_conflict")
+    with pytest.raises(DataConflictError, match="内容冲突"):
+        store.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=[
+                _ohlcv(open_time=t0, close="90000.00", data_version="v1"),
+                _ohlcv(open_time=t0, close="90100.00", data_version="v1"),
+            ],
+        )
