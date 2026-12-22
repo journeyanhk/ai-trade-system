@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.1-patch1] - 2026-12-22 (PHASE 2.1 审查整改)
+- `CI`：工作流重命名为 `AI Trade System CI`，增加 `feature/**` 触发。
+- `P0-01`：区分 `OBSERVED_AS_OF`（同时约束 `available_time` 与 `received_time`）与 `MARKET_AS_OF`（`source_publish_time` 校验与未验证终值过滤）。
+- `P0-02/P1-01/P1-02/P1-03`：强制 OHLCV/Funding/Spread 完整契约、显式 `is_final` 与 `rate_kind`、周期对齐、未知类型拒绝及显式 PyArrow Schema。
+- `P0-03/P0-04/P1-04/P1-05`：同版本幂等保首见、内容冲突抛 `DataConflictError`、受信任资源区绑定、预留冻结快照字段及 `PIT-01` ~ `PIT-18` 全部测试（`79 passed`）。
+
 ## [0.2.1-dev] - 2026-12-22 (PHASE 2.1 数据契约及 Point-in-Time)
 - 同步 `main` 合并提交 `ad4ad3e` 并推送稳定标签 `v0.1.0`；基于 `main` 切出 `feature/phase2-data-center`。
 - 新增 `data/contracts.py`：OHLCV、Funding Rate（区分 `PREDICTED`/`SETTLED`）、Spread 精确契约与整型 `parse_data_version_num`（解决 `v2` vs `v10` 错序）。

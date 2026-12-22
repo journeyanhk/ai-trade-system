@@ -1,14 +1,13 @@
-# TEST_REPORT.md — PHASE 1.2 FINAL PATCH 测试与覆盖率报告
+# TEST_REPORT.md — PHASE 2.1 整改测试与覆盖率报告
 
-- **分支与基线**：`fix/phase1-review`（基线 `b92180f` -> R3 代码提交 `b4fb036`）
-- **本地执行环境**：macOS / Python 3.14.2 (`.venv`) / SQLite 持久化测试库 + DuckDB 2.0.1 + PyArrow
+- **分支与提交**：`feature/phase2-data-center`（基线 `794f7d1` -> 最新代码提交 `6c01a7c`）
+- **本地执行环境**：macOS / Python 3.14.2 (`.venv`) / SQLite + DuckDB 2.0.1 + PyArrow 27.0.0（全部测试数据均为明确标记的测试 Fixture）
 
-## 1. 本地 SQLite 与单元测试结果
+## 1. 本地测试结果
 - **执行命令**：
-  `pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing`
-- **结果**：**`70 passed, 0 failed, 0 skipped`（耗时 4.80s）**
-- **总覆盖率**：**`94%`**（`1695` 行语句，未覆盖 `109` 行，主要为 PostgreSQL 专属并发锁/临时库分支及 CLI `uvicorn.run` 入口）。
+  `.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing`
+- **结果**：**`79 passed, 0 failed, 0 skipped`（耗时 5.58s）**
+- **总覆盖率**：**`92%`**（`2096` 行语句，未覆盖 `163` 行）。
 
-## 2. PostgreSQL 16、老库升级、备份恢复与 Docker Compose 结果
-- **本地状态**：**`NOT RUN`**（本机无 Docker 与 PostgreSQL 服务，本地无 PG 连接时标记 `SKIPPED`，绝不回退 SQLite）。
-- **GitHub Actions CI 状态**：由 `.github/workflows/ci.yml` 在隔离服务容器中运行 `unit-and-sqlite-tests`、`postgres-16-integration`（含动态临时空库测试、JUnit XML 零 `SKIPPED` 校验、老库升级、PG 备份恢复演练）与 `docker-compose-verification`，并上传 `sqlite-test-reports`（`junit-sqlite.xml`, `coverage.xml`）与 `pg16-test-reports`（`junit-pg16.xml`）。
+## 2. CI 验证状态
+- `.github/workflows/ci.yml` 已启用 `feature/**` 分支自动触发，包含 `unit-and-sqlite-tests`、`postgres-16-integration`、`docker-compose-verification` 及 JUnit/Coverage 制品上传。
