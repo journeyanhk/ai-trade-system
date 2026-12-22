@@ -61,8 +61,18 @@ def _ohlcv(
     }
 
 
-def _new_store(tmp_path: Path, name: str = "pit", zone: DataZone = DataZone.HISTORICAL_RESEARCH) -> DuckDBParquetStore:
-    store = DuckDBParquetStore(tmp_path / f"{name}.duckdb", tmp_path / f"pq_{name}")
+def _new_store(
+    tmp_path: Path,
+    name: str = "pit",
+    zone: DataZone = DataZone.HISTORICAL_RESEARCH,
+    *,
+    allow_sealed_holdout_raw_for_tests: bool = False,
+) -> DuckDBParquetStore:
+    store = DuckDBParquetStore(
+        tmp_path / f"{name}.duckdb",
+        tmp_path / f"pq_{name}",
+        allow_sealed_holdout_raw_for_tests=allow_sealed_holdout_raw_for_tests,
+    )
     for dtype, tf in [("ohlcv", "1h"), ("funding_rate", "8h"), ("spread", "1m")]:
         store.register_resource_zone(
             exchange="binance",
@@ -377,7 +387,13 @@ def test_pit_14_market_as_of_vs_observed_as_of_isolation(tmp_path: Path):
 
 
 def test_pit_15_trusted_resource_zone_binding_and_access_control(tmp_path: Path):
-    store = _new_store(tmp_path, "pit15", zone=DataZone.SEALED_HOLDOUT)
+    # 测试 Fixture 显式开启 allow_sealed_holdout_raw_for_tests 以验证角色授权矩阵
+    store = _new_store(
+        tmp_path,
+        "pit15",
+        zone=DataZone.SEALED_HOLDOUT,
+        allow_sealed_holdout_raw_for_tests=True,
+    )
     t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
     store.append_market_data_batch(
         exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
@@ -406,7 +422,7 @@ def test_pit_15_trusted_resource_zone_binding_and_access_control(tmp_path: Path)
     assert len(ok_res) == 1
 
     # 3. 研究 Agent 禁止调用 query_latest 绕过 PIT
-    with pytest.raises(SecurityViolationError, match="禁止调用 query_latest"):
+    with pytest.raises(SecurityViolationError, match="禁止执行 query_latest"):
         store.query_latest(
             exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
             actor_role=ActorRole.HUNTER_AGENT,
@@ -538,4 +554,59 @@ def test_r2_p0_01_B_derived_hash_and_revision_id_mismatch_rejected(tmp_path: Pat
                 _ohlcv(open_time=t0, close="90000.00", data_version="v1"),
                 _ohlcv(open_time=t0, close="90100.00", data_version="v1"),
             ],
+        )
+
+
+def test_r2_p0_02_unified_access_boundary_registry_freeze_and_default_closed_holdout(tmp_path: Path):
+    # 1. 未注册资源的所有正式查询入口全部拒绝
+    unreg_store = DuckDBParquetStore(tmp_path / "unreg.duckdb", tmp_path / "pq_unreg")
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    with pytest.raises(SecurityViolationError, match="未注册受信任数据区域绑定"):
+        unreg_store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=t0, actor_role=ActorRole.HUNTER_AGENT,
+        )
+    with pytest.raises(SecurityViolationError, match="未注册受信任数据区域绑定"):
+        unreg_store.query_latest(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            actor_role=ActorRole.SYSTEM_CORE,
+        )
+    with pytest.raises(SecurityViolationError, match="未注册受信任数据区域绑定"):
+        unreg_store.query_unfinalized_monitor(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            actor_role=ActorRole.RISK_ENGINE,
+        )
+
+    # 2. 研究 Agent 禁止注册/修改资源绑定；同一资源冲突重绑定拒绝；冻结后禁止修改
+    with pytest.raises(SecurityViolationError, match="禁止注册或修改"):
+        unreg_store.register_resource_zone(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            zone=DataZone.HISTORICAL_RESEARCH, actor_role=ActorRole.HUNTER_AGENT,
+        )
+    unreg_store.register_resource_zone(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        zone=DataZone.SEALED_HOLDOUT, actor_role=ActorRole.SYSTEM_CORE,
+    )
+    with pytest.raises(SecurityViolationError, match="禁止冲突重绑定"):
+        unreg_store.register_resource_zone(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            zone=DataZone.HISTORICAL_RESEARCH, actor_role=ActorRole.SYSTEM_CORE,
+        )
+    unreg_store.freeze_resource_registry()
+    with pytest.raises(SecurityViolationError, match="已冻结为只读"):
+        unreg_store.register_resource_zone(
+            exchange="binance", market_type="spot", symbol="ETHUSDT", data_type="ohlcv", timeframe="1h",
+            zone=DataZone.HISTORICAL_RESEARCH, actor_role=ActorRole.SYSTEM_CORE,
+        )
+
+    # 3. 正式封存数据默认关闭（即使 VALIDATION_RUNNER / RISK_ENGINE 也不得在未开放时读取）
+    with pytest.raises(SecurityViolationError, match="默认关闭"):
+        unreg_store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=t0, actor_role=ActorRole.VALIDATION_RUNNER,
+        )
+    with pytest.raises(SecurityViolationError, match="默认关闭"):
+        unreg_store.query_unfinalized_monitor(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            actor_role=ActorRole.RISK_ENGINE,
         )

@@ -70,13 +70,22 @@ def _identity_key(row: dict[str, Any]) -> tuple[Any, ...]:
 class DuckDBParquetStore:
     """管理本地/云端 Parquet 增量分区文件、受信任数据区绑定与 DuckDB PIT 查询。"""
 
-    def __init__(self, duckdb_path: Path, parquet_root: Path) -> None:
+    def __init__(
+        self,
+        duckdb_path: Path,
+        parquet_root: Path,
+        *,
+        allow_sealed_holdout_raw_for_tests: bool = False,
+    ) -> None:
         self.duckdb_path = duckdb_path
         self.parquet_root = parquet_root
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         self.parquet_root.mkdir(parents=True, exist_ok=True)
         # 受信任的资源->数据区域注册表，不轻信调用方传参
         self._resource_zones: dict[str, DataZone] = {}
+        self._registry_frozen: bool = False
+        # 正式封存原始数据在 PHASE 2.7 完成前默认关闭，仅测试 Fixture 可显式启用以验证角色矩阵
+        self._allow_sealed_holdout_raw_for_tests = allow_sealed_holdout_raw_for_tests
 
     @staticmethod
     def resource_key(
@@ -93,9 +102,63 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
         zone: DataZone,
+        actor_role: ActorRole = ActorRole.SYSTEM_CORE,
     ) -> None:
+        if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
+            raise SecurityViolationError(
+                f"权限拦截：角色 {actor_role.value} 禁止注册或修改数据区域绑定"
+            )
+        if self._registry_frozen:
+            raise SecurityViolationError("数据区域注册表已冻结为只读，禁止运行时修改资源绑定")
         key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        existing = self._resource_zones.get(key)
+        if existing is not None and existing != zone:
+            raise SecurityViolationError(
+                f"禁止冲突重绑定资源 {key}: 已有={existing.value}, 试图改为={zone.value}"
+            )
         self._resource_zones[key] = zone
+
+    def freeze_resource_registry(self) -> None:
+        """初始化阶段完成后冻结资源区域注册表为只读。"""
+        self._registry_frozen = True
+
+    def _authorize_formal_data_access(
+        self,
+        *,
+        actor_role: ActorRole,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        claimed_zone: DataZone | None = None,
+        require_monitor_role: bool = False,
+        monitor_action: str = "",
+    ) -> DataZone:
+        """所有正式行情读取入口的统一受控权限边界检查。"""
+        if require_monitor_role and actor_role not in _MONITOR_AND_REALTIME_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 禁止执行 {monitor_action}，历史研究必须使用受控 PIT 接口"
+            )
+        trusted_zone = self.resolve_trusted_zone(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+            claimed_zone=claimed_zone,
+        )
+        if (
+            trusted_zone == DataZone.SEALED_HOLDOUT
+            and not self._allow_sealed_holdout_raw_for_tests
+        ):
+            raise SecurityViolationError(
+                "正式封存原始数据 (Sealed Holdout) 在完成冻结数据集与独立审计前默认关闭"
+            )
+        PermissionGuard.assert_data_zone_access(
+            actor_role, trusted_zone, DataAccessScope.RAW_DATASET
+        )
+        return trusted_zone
 
     def resolve_trusted_zone(
         self,
@@ -291,18 +354,16 @@ class DuckDBParquetStore:
         actor_role: ActorRole,
     ) -> list[dict[str, Any]]:
         """受控最新行情查询：仅限运维/风控/实时监控角色，禁止研究 Agent 绕过 PIT。"""
-        if actor_role not in _MONITOR_AND_REALTIME_ROLES:
-            raise SecurityViolationError(
-                f"角色 {actor_role.value} 禁止调用 query_latest，历史研究必须使用受控 query_point_in_time"
-            )
-        trusted_zone = self.resolve_trusted_zone(
+        self._authorize_formal_data_access(
+            actor_role=actor_role,
             exchange=exchange,
             market_type=market_type,
             symbol=symbol,
             data_type=data_type,
             timeframe=timeframe,
+            require_monitor_role=True,
+            monitor_action="query_latest",
         )
-        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
 
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         if not base_dir.exists():
@@ -344,12 +405,20 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
         actor_role: ActorRole,
+        data_zone: DataZone | None = None,
     ) -> list[dict[str, Any]]:
-        """独立未完成 K 线监控接口：仅限实时风控/运维角色读取，研究与策略禁止调用。"""
-        if actor_role not in _MONITOR_AND_REALTIME_ROLES:
-            raise SecurityViolationError(
-                f"角色 {actor_role.value} 无权读取未完成 K 线监控数据"
-            )
+        """独立未完成 K 线监控接口：仅限实时风控/运维角色且受真实数据区域绑定约束。"""
+        self._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+            claimed_zone=data_zone,
+            require_monitor_role=True,
+            monitor_action="query_unfinalized_monitor",
+        )
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         if not base_dir.exists():
             return []
@@ -385,16 +454,14 @@ class DuckDBParquetStore:
         dataset_version_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """受控 Point-in-Time 查询：支持 OBSERVED_AS_OF 与 MARKET_AS_OF，强制仅返回已完成数据。"""
-        trusted_zone = self.resolve_trusted_zone(
+        self._authorize_formal_data_access(
+            actor_role=actor_role,
             exchange=exchange,
             market_type=market_type,
             symbol=symbol,
             data_type=data_type,
             timeframe=timeframe,
             claimed_zone=data_zone,
-        )
-        PermissionGuard.assert_data_zone_access(
-            actor_role, trusted_zone, DataAccessScope.RAW_DATASET
         )
 
         eff_cutoff = _ensure_utc(decision_time, "decision_time")
