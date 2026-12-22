@@ -1,38 +1,60 @@
-"""AI 研究月度预算账本与 80% / 100% 边界熔断控制。"""
+"""AI 研究月度预算账本：区分预算预占、真实费用结算、释放与 80%/100% 边界熔断 (P1-01)。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.config_schema import AIBudgetConfig
-from core.models import AIBudgetUsage
+from core.models import AIBudgetReservation, AIBudgetUsage
 from core.time_utils import to_shanghai, utc_now
 from core.types import new_id, quantize_money
 
 
 class AIBudgetExhaustedError(RuntimeError):
-    """月度 AI 研究预算已达 100%，停止非必要 AI 任务（不影响交易与风控）。"""
+    """月度 AI 研究预算不足或已达 100%，停止非必要 AI 任务（不影响交易与风控）。"""
+
+
+class AIBudgetStateError(ValueError):
+    """重复结算、非法状态或非法金额。"""
 
 
 @dataclass(frozen=True)
 class BudgetStatus:
     billing_month: str
     spent_usd: Decimal
+    reserved_usd: Decimal
+    remaining_usd: Decimal
     monthly_limit_usd: Decimal
     usage_ratio: Decimal
     state: str  # NORMAL | WARNING | HARD_STOP
 
 
+def _validate_non_negative_amount(amount: Decimal, *, field_name: str, allow_zero: bool = False) -> Decimal:
+    q = quantize_money(amount, field_name=field_name)
+    if allow_zero:
+        if q < Decimal("0"):
+            raise AIBudgetStateError(f"{field_name} 不能为负数: {q}")
+    else:
+        if q <= Decimal("0"):
+            raise AIBudgetStateError(f"{field_name} 必须大于 0: {q}")
+    return q
+
+
 class AIBudgetService:
-    """管理 AI 研究费用预算与调用审计。"""
+    """管理 AI 研究费用预算预占、真实结算、释放与调用审计。"""
+
+    @staticmethod
+    def billing_month_for(dt_utc: datetime | None = None) -> str:
+        return to_shanghai(dt_utc or utc_now()).strftime("%Y-%m")
 
     @staticmethod
     def current_billing_month() -> str:
-        return to_shanghai(utc_now()).strftime("%Y-%m")
+        return AIBudgetService.billing_month_for()
 
     @staticmethod
     def get_monthly_spent(db: Session, billing_month: str | None = None) -> Decimal:
@@ -45,11 +67,29 @@ class AIBudgetService:
         return quantize_money(str(total), field_name="spent_usd")
 
     @staticmethod
-    def get_status(db: Session, budget_cfg: AIBudgetConfig, billing_month: str | None = None) -> BudgetStatus:
+    def get_monthly_reserved(db: Session, billing_month: str | None = None) -> Decimal:
+        month = billing_month or AIBudgetService.current_billing_month()
+        total = db.execute(
+            select(func.coalesce(func.sum(AIBudgetReservation.estimated_cost_usd), 0)).where(
+                AIBudgetReservation.billing_month == month,
+                AIBudgetReservation.status == "RESERVED",
+            )
+        ).scalar_one()
+        return quantize_money(str(total), field_name="reserved_usd")
+
+    @staticmethod
+    def get_status(
+        db: Session,
+        budget_cfg: AIBudgetConfig,
+        billing_month: str | None = None,
+    ) -> BudgetStatus:
         month = billing_month or AIBudgetService.current_billing_month()
         spent = AIBudgetService.get_monthly_spent(db, month)
+        reserved = AIBudgetService.get_monthly_reserved(db, month)
         limit = budget_cfg.monthly_budget_usd
-        ratio = (spent / limit) if limit > 0 else Decimal("1")
+        committed = spent + reserved
+        remaining = max(Decimal("0"), quantize_money(limit - committed, field_name="remaining_usd"))
+        ratio = (committed / limit) if limit > 0 else Decimal("1")
 
         if ratio >= budget_cfg.hard_stop_threshold_ratio:
             state = "HARD_STOP"
@@ -61,10 +101,121 @@ class AIBudgetService:
         return BudgetStatus(
             billing_month=month,
             spent_usd=spent,
+            reserved_usd=reserved,
+            remaining_usd=remaining,
             monthly_limit_usd=limit,
             usage_ratio=ratio,
             state=state,
         )
+
+    @staticmethod
+    def reserve_budget(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        task_type: str,
+        model_tier: str,
+        estimated_cost_usd: Decimal,
+        trace_id: str,
+        billing_month: str | None = None,
+    ) -> tuple[AIBudgetReservation, BudgetStatus]:
+        est = _validate_non_negative_amount(estimated_cost_usd, field_name="estimated_cost_usd")
+        month = billing_month or AIBudgetService.current_billing_month()
+
+        # 事务并发保护：锁定当月已有预占记录（PG 下 FOR UPDATE）
+        if db.bind and db.bind.dialect.name != "sqlite":
+            db.execute(
+                select(AIBudgetReservation)
+                .where(AIBudgetReservation.billing_month == month)
+                .with_for_update()
+            ).scalars().all()
+
+        st = AIBudgetService.get_status(db, budget_cfg, month)
+        if st.state == "HARD_STOP" or est > st.remaining_usd:
+            raise AIBudgetExhaustedError(
+                f"月度 AI 预算不足 ({month}): 剩余 {st.remaining_usd} USD, 申请 {est} USD"
+            )
+
+        now = utc_now()
+        res = AIBudgetReservation(
+            reservation_id=new_id("aires"),
+            billing_month=month,
+            task_type=task_type,
+            model_tier=model_tier,
+            estimated_cost_usd=est,
+            status="RESERVED",
+            trace_id=trace_id,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(res)
+        db.flush()
+        return res, AIBudgetService.get_status(db, budget_cfg, month)
+
+    @staticmethod
+    def settle_reservation(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        reservation_id: str,
+        actual_cost_usd: Decimal,
+        input_tokens: int,
+        output_tokens: int,
+        latency_ms: int,
+        outcome: str,
+    ) -> tuple[AIBudgetUsage, BudgetStatus]:
+        actual = _validate_non_negative_amount(actual_cost_usd, field_name="actual_cost_usd", allow_zero=True)
+        if input_tokens < 0 or output_tokens < 0 or latency_ms < 0:
+            raise AIBudgetStateError("token 数量与耗时不能为负数")
+
+        stmt = select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == reservation_id)
+        if db.bind and db.bind.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
+        res = db.execute(stmt).scalar_one_or_none()
+        if res is None:
+            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
+        if res.status != "RESERVED":
+            raise AIBudgetStateError(f"禁止重复结算或结算已释放预占: {reservation_id} (status={res.status})")
+
+        res.status = "SETTLED"
+        res.updated_at = utc_now()
+        usage = AIBudgetUsage(
+            usage_id=new_id("aiu"),
+            reservation_id=res.reservation_id,
+            billing_month=res.billing_month,
+            task_type=res.task_type,
+            model_tier=res.model_tier,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=actual,  # 实际已产生费用必须如实记账
+            latency_ms=latency_ms,
+            outcome=outcome,
+            trace_id=res.trace_id,
+            created_at=utc_now(),
+        )
+        db.add(usage)
+        db.flush()
+        return usage, AIBudgetService.get_status(db, budget_cfg, res.billing_month)
+
+    @staticmethod
+    def release_reservation(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        reservation_id: str,
+    ) -> BudgetStatus:
+        stmt = select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == reservation_id)
+        if db.bind and db.bind.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
+        res = db.execute(stmt).scalar_one_or_none()
+        if res is None:
+            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
+        if res.status != "RESERVED":
+            raise AIBudgetStateError(f"仅 RESERVED 状态可释放: {reservation_id} (status={res.status})")
+        res.status = "RELEASED"
+        res.updated_at = utc_now()
+        db.flush()
+        return AIBudgetService.get_status(db, budget_cfg, res.billing_month)
 
     @staticmethod
     def record_usage(
@@ -81,16 +232,17 @@ class AIBudgetService:
         trace_id: str,
         billing_month: str | None = None,
     ) -> tuple[AIBudgetUsage, BudgetStatus]:
+        """兼容直记接口：内部先校验额度再如实记账。"""
+        cost = _validate_non_negative_amount(cost_usd, field_name="cost_usd")
         month = billing_month or AIBudgetService.current_billing_month()
         status_before = AIBudgetService.get_status(db, budget_cfg, month)
         if status_before.state == "HARD_STOP":
             raise AIBudgetExhaustedError(
                 f"月度 AI 预算已耗尽 ({status_before.spent_usd}/{status_before.monthly_limit_usd} USD)，禁止非必要 AI 调用"
             )
-
-        cost = quantize_money(cost_usd, field_name="cost_usd")
         row = AIBudgetUsage(
             usage_id=new_id("aiu"),
+            reservation_id=None,
             billing_month=month,
             task_type=task_type,
             model_tier=model_tier,
@@ -104,5 +256,4 @@ class AIBudgetService:
         )
         db.add(row)
         db.flush()
-        status_after = AIBudgetService.get_status(db, budget_cfg, month)
-        return row, status_after
+        return row, AIBudgetService.get_status(db, budget_cfg, month)

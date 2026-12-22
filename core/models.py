@@ -195,10 +195,27 @@ class SystemHeartbeat(Base):
     details_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
+class AIBudgetReservation(Base):
+    __tablename__ = "ai_budget_reservations"
+
+    reservation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    billing_month: Mapped[str] = mapped_column(String(7), nullable=False)
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(MONEY_TYPE, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESERVED")  # RESERVED | SETTLED | RELEASED
+    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class AIBudgetUsage(Base):
     __tablename__ = "ai_budget_usage"
 
     usage_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    reservation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ai_budget_reservations.reservation_id"), nullable=True, unique=True
+    )
     billing_month: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM (Asia/Shanghai)
     task_type: Mapped[str] = mapped_column(String(64), nullable=False)
     model_tier: Mapped[str] = mapped_column(String(32), nullable=False)
