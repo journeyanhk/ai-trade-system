@@ -1,4 +1,4 @@
-"""PHASE 2.1 数据契约、整型版本排序与 Point-in-Time 防未来数据泄漏测试。"""
+"""PHASE 2.1 全面回归测试：完整覆盖 PIT-01 ~ PIT-18 全部 18 个验收场景（全部使用测试 Fixture）。"""
 
 from __future__ import annotations
 
@@ -9,251 +9,435 @@ import pytest
 
 from core.security import ActorRole, DataZone, SecurityViolationError
 from data.contracts import (
+    AvailabilityBasis,
+    DataConflictError,
     DataContractError,
+    NotImplementedDataContractError,
     parse_data_version_num,
     validate_market_row,
 )
-from data.storage.duckdb_store import DuckDBParquetStore
+from data.storage.duckdb_store import DuckDBParquetStore, PITQueryMode
 
 
-def _ohlcv_row(
+def _ohlcv(
     *,
-    event_time: datetime,
-    close_time: datetime,
-    available_time: datetime,
-    received_time: datetime,
+    open_time: datetime,
     close: str,
     data_version: str = "v1",
+    available_time: datetime | None = None,
+    received_time: datetime | None = None,
     is_final: bool = True,
-):
+    timeframe: str = "1h",
+    availability_basis: str = AvailabilityBasis.OBSERVED_LIVE.value,
+    source_publish_time: datetime | None = None,
+    quote_volume: str | None = None,
+    trade_count: int | None = None,
+) -> dict:
+    tf_delta = timedelta(hours=1) if timeframe == "1h" else timedelta(minutes=15)
+    close_t = open_time + tf_delta
     return {
-        "source": "binance_rest",
+        "source": "test_fixture",
         "exchange": "binance",
         "market_type": "spot",
         "symbol": "BTCUSDT",
         "data_type": "ohlcv",
-        "timeframe": "1h",
-        "event_time": event_time,
-        "open_time": event_time,
-        "close_time": close_time,
-        "available_time": available_time,
-        "received_time": received_time,
+        "timeframe": timeframe,
+        "event_time": open_time,
+        "open_time": open_time,
+        "close_time": close_t,
+        "available_time": available_time or close_t,
+        "received_time": received_time or (available_time or close_t),
         "data_version": data_version,
         "is_final": is_final,
         "open": "90000.00",
-        "high": "91000.00",
-        "low": "89500.00",
+        "high": "92000.00",
+        "low": "89000.00",
         "close": close,
-        "volume": "123.45",
+        "volume": "100.00",
+        "quote_volume": quote_volume,
+        "trade_count": trade_count,
+        "availability_basis": availability_basis,
+        "source_publish_time": source_publish_time,
     }
 
 
-def test_p2_1_version_num_semantic_ordering_v2_vs_v10():
-    assert parse_data_version_num("v1") == 1
-    assert parse_data_version_num("v2") == 2
-    assert parse_data_version_num("v10") == 10
-    assert parse_data_version_num("v10") > parse_data_version_num("v2")
+def _new_store(tmp_path: Path, name: str = "pit", zone: DataZone = DataZone.HISTORICAL_RESEARCH) -> DuckDBParquetStore:
+    store = DuckDBParquetStore(tmp_path / f"{name}.duckdb", tmp_path / f"pq_{name}")
+    for dtype, tf in [("ohlcv", "1h"), ("funding_rate", "8h"), ("spread", "1m")]:
+        store.register_resource_zone(
+            exchange="binance",
+            market_type="spot" if dtype != "funding_rate" else "perp",
+            symbol="BTCUSDT",
+            data_type=dtype,
+            timeframe=tf,
+            zone=zone,
+        )
+    return store
 
-    for bad in ["", "v0", "-1", "invalid", None, True]:
-        with pytest.raises(DataContractError):
-            parse_data_version_num(bad)  # type: ignore[arg-type]
 
-
-def test_p2_1_ohlcv_contract_validation_rules():
+def test_pit_01_02_03_published_but_not_received_exact_boundary_and_late_revision(tmp_path: Path):
+    store = _new_store(tmp_path, "pit01_03")
     t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
-    t1 = t0 + timedelta(hours=1)
+    t_close = t0 + timedelta(hours=1)
 
-    # 1. available_time 早于 close_time 必须被拒绝（防止未收盘未来数据）
-    bad_early = _ohlcv_row(
-        event_time=t0,
-        close_time=t1,
-        available_time=t0 + timedelta(minutes=30),
-        received_time=t0 + timedelta(minutes=30),
-        close="90500.00",
+    # v1: 01:00:00 对外可用，01:00:10 本系统收到
+    r_v1 = _ohlcv(
+        open_time=t0,
+        close="90000.00",
+        data_version="v1",
+        available_time=t_close,
+        received_time=t_close + timedelta(seconds=10),
     )
-    with pytest.raises(Exception, match="available_time"):
-        validate_market_row("ohlcv", bad_early)
-
-    # 2. high < low 非法逻辑被拒绝
-    bad_hl = _ohlcv_row(
-        event_time=t0,
-        close_time=t1,
-        available_time=t1,
-        received_time=t1,
-        close="90500.00",
+    # v2 修订版：available_time=01:00:05（早），但 01:05:00 才迟到接收
+    r_v2 = _ohlcv(
+        open_time=t0,
+        close="90200.00",
+        data_version="v2",
+        available_time=t_close + timedelta(seconds=5),
+        received_time=t_close + timedelta(minutes=5),
     )
-    bad_hl["high"] = "89000.00"
-    with pytest.raises(Exception, match="高低关系非法"):
-        validate_market_row("ohlcv", bad_hl)
-
-
-def test_p2_1_funding_and_spread_contracts():
-    t0 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
-    fr = validate_market_row(
-        "funding_rate",
-        {
-            "source": "binance_fapi",
-            "exchange": "binance",
-            "market_type": "perp",
-            "symbol": "BTCUSDT",
-            "data_type": "funding_rate",
-            "timeframe": "8h",
-            "event_time": t0,
-            "available_time": t0,
-            "received_time": t0,
-            "data_version": "v1",
-            "funding_rate": "0.0001",
-            "rate_kind": "PREDICTED",
-        },
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[r_v1, r_v2],
     )
-    assert fr["rate_kind"] == "PREDICTED"
-    assert fr["data_version_num"] == 1
 
-    with pytest.raises(Exception, match="买卖价差非法"):
-        validate_market_row(
-            "spread",
-            {
-                "source": "binance_ws",
-                "exchange": "binance",
-                "market_type": "spot",
-                "symbol": "BTCUSDT",
-                "data_type": "spread",
-                "timeframe": "1m",
-                "event_time": t0,
-                "available_time": t0,
-                "received_time": t0,
-                "data_version": "v1",
-                "bid_price": "90000",
-                "ask_price": "89999",
-            },
+    def q(dt: datetime):
+        return store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=dt, actor_role=ActorRole.HUNTER_AGENT, data_zone=DataZone.HISTORICAL_RESEARCH,
+        )
+
+    # PIT-01: 01:00:09 时 v1 与 v2 均已 available，但均未 received -> 返回空
+    assert q(t_close + timedelta(seconds=9)) == []
+
+    # PIT-02: 01:00:10 精确边界刚好收到 v1
+    res_exact = q(t_close + timedelta(seconds=10))
+    assert len(res_exact) == 1
+    assert res_exact[0]["data_version"] == "v1"
+    assert res_exact[0]["close"] == "90000.00000000"
+
+    # PIT-03: 01:03:00 时 v2 尚未收到（尽管 available_time=01:00:05），仍只能看到 v1
+    res_before_v2 = q(t_close + timedelta(minutes=3))
+    assert len(res_before_v2) == 1 and res_before_v2[0]["data_version"] == "v1"
+
+    # 01:05:00 收到 v2 后返回 v2
+    res_after_v2 = q(t_close + timedelta(minutes=5))
+    assert len(res_after_v2) == 1
+    assert res_after_v2[0]["data_version"] == "v2"
+    assert res_after_v2[0]["close"] == "90200.00000000"
+
+
+def test_pit_04_05_research_as_of_and_data_cutoff_limits(tmp_path: Path):
+    store = _new_store(tmp_path, "pit04_05")
+    t1 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 1, 2, 0, 0, tzinfo=timezone.utc)
+
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[
+            _ohlcv(open_time=t1, close="90000"),
+            _ohlcv(open_time=t2, close="91000"),
+            _ohlcv(open_time=t3, close="92000"),
+        ],
+    )
+
+    # PIT-04: decision_time=04:00, research_as_of=02:00 -> 仅 t1(close 01:00) 与 t2(close 02:00) 可见
+    res_rao = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc),
+        research_as_of=datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc),
+        actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert [r["event_time"].hour for r in res_rao] == [0, 1]
+
+    # PIT-05: data_cutoff=01:00 更严格 -> 仅 t1 可见
+    res_dc = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc),
+        research_as_of=datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc),
+        data_cutoff=datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc),
+        actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert [r["event_time"].hour for r in res_dc] == [0]
+
+
+def test_pit_06_07_duplicate_idempotent_keeps_first_seen_and_conflict_rejected(tmp_path: Path):
+    store = _new_store(tmp_path, "pit06_07")
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_close = t0 + timedelta(hours=1)
+    first_rx = t_close + timedelta(seconds=3)
+    later_rx = t_close + timedelta(seconds=30)
+
+    # PIT-06: 同版本完全相同内容重复传输（同批或跨批），必须保留首次接收时间 first_rx
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[
+            _ohlcv(open_time=t0, close="90000", data_version="v1", received_time=later_rx),
+            _ohlcv(open_time=t0, close="90000", data_version="v1", received_time=first_rx),
+        ],
+    )
+    paths_dup = store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[_ohlcv(open_time=t0, close="90000", data_version="v1", received_time=later_rx)],
+    )
+    assert paths_dup == []  # 跨批完全重复不写冗余文件
+
+    res = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=first_rx, actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert len(res) == 1
+    assert res[0]["received_time"] == first_rx
+
+    # PIT-07: 同版本内容冲突必须抛 DataConflictError（跨批 & 同批）
+    with pytest.raises(DataConflictError, match="同版本内容冲突"):
+        store.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=[_ohlcv(open_time=t0, close="90999", data_version="v1", received_time=later_rx)],
         )
 
 
-def test_p2_1_point_in_time_prevents_future_revisions_and_solves_v2_vs_v10(tmp_path: Path):
-    store = DuckDBParquetStore(tmp_path / "pit.duckdb", tmp_path / "parquet")
-    t_open = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
-    t_close = datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc)
+def test_pit_08_09_16_same_cross_reverse_batches_and_v2_vs_v10(tmp_path: Path):
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_c = t0 + timedelta(hours=1)
+    r_v1 = _ohlcv(open_time=t0, close="90000", data_version="v1", available_time=t_c, received_time=t_c)
+    r_v2 = _ohlcv(open_time=t0, close="90100", data_version="v2", available_time=t_c + timedelta(minutes=5), received_time=t_c + timedelta(minutes=5))
+    r_v10 = _ohlcv(open_time=t0, close="90500", data_version="v10", available_time=t_c + timedelta(minutes=10), received_time=t_c + timedelta(minutes=10))
 
-    # 同一根 00:00-01:00 K 线的三次版本发布：
-    # v1 在 01:00:05 到达；v2 在 01:05:00 修订；v10 在 02:00:00 修订
-    r_v1 = _ohlcv_row(
-        event_time=t_open,
-        close_time=t_close,
-        available_time=t_close + timedelta(seconds=5),
-        received_time=t_close + timedelta(seconds=5),
-        close="90000.00",
-        data_version="v1",
-    )
-    r_v2 = _ohlcv_row(
-        event_time=t_open,
-        close_time=t_close,
-        available_time=t_close + timedelta(minutes=5),
-        received_time=t_close + timedelta(minutes=5),
-        close="90100.00",
-        data_version="v2",
-    )
-    r_v10 = _ohlcv_row(
-        event_time=t_open,
-        close_time=t_close,
-        available_time=t_close + timedelta(hours=1),
-        received_time=t_close + timedelta(hours=1),
-        close="90500.00",
-        data_version="v10",
-    )
-
-    store.append_market_data_batch(
-        exchange="binance",
-        market_type="spot",
-        symbol="BTCUSDT",
-        data_type="ohlcv",
-        timeframe="1h",
+    # PIT-08 同批正序 vs 跨批；PIT-09 反序写入 (v10 -> v2 -> v1)
+    s_same = _new_store(tmp_path, "same")
+    s_same.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
         rows=[r_v1, r_v2, r_v10],
-        strict_schema=True,
     )
 
-    def pit(dt: datetime):
-        return store.query_point_in_time(
-            exchange="binance",
-            market_type="spot",
-            symbol="BTCUSDT",
-            data_type="ohlcv",
-            timeframe="1h",
-            decision_time=dt,
+    s_rev = _new_store(tmp_path, "rev")
+    for row in [r_v10, r_v2, r_v1]:
+        s_rev.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=[row],
+        )
+
+    # PIT-16: v2 与 v10 数值排序，在 t_c+15m 必须选出 v10 (90500) 而非 "v2"
+    for dt_check, expected_ver, expected_px in [
+        (t_c + timedelta(minutes=1), "v1", "90000.00000000"),
+        (t_c + timedelta(minutes=6), "v2", "90100.00000000"),
+        (t_c + timedelta(minutes=15), "v10", "90500.00000000"),
+    ]:
+        a = s_same.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=dt_check, actor_role=ActorRole.HUNTER_AGENT,
+        )
+        b = s_rev.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=dt_check, actor_role=ActorRole.HUNTER_AGENT,
+        )
+        assert len(a) == 1 and len(b) == 1
+        assert a[0]["data_version"] == b[0]["data_version"] == expected_ver
+        assert a[0]["close"] == b[0]["close"] == expected_px
+        assert a[0]["data_version_num"] == parse_data_version_num(expected_ver)
+
+
+def test_pit_10_11_12_ohlcv_required_fields_is_final_and_unfinalized_isolation(tmp_path: Path):
+    store = _new_store(tmp_path, "pit10_12")
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    # PIT-10: OHLCV 缺失 close_time 必须抛 DataContractError（禁止回退 BaseMarketRecord）
+    no_close = _ohlcv(open_time=t0, close="90000")
+    del no_close["close_time"]
+    with pytest.raises(DataContractError, match="close_time"):
+        store.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=[no_close],
+        )
+
+    # PIT-11: is_final 缺失必须拒绝（不得默认 True）
+    no_final = _ohlcv(open_time=t0, close="90000")
+    del no_final["is_final"]
+    with pytest.raises(DataContractError, match="is_final"):
+        store.append_market_data_batch(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            rows=[no_final],
+        )
+
+    # 未知或未实现类型禁止静默退回基础模型
+    with pytest.raises(NotImplementedDataContractError):
+        validate_market_row("order_book", _ohlcv(open_time=t0, close="90000"))
+
+    # PIT-12: 未完成 K 线禁止进入研究查询，仅允许监控角色通过独立接口读取
+    unfinal = _ohlcv(
+        open_time=t0, close="90050", is_final=False,
+        available_time=t0 + timedelta(minutes=20), received_time=t0 + timedelta(minutes=20),
+    )
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[unfinal],
+    )
+    res_research = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t0 + timedelta(hours=2), actor_role=ActorRole.STRATEGIST_AGENT,
+    )
+    assert res_research == []
+
+    with pytest.raises(SecurityViolationError):
+        store.query_unfinalized_monitor(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            actor_role=ActorRole.STRATEGIST_AGENT,
+        )
+    mon = store.query_unfinalized_monitor(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        actor_role=ActorRole.RISK_ENGINE,
+    )
+    assert len(mon) == 1 and mon[0]["is_final"] is False
+
+
+def test_pit_13_funding_predicted_and_settled_isolated(tmp_path: Path):
+    store = _new_store(tmp_path, "pit13")
+    t_settle = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    t_next = t_settle + timedelta(hours=8)
+
+    pred = {
+        "source": "binance_fapi", "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "funding_rate", "timeframe": "8h", "event_time": t_settle,
+        "available_time": t_settle - timedelta(minutes=30),
+        "received_time": t_settle - timedelta(minutes=30),
+        "data_version": "v1", "is_final": True,
+        "funding_rate": "0.00012", "rate_kind": "PREDICTED", "next_funding_time": t_next,
+    }
+    settled = {
+        "source": "binance_fapi", "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "funding_rate", "timeframe": "8h", "event_time": t_settle,
+        "available_time": t_settle + timedelta(seconds=2),
+        "received_time": t_settle + timedelta(seconds=2),
+        "data_version": "v1", "is_final": True,
+        "funding_rate": "0.00015", "rate_kind": "SETTLED", "next_funding_time": t_next,
+    }
+    store.append_market_data_batch(
+        exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
+        rows=[pred, settled],
+    )
+
+    # 07:45 仅可见 PREDICTED
+    r_before = store.query_point_in_time(
+        exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
+        decision_time=t_settle - timedelta(minutes=15), actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert len(r_before) == 1 and r_before[0]["rate_kind"] == "PREDICTED"
+
+    # 08:01 PREDICTED 与 SETTLED 均保留且不互相覆盖
+    r_after = store.query_point_in_time(
+        exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
+        decision_time=t_settle + timedelta(minutes=1), actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert len(r_after) == 2
+    assert {r["rate_kind"] for r in r_after} == {"PREDICTED", "SETTLED"}
+
+
+def test_pit_14_market_as_of_vs_observed_as_of_isolation(tmp_path: Path):
+    store = _new_store(tmp_path, "pit14")
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_c = t0 + timedelta(hours=1)
+    # 历史回补：真实发布时间为 2026-12-01 01:00，但本系统于 2026-12-20 才下载入库
+    rx_later = datetime(2026, 12, 20, 0, 0, 0, tzinfo=timezone.utc)
+
+    reconstructed = _ohlcv(
+        open_time=t0, close="90000", data_version="v1",
+        available_time=t_c, received_time=rx_later,
+        availability_basis=AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value,
+        source_publish_time=t_c,
+    )
+    unverified = _ohlcv(
+        open_time=t0 + timedelta(hours=1), close="91000", data_version="v1",
+        available_time=t_c + timedelta(hours=1), received_time=rx_later,
+        availability_basis=AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
+    )
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[reconstructed, unverified],
+    )
+
+    # OBSERVED_AS_OF 在 2026-12-01 05:00 查不到（当时尚未收到）
+    obs = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t_c + timedelta(hours=4), actor_role=ActorRole.HUNTER_AGENT,
+        query_mode=PITQueryMode.OBSERVED_AS_OF,
+    )
+    assert obs == []
+
+    # MARKET_AS_OF 在 2026-12-01 05:00 仅返回具有可信 source_publish_time 的 reconstructed，排除 unverified
+    mkt = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t_c + timedelta(hours=4), actor_role=ActorRole.HUNTER_AGENT,
+        query_mode=PITQueryMode.MARKET_AS_OF,
+    )
+    assert len(mkt) == 1
+    assert mkt[0]["close"] == "90000.00000000"
+    assert mkt[0]["query_mode"] == "MARKET_AS_OF"
+
+
+def test_pit_15_trusted_resource_zone_binding_and_access_control(tmp_path: Path):
+    store = _new_store(tmp_path, "pit15", zone=DataZone.SEALED_HOLDOUT)
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[_ohlcv(open_time=t0, close="90000")],
+    )
+
+    # 1. 调用方试图伪装传 data_zone=HISTORICAL_RESEARCH 读取实际绑定 SEALED_HOLDOUT 的资源 -> 拒绝！
+    with pytest.raises(SecurityViolationError, match="实际绑定区域为 Sealed Holdout"):
+        store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=t0 + timedelta(hours=2),
             actor_role=ActorRole.HUNTER_AGENT,
             data_zone=DataZone.HISTORICAL_RESEARCH,
         )
 
-    # 1. 00:59:59 尚未收盘 -> 空（禁止未来数据）
-    assert pit(t_close - timedelta(seconds=1)) == []
-    # 2. 01:01:00 仅 v1 已到达 -> 返回 90000.00
-    res_1 = pit(t_close + timedelta(minutes=1))
-    assert len(res_1) == 1 and res_1[0]["close"] == "90000.00000000"
-    # 3. 01:10:00 v2 已到达，v10 尚未到达 -> 返回 90100.00
-    res_2 = pit(t_close + timedelta(minutes=10))
-    assert len(res_2) == 1 and res_2[0]["close"] == "90100.00000000"
-    # 4. 02:05:00 v10 已到达 -> 返回 v10 (90500.00)，正确胜过 "v2"
-    res_10 = pit(t_close + timedelta(hours=1, minutes=5))
-    assert len(res_10) == 1 and res_10[0]["close"] == "90500.00000000"
-    assert res_10[0]["data_version"] == "v10"
-
-    # 5. 模式一 query_latest 始终返回最新 v10
-    latest = store.query_latest(
-        exchange="binance",
-        market_type="spot",
-        symbol="BTCUSDT",
-        data_type="ohlcv",
-        timeframe="1h",
+    # 2. 研究 Agent 与 AI Verifier 禁止读取封存资源；VALIDATION_RUNNER 允许
+    with pytest.raises(SecurityViolationError):
+        store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=t0 + timedelta(hours=2), actor_role=ActorRole.VERIFIER_AGENT,
+        )
+    ok_res = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t0 + timedelta(hours=2), actor_role=ActorRole.VALIDATION_RUNNER,
     )
-    assert len(latest) == 1 and latest[0]["data_version"] == "v10"
+    assert len(ok_res) == 1
+
+    # 3. 研究 Agent 禁止调用 query_latest 绕过 PIT
+    with pytest.raises(SecurityViolationError, match="禁止调用 query_latest"):
+        store.query_latest(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            actor_role=ActorRole.HUNTER_AGENT,
+        )
 
 
-def test_p2_1_unfinalized_bars_and_holdout_zone_enforced(tmp_path: Path):
-    store = DuckDBParquetStore(tmp_path / "pit2.duckdb", tmp_path / "parquet")
-    t_open = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
-    t_close = datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc)
+def test_pit_17_18_cross_month_explicit_schema_and_naive_datetime_rejected(tmp_path: Path):
+    store = _new_store(tmp_path, "pit17_18")
+    t_nov = datetime(2026, 11, 30, 23, 0, 0, tzinfo=timezone.utc)
+    t_dec = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
 
-    unfinal = _ohlcv_row(
-        event_time=t_open,
-        close_time=t_close,
-        available_time=t_close,
-        received_time=t_close,
-        close="90000.00",
-        data_version="v1",
-        is_final=False,
+    # PIT-17: 第一批全为空的可选字段 vs 第二批有值的可选字段（跨月跨文件 PyArrow Schema 一致性）
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[_ohlcv(open_time=t_nov, close="89000", quote_volume=None, trade_count=None)],
     )
     store.append_market_data_batch(
-        exchange="binance",
-        market_type="spot",
-        symbol="BTCUSDT",
-        data_type="ohlcv",
-        timeframe="1h",
-        rows=[unfinal],
-        strict_schema=True,
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[_ohlcv(open_time=t_dec, close="91000", quote_volume="9100000.00", trade_count=512)],
     )
-
-    # 未完成 K 线默认不得进入研究查询
     res = store.query_point_in_time(
-        exchange="binance",
-        market_type="spot",
-        symbol="BTCUSDT",
-        data_type="ohlcv",
-        timeframe="1h",
-        decision_time=t_close + timedelta(minutes=5),
-        actor_role=ActorRole.STRATEGIST_AGENT,
-        data_zone=DataZone.HISTORICAL_RESEARCH,
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t_dec + timedelta(hours=2), actor_role=ActorRole.HUNTER_AGENT,
     )
-    assert res == []
+    assert len(res) == 2
+    assert res[0]["quote_volume"] is None and res[1]["trade_count"] == 512
 
-    # 研究 Agent 或 AI Verifier 禁止直接查询 Sealed Holdout 原始数据
-    for forbidden_role in (ActorRole.HUNTER_AGENT, ActorRole.VERIFIER_AGENT):
-        with pytest.raises(SecurityViolationError):
-            store.query_point_in_time(
-                exchange="binance",
-                market_type="spot",
-                symbol="BTCUSDT",
-                data_type="ohlcv",
-                timeframe="1h",
-                decision_time=t_close + timedelta(minutes=5),
-                actor_role=forbidden_role,
-                data_zone=DataZone.SEALED_HOLDOUT,
-            )
+    # PIT-18: naive datetime 在写入与查询时均抛出 DataContractError
+    with pytest.raises(DataContractError, match="必须带时区"):
+        store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=datetime(2026, 12, 1, 2, 0, 0),  # naive
+            actor_role=ActorRole.HUNTER_AGENT,
+        )

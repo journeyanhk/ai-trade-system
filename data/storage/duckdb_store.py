@@ -1,25 +1,26 @@
-"""DuckDB + Parquet 增量分区存储与 Point-in-Time 双查询引擎 (P1-02 & PHASE 2.1)。"""
+"""DuckDB + Parquet 增量分区存储、受控资源绑定与 Point-in-Time 双查询引擎 (PHASE 2.1)。"""
 
 from __future__ import annotations
 
 import os
 import uuid
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
-from core.security import ActorRole, DataAccessScope, DataZone, PermissionGuard
+from core.security import ActorRole, DataAccessScope, DataZone, PermissionGuard, SecurityViolationError
 from data.contracts import (
-    BaseMarketRecord,
+    AvailabilityBasis,
+    DataConflictError,
     DataContractError,
-    FundingRateRecord,
-    OHLCVRecord,
-    SpreadSnapshotRecord,
+    NotImplementedDataContractError,
+    to_arrow_table,
+    validate_market_row,
 )
 
 REQUIRED_METADATA_COLUMNS = (
@@ -35,7 +36,17 @@ REQUIRED_METADATA_COLUMNS = (
     "data_version",
 )
 
-TIME_COLUMNS = ("event_time", "available_time", "received_time")
+_MONITOR_AND_REALTIME_ROLES: set[ActorRole] = {
+    ActorRole.SYSTEM_CORE,
+    ActorRole.RISK_ENGINE,
+    ActorRole.EXECUTION_BOT,
+    ActorRole.HUMAN_ADMIN,
+}
+
+
+class PITQueryMode(str, Enum):
+    OBSERVED_AS_OF = "OBSERVED_AS_OF"
+    MARKET_AS_OF = "MARKET_AS_OF"
 
 
 def _ensure_utc(dt: datetime, name: str) -> datetime:
@@ -46,57 +57,100 @@ def _ensure_utc(dt: datetime, name: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _validate_and_normalize_rows(
-    rows: list[dict[str, Any]],
-    *,
-    strict_schema: bool = False,
-) -> list[dict[str, Any]]:
-    if not rows:
-        raise DataContractError("写入 Parquet 的记录不能为空")
-
-    dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for row in rows:
-        for col in REQUIRED_METADATA_COLUMNS:
-            if col not in row or row[col] is None:
-                raise DataContractError(f"缺失必要契约字段 {col!r}（禁止静默填补）")
-
-        dtype = str(row["data_type"]).strip().lower()
-        try:
-            if dtype == "ohlcv" and (strict_schema or "close_time" in row):
-                normalized = OHLCVRecord(**row).model_dump(mode="python")
-            elif dtype == "funding_rate" and (strict_schema or "funding_rate" in row):
-                normalized = FundingRateRecord(**row).model_dump(mode="python")
-            elif dtype == "spread" and (strict_schema or "bid_price" in row):
-                normalized = SpreadSnapshotRecord(**row).model_dump(mode="python")
-            else:
-                normalized = BaseMarketRecord(**row).model_dump(mode="python")
-        except ValidationError as exc:
-            raise DataContractError(f"行情数据契约校验失败: {exc}") from exc
-
-        key = (
-            normalized["exchange"],
-            normalized["market_type"],
-            normalized["symbol"],
-            normalized["data_type"],
-            normalized["timeframe"],
-            normalized["event_time"],
-            normalized["data_version_num"],
-        )
-        prev = dedup.get(key)
-        if prev is None or normalized["received_time"] >= prev["received_time"]:
-            dedup[key] = normalized
-
-    return list(dedup.values())
+def _normalize_result_row(row_dict: dict[str, Any]) -> dict[str, Any]:
+    for k, v in row_dict.items():
+        if isinstance(v, datetime):
+            row_dict[k] = v.astimezone(timezone.utc) if v.tzinfo else v.replace(tzinfo=timezone.utc)
+    return row_dict
+def _identity_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    subtype = row.get("rate_kind", "") if row.get("data_type") == "funding_rate" else ""
+    return (row["event_time"], subtype)
 
 
 class DuckDBParquetStore:
-    """管理本地/云端 Parquet 增量分区文件与 DuckDB Point-in-Time 查询引擎。"""
+    """管理本地/云端 Parquet 增量分区文件、受信任数据区绑定与 DuckDB PIT 查询。"""
 
     def __init__(self, duckdb_path: Path, parquet_root: Path) -> None:
         self.duckdb_path = duckdb_path
         self.parquet_root = parquet_root
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         self.parquet_root.mkdir(parents=True, exist_ok=True)
+        # 受信任的资源->数据区域注册表，不轻信调用方传参
+        self._resource_zones: dict[str, DataZone] = {}
+
+    @staticmethod
+    def resource_key(
+        exchange: str, market_type: str, symbol: str, data_type: str, timeframe: str
+    ) -> str:
+        return f"{exchange}/{market_type}/{symbol}/{data_type}/{timeframe}"
+
+    def register_resource_zone(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        zone: DataZone,
+    ) -> None:
+        key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        self._resource_zones[key] = zone
+
+    def resolve_trusted_zone(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        claimed_zone: DataZone | None = None,
+    ) -> DataZone:
+        """从受信任注册表解析真实 DataZone；未注册资源默认视为 SEALED_HOLDOUT 受限拒绝，不轻信调用方声明。"""
+        key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        trusted = self._resource_zones.get(key)
+        if trusted is None:
+            raise SecurityViolationError(
+                f"未注册受信任数据区域绑定 ({key})，默认拒绝访问（防止伪造 data_zone 绕过）"
+            )
+        if claimed_zone is not None and claimed_zone != trusted:
+            raise SecurityViolationError(
+                f"资源 {key} 实际绑定区域为 {trusted.value}，拒绝调用方越权声明 {claimed_zone.value}"
+            )
+        return trusted
+
+    def _load_existing_fingerprints(self, base_dir: Path) -> dict[tuple[Any, ...], tuple[str, datetime]]:
+        """加载目标分区已有落盘记录的 (event_time, subtype, data_version_num) -> (content_hash, received_time)。"""
+        if not base_dir.exists():
+            return {}
+        files = sorted(base_dir.glob("*/part_*.parquet"))
+        if not files:
+            return {}
+        glob_pattern = str(base_dir / "*" / "part_*.parquet")
+        con = duckdb.connect(str(self.duckdb_path))
+        try:
+            cols_info = con.execute(
+                "DESCRIBE SELECT * FROM read_parquet(?)", [glob_pattern]
+            ).fetchall()
+            col_names = {r[0] for r in cols_info}
+            subtype_expr = "rate_kind" if "rate_kind" in col_names else "''"
+            rows = con.execute(
+                f"""
+                SELECT event_time, {subtype_expr} AS _sub, data_version_num, content_hash, MIN(received_time) AS first_rx
+                FROM read_parquet(?)
+                GROUP BY event_time, _sub, data_version_num, content_hash
+                """,
+                [glob_pattern],
+            ).fetchall()
+            out: dict[tuple[Any, ...], tuple[str, datetime]] = {}
+            for ev_t, sub, ver_num, chash, rx in rows:
+                ev_utc = ev_t.astimezone(timezone.utc) if ev_t.tzinfo else ev_t.replace(tzinfo=timezone.utc)
+                rx_utc = rx.astimezone(timezone.utc) if rx.tzinfo else rx.replace(tzinfo=timezone.utc)
+                out[(ev_utc, sub or "", int(ver_num))] = (str(chash), rx_utc)
+            return out
+        finally:
+            con.close()
 
     def append_market_data_batch(
         self,
@@ -107,41 +161,78 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
         rows: list[dict[str, Any]],
-        strict_schema: bool = False,
     ) -> list[Path]:
-        """正式增量行情批次原子写入接口（按月分区，不可变批次文件，绝不覆盖历史）。"""
-        normalized_rows = _validate_and_normalize_rows(rows, strict_schema=strict_schema)
+        """正式增量行情批次写入（强制完整契约、同版本重复幂等、同版本内容冲突拒绝、不可变月分区）。"""
+        if not rows:
+            raise DataContractError("写入 Parquet 的记录不能为空")
 
-        by_month: dict[str, list[dict[str, Any]]] = {}
-        for r in normalized_rows:
+        validated: list[dict[str, Any]] = []
+        for raw in rows:
+            for col in REQUIRED_METADATA_COLUMNS:
+                if col not in raw or raw[col] is None:
+                    raise DataContractError(f"缺失必要契约字段 {col!r}（禁止静默填补）")
+            try:
+                rec = validate_market_row(data_type, raw)
+            except ValidationError as exc:
+                raise DataContractError(f"行情数据契约校验失败: {exc}") from exc
             if (
-                r["exchange"] != exchange
-                or r["market_type"] != market_type
-                or r["symbol"] != symbol
-                or r["data_type"] != data_type
-                or r["timeframe"] != timeframe
+                rec["exchange"] != exchange
+                or rec["market_type"] != market_type
+                or rec["symbol"] != symbol
+                or rec["data_type"] != data_type
+                or rec["timeframe"] != timeframe
             ):
                 raise DataContractError("批次内记录的分区键与目标分区参数不一致")
+            validated.append(rec)
+
+        # 按 received_time 升序处理，确保同批重复时保留首次可见时间
+        validated.sort(key=lambda r: r["received_time"])
+
+        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
+        existing = self._load_existing_fingerprints(base_dir)
+        seen_in_batch: dict[tuple[Any, ...], str] = {}
+        to_write: list[dict[str, Any]] = []
+
+        for rec in validated:
+            ev_t, sub = _identity_key(rec)
+            fp_key = (ev_t, sub, int(rec["data_version_num"]))
+            chash = str(rec["content_hash"])
+
+            if fp_key in existing:
+                old_hash, _ = existing[fp_key]
+                if old_hash != chash:
+                    raise DataConflictError(
+                        f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
+                    )
+                continue  # 完全相同，幂等跳过并保留历史首次 received_time
+
+            if fp_key in seen_in_batch:
+                if seen_in_batch[fp_key] != chash:
+                    raise DataConflictError(
+                        f"同批次同版本内容冲突: key={fp_key}"
+                    )
+                continue  # 同批重复，幂等跳过并保留最早 received_time
+
+            seen_in_batch[fp_key] = chash
+            to_write.append(rec)
+
+        if not to_write:
+            return []
+
+        by_month: dict[str, list[dict[str, Any]]] = {}
+        for r in to_write:
             ym = r["event_time"].strftime("%Y-%m")
             by_month.setdefault(ym, []).append(r)
 
         written_paths: list[Path] = []
         for ym, month_rows in by_month.items():
-            part_dir = (
-                self.parquet_root
-                / exchange
-                / market_type
-                / symbol
-                / data_type
-                / timeframe
-                / ym
-            )
+            part_dir = base_dir / ym
             part_dir.mkdir(parents=True, exist_ok=True)
             batch_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
             tmp_file = part_dir / f".tmp_part_{batch_id}.parquet"
             final_file = part_dir / f"part_{batch_id}.parquet"
 
-            table = pa.Table.from_pylist(month_rows)
+            table = to_arrow_table(data_type, month_rows)
             pq.write_table(table, tmp_file)
             os.replace(tmp_file, final_file)
             written_paths.append(final_file)
@@ -159,24 +250,17 @@ class DuckDBParquetStore:
         data_type: str = "ohlcv",
     ) -> Path:
         """测试 Fixture 专用写入接口（写入 _test_fixtures 子目录，严禁用于真实行情）。"""
-        enriched = []
-        for r in rows:
-            item = dict(r)
-            item.setdefault("market_type", market_type)
-            item.setdefault("data_type", data_type)
-            item.setdefault("timeframe", timeframe)
-            enriched.append(item)
-        normalized = _validate_and_normalize_rows(enriched, strict_schema=False)
+        if not rows:
+            raise DataContractError("测试 Fixture 记录不能为空")
+        import pyarrow as pa
 
         target_dir = (
             self.parquet_root / "_test_fixtures" / exchange / market_type / symbol / timeframe
         )
         target_dir.mkdir(parents=True, exist_ok=True)
         target_file = target_dir / f"fixture_{uuid.uuid4().hex[:8]}.parquet"
-        pq.write_table(pa.Table.from_pylist(normalized), target_file)
+        pq.write_table(pa.Table.from_pylist(rows), target_file)
         return target_file
-
-    write_ohlcv_parquet = write_test_fixture_parquet
 
     def query_parquet_count(self, parquet_glob_or_file: Path | str) -> int:
         con = duckdb.connect(str(self.duckdb_path))
@@ -196,28 +280,40 @@ class DuckDBParquetStore:
         symbol: str,
         data_type: str,
         timeframe: str,
-        include_unfinalized: bool = False,
+        actor_role: ActorRole,
     ) -> list[dict[str, Any]]:
-        """模式一：查询当前最新数据（按整型 data_version_num DESC, received_time DESC 去重）。"""
-        base_dir = (
-            self.parquet_root / exchange / market_type / symbol / data_type / timeframe
+        """受控最新行情查询：仅限运维/风控/实时监控角色，禁止研究 Agent 绕过 PIT。"""
+        if actor_role not in _MONITOR_AND_REALTIME_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 禁止调用 query_latest，历史研究必须使用受控 query_point_in_time"
+            )
+        trusted_zone = self.resolve_trusted_zone(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
         )
+        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
+
+        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         if not base_dir.exists():
             return []
         glob_pattern = str(base_dir / "*" / "part_*.parquet")
-        final_clause = "TRUE" if include_unfinalized else "is_final = TRUE"
+        partition_sub = ", rate_kind" if data_type == "funding_rate" else ""
         con = duckdb.connect(str(self.duckdb_path))
         try:
+            con.execute("SET TimeZone='UTC'")
             rel = con.execute(
                 f"""
                 SELECT * FROM (
                     SELECT *,
                            ROW_NUMBER() OVER (
-                               PARTITION BY exchange, market_type, symbol, data_type, timeframe, event_time
-                               ORDER BY data_version_num DESC, received_time DESC
+                               PARTITION BY exchange, market_type, symbol, data_type, timeframe, event_time{partition_sub}
+                               ORDER BY data_version_num DESC, received_time ASC
                            ) AS _rn
                     FROM read_parquet(?)
-                    WHERE {final_clause}
+                    WHERE is_final = TRUE
                 ) t
                 WHERE _rn = 1
                 ORDER BY event_time ASC
@@ -227,12 +323,40 @@ class DuckDBParquetStore:
             cols = [d[0] for d in rel.description if d[0] != "_rn"]
             rows = rel.fetchall()
             idx_map = [i for i, d in enumerate(rel.description) if d[0] != "_rn"]
-            return [dict(zip(cols, (r[i] for i in idx_map))) for r in rows]
+            return [_normalize_result_row(dict(zip(cols, (r[i] for i in idx_map)))) for r in rows]
         finally:
             con.close()
 
-    # 向后兼容别名
-    query_deduplicated_series = query_latest
+    def query_unfinalized_monitor(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        actor_role: ActorRole,
+    ) -> list[dict[str, Any]]:
+        """独立未完成 K 线监控接口：仅限实时风控/运维角色读取，研究与策略禁止调用。"""
+        if actor_role not in _MONITOR_AND_REALTIME_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 无权读取未完成 K 线监控数据"
+            )
+        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
+        if not base_dir.exists():
+            return []
+        glob_pattern = str(base_dir / "*" / "part_*.parquet")
+        con = duckdb.connect(str(self.duckdb_path))
+        try:
+            con.execute("SET TimeZone='UTC'")
+            rel = con.execute(
+                "SELECT * FROM read_parquet(?) WHERE is_final = FALSE ORDER BY event_time ASC",
+                [glob_pattern],
+            )
+            cols = [d[0] for d in rel.description]
+            return [_normalize_result_row(dict(zip(cols, r))) for r in rel.fetchall()]
+        finally:
+            con.close()
 
     def query_point_in_time(
         self,
@@ -244,28 +368,51 @@ class DuckDBParquetStore:
         timeframe: str,
         decision_time: datetime,
         actor_role: ActorRole,
-        data_zone: DataZone,
+        data_zone: DataZone | None = None,
+        query_mode: PITQueryMode = PITQueryMode.OBSERVED_AS_OF,
         research_as_of: datetime | None = None,
         data_cutoff: datetime | None = None,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
-        include_unfinalized: bool = False,
+        dataset_version_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """模式二：Point-in-Time 历史决策时刻查询，严格阻断未来数据与越权区访问。"""
-        PermissionGuard.assert_data_zone_access(
-            actor_role, data_zone, DataAccessScope.RAW_DATASET
+        """受控 Point-in-Time 查询：支持 OBSERVED_AS_OF 与 MARKET_AS_OF，强制仅返回已完成数据。"""
+        trusted_zone = self.resolve_trusted_zone(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+            claimed_zone=data_zone,
         )
+        PermissionGuard.assert_data_zone_access(
+            actor_role, trusted_zone, DataAccessScope.RAW_DATASET
+        )
+
         eff_cutoff = _ensure_utc(decision_time, "decision_time")
         if research_as_of is not None:
             eff_cutoff = min(eff_cutoff, _ensure_utc(research_as_of, "research_as_of"))
         if data_cutoff is not None:
             eff_cutoff = min(eff_cutoff, _ensure_utc(data_cutoff, "data_cutoff"))
 
-        where_parts = ["available_time <= ?"]
+        where_parts = ["is_final = TRUE", "available_time <= ?"]
         params: list[Any] = [eff_cutoff]
 
-        if not include_unfinalized:
-            where_parts.append("is_final = TRUE")
+        if query_mode == PITQueryMode.OBSERVED_AS_OF:
+            # 必须同时满足系统实际接收时间 <= effective_cutoff，且排除未经验证终值回补数据
+            where_parts.append("received_time <= ?")
+            params.append(eff_cutoff)
+            where_parts.append("availability_basis != ?")
+            params.append(AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value)
+        elif query_mode == PITQueryMode.MARKET_AS_OF:
+            # 历史市场回补模式：必须具备可信 source_publish_time <= effective_cutoff 且禁止 UNVERIFIED_FINAL_ONLY
+            where_parts.append("availability_basis = ?")
+            params.append(AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value)
+            where_parts.append("source_publish_time IS NOT NULL AND source_publish_time <= ?")
+            params.append(eff_cutoff)
+        else:
+            raise DataContractError(f"不支持的 PITQueryMode: {query_mode!r}")
+
         if start_time is not None:
             where_parts.append("event_time >= ?")
             params.append(_ensure_utc(start_time, "start_time"))
@@ -273,23 +420,23 @@ class DuckDBParquetStore:
             where_parts.append("event_time <= ?")
             params.append(_ensure_utc(end_time, "end_time"))
 
-        base_dir = (
-            self.parquet_root / exchange / market_type / symbol / data_type / timeframe
-        )
+        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         if not base_dir.exists():
             return []
         glob_pattern = str(base_dir / "*" / "part_*.parquet")
         where_sql = " AND ".join(where_parts)
+        partition_sub = ", rate_kind" if data_type == "funding_rate" else ""
 
         con = duckdb.connect(str(self.duckdb_path))
         try:
+            con.execute("SET TimeZone='UTC'")
             rel = con.execute(
                 f"""
                 SELECT * FROM (
                     SELECT *,
                            ROW_NUMBER() OVER (
-                               PARTITION BY exchange, market_type, symbol, data_type, timeframe, event_time
-                               ORDER BY data_version_num DESC, received_time DESC
+                               PARTITION BY exchange, market_type, symbol, data_type, timeframe, event_time{partition_sub}
+                               ORDER BY data_version_num DESC, received_time ASC
                            ) AS _rn
                     FROM read_parquet(?)
                     WHERE {where_sql}
@@ -302,7 +449,13 @@ class DuckDBParquetStore:
             cols = [d[0] for d in rel.description if d[0] != "_rn"]
             rows = rel.fetchall()
             idx_map = [i for i, d in enumerate(rel.description) if d[0] != "_rn"]
-            return [dict(zip(cols, (r[i] for i in idx_map))) for r in rows]
+            result = []
+            for r in rows:
+                item = _normalize_result_row(dict(zip(cols, (r[i] for i in idx_map))))
+                item["query_mode"] = query_mode.value
+                item["dataset_version_id"] = dataset_version_id
+                result.append(item)
+            return result
         finally:
             con.close()
 

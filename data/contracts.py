@@ -185,7 +185,12 @@ class BaseMarketRecord(BaseModel):
                 f"data_version={self.data_version!r} 与 data_version_num={self.data_version_num} 不一致"
             )
         self.data_version_num = parsed_num
-        if self.received_time < self.event_time:
+        # 事前预测资金费率 (PREDICTED) 的观测/接收时间早于目标结算时间 event_time
+        is_predicted_funding = (
+            self.data_type == "funding_rate"
+            and str(getattr(self, "rate_kind", "")).upper() == "PREDICTED"
+        )
+        if not is_predicted_funding and self.received_time < self.event_time:
             raise DataContractError("received_time 不得早于 event_time")
         return self
 
