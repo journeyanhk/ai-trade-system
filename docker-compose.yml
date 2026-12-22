@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aitrader_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aitradersys
+      POSTGRES_USER: aitrader
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aitrader_dev_pass}
+      TZ: UTC
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    # 禁止暴露数据库端口到公网，仅内部网络互通
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aitrader -d aitradersys"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
+
+  core_api:
+    build: .
+    container_name: aitrader_core_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      TRADING_MODE: paper
+      APP_TIMEZONE: Asia/Shanghai
+      DATABASE_URL: postgresql+psycopg://aitrader:${POSTGRES_PASSWORD:-aitrader_dev_pass}@postgres:5432/aitradersys
+      DUCKDB_PATH: /app/data/storage/aitrader.duckdb
+      PARQUET_ROOT: /app/data/parquet
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-change_me_in_production}
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2048M
+
+networks:
+  internal_net:
+    driver: bridge
+
+volumes:
+  pg_data:

@@ -1,0 +1,23 @@
+# 全局核心规则配置（待审批草案 / 默认基线）
+system:
+  name: "AITraderSys"
+  architecture_version: "V2.2"
+  trading_mode: "paper"          # 强制仅允许 paper，禁止改为 live
+  allow_live_trading: false      # 硬锁：禁止实盘
+  require_human_approval: true   # 关键变更必须人工审批
+  timezone_storage: "UTC"
+  timezone_display: "Asia/Shanghai"
+  daily_cutoff_hour_local: 0     # 北京时间 00:00 日界线
+
+precision:
+  money_scale: 8
+  price_scale: 8
+  quantity_scale: 8
+  ratio_scale: 6
+  float_stat_tolerance: 1e-6
+
+security:
+  ai_can_read_live_keys: false
+  ai_can_modify_risk_config: false
+  ai_can_promote_to_live: false
+  ai_can_execute_arbitrary_code: false

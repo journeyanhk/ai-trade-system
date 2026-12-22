@@ -1,0 +1,35 @@
+# 独立风控配置（所有比例均使用小数表示：0.25% = 0.0025）
+risk_limits:
+  # 单笔风险
+  default_risk_per_trade_ratio: "0.0025"     # 0.25%
+  max_risk_per_trade_ratio: "0.005"          # 0.5% 硬上限
+  max_total_planned_risk_ratio: "0.01"       # 1.0% 组合同时承担总计划风险
+
+  # 单日亏损分级（以北京时间 00:00 账户权益为基准）
+  daily_loss_reduce_ratio: "0.01"            # 1.0% 新增风险预算减半
+  daily_loss_pause_ratio: "0.015"            # 1.5% 暂停新增仓位
+  daily_loss_circuit_breaker_ratio: "0.02"   # 2.0% 触发当日熔断
+
+  # 历史最高权益回撤分级（高点持久化，不得因重启或跨日重置）
+  drawdown_reduce_ratio: "0.05"              # 5.0% 总风险预算减半
+  drawdown_pause_ratio: "0.08"               # 8.0% 暂停新增仓位并审查
+  drawdown_circuit_breaker_ratio: "0.10"     # 10.0% 全局熔断
+
+  # 多维度名义敞口与并发限制
+  max_single_symbol_exposure_ratio: "0.20"   # 20%
+  max_single_strategy_exposure_ratio: "0.15" # 15%
+  max_total_exposure_ratio: "0.50"           # 50%
+  max_correlated_group_exposure_ratio: "0.30" # 30%
+  max_concurrent_positions: 3
+
+  # 杠杆与硬禁止项
+  default_leverage: "1"
+  stress_test_only_leverages: ["2", "3"]
+  forbid_martingale: true
+  forbid_loss_averaging_down: true
+  forbid_ai_risk_increase: true
+
+monitoring_thresholds:
+  market_data_max_age_seconds: 60
+  heartbeat_timeout_seconds: 120
+  abnormal_spread_multiplier: "5"

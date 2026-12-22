@@ -1,0 +1,66 @@
+# 市场、交易所与三级资产池配置
+primary_exchange: "binance"
+reserved_exchanges:
+  - "binance"
+  - "okx"
+  - "bybit"
+  - "hyperliquid"
+
+quote_currency: "USDT"
+use_public_market_data_only: true
+
+supported_timeframes:
+  - "1m"
+  - "5m"
+  - "15m"
+  - "1h"
+  - "4h"
+  - "1d"
+
+core_research_timeframes:
+  - "1h"
+  - "4h"
+
+asset_pools:
+  core_pool:
+    description: "核心交易池：允许研究、回测及模拟交易"
+    symbols:
+      - "BTCUSDT"
+      - "ETHUSDT"
+      - "SOLUSDT"
+    require_approval_to_add: true
+  extended_research_pool:
+    description: "扩展研究池：仅允许研究和回测"
+    max_symbols: 20
+    selection_criteria:
+      min_listing_days: 90
+      min_daily_volume_usdt: "10000000"
+      max_spread_ratio: "0.002"
+      min_data_completeness: "0.99"
+  observation_pool:
+    description: "市场观察池：监控费率、成交量、持仓量与流动性异常"
+    enabled: true
+
+isolated_accounts:
+  - account_id: "A_SPOT"
+    name: "A. 现货模拟账户"
+    market_type: "spot"
+    initial_equity_usdt: "10000.00000000"
+    allow_short: false
+    default_leverage: "1"
+    development_phase: 1
+  - account_id: "B_PERP"
+    name: "B. 永续合约模拟账户"
+    market_type: "perp"
+    initial_equity_usdt: "10000.00000000"
+    allow_short: true
+    default_leverage: "1"
+    margin_mode: "isolated"
+    development_phase: 2
+  - account_id: "C_PORTFOLIO"
+    name: "C. 多策略组合验证账户"
+    market_type: "portfolio"
+    initial_equity_usdt: "10000.00000000"
+    allow_short: true
+    default_leverage: "1"
+    development_phase: 3

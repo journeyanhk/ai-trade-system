@@ -1,0 +1,31 @@
+# 研究、AI 预算、防泄漏与 Night Shift 配置
+ai_budget:
+  monthly_budget_usd: "50.00"
+  warning_threshold_ratio: "0.80"    # 80% 告警
+  hard_stop_threshold_ratio: "1.00"  # 100% 停止非必要 AI 任务
+  max_calls_per_task: 20             # 防无限循环调用
+  allow_ai_budget_auto_increase: false
+  model_routing:
+    simple_task: "low_cost_fast"
+    complex_research: "high_reasoning"
+    independent_verification: "strict_reasoning"
+
+data_split_and_leakage:
+  research_ratio: "0.70"             # 前 70% 用于研究开发
+  holdout_ratio: "0.30"              # 后 30% 封存验证
+  walk_forward_train_months: 24
+  walk_forward_test_months: 6
+  hunter_can_access_holdout: false
+  strategist_can_access_holdout: false
+  forbid_silent_missing_fill_zero: true
+
+strategy_factory:
+  max_new_strategies_per_day: 5
+  allow_zero_qualified: true
+
+night_shift:
+  timezone: "Asia/Shanghai"
+  start_time: "02:00"
+  brief_deadline: "07:30"
+  task_timeout_seconds: 3600
+  prevent_duplicate_run: true
