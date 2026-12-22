@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from sqlalchemy import DateTime, create_engine, event, text
+from sqlalchemy import DateTime, create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -51,19 +51,17 @@ class DatabaseManager:
                 Path(db_path).parent.mkdir(parents=True, exist_ok=True)
             self.engine: Engine = create_engine(
                 database_url,
-                connect_args={"check_same_thread": False, "timeout": 30, "isolation_level": None},
+                connect_args={"check_same_thread": False, "timeout": 30},
                 future=True,
             )
 
-            @event.listens_for(self.engine, "connect")
             def _set_sqlite_pragma(dbapi_connection, connection_record):
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.close()
 
-            @event.listens_for(self.engine, "begin")
-            def _do_sqlite_begin(conn):
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            from sqlalchemy import event
+            event.listen(self.engine, "connect", _set_sqlite_pragma)
         else:
             self.engine = create_engine(
                 database_url,
@@ -80,9 +78,11 @@ class DatabaseManager:
         )
 
     @contextmanager
-    def session(self) -> Iterator[Session]:
+    def session(self, *, immediate: bool = False) -> Iterator[Session]:
         db = self.SessionLocal()
         try:
+            if immediate and self.engine.dialect.name == "sqlite":
+                db.execute(text("BEGIN IMMEDIATE"))
             yield db
             db.commit()
         except Exception:

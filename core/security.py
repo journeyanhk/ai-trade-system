@@ -100,46 +100,53 @@ class PermissionGuard:
 
     @staticmethod
     def check_and_audit_holdout_access(
-        db: Session,
+        db: Session | None = None,
         *,
+        db_mgr=None,
         holdout_id: str,
         role: ActorRole,
         actor_id: str,
         scope: DataAccessScope,
     ) -> None:
-        """校验封存区访问权限并强制写入 holdout_access_log 审计记录（无论允许或拒绝）。"""
+        """校验封存区访问权限；拒绝访问事件通过独立短事务持久化，确保不随外层业务回滚而丢失。"""
         allowed = True
         reason = f"allowed:{scope.value}"
         try:
             PermissionGuard.assert_data_zone_access(role, DataZone.SEALED_HOLDOUT, scope)
         except SecurityViolationError as exc:
-            allowed = False
             reason = str(exc)
-            db.add(
-                HoldoutAccessLog(
-                    access_id=new_id("hal"),
-                    holdout_id=holdout_id,
-                    actor_role=role.value,
-                    actor_id=actor_id,
-                    allowed=False,
-                    reason=reason,
-                    accessed_at=utc_now(),
-                )
-            )
-            db.flush()
-            raise
-        db.add(
-            HoldoutAccessLog(
+            log_row = HoldoutAccessLog(
                 access_id=new_id("hal"),
                 holdout_id=holdout_id,
                 actor_role=role.value,
                 actor_id=actor_id,
-                allowed=allowed,
+                allowed=False,
                 reason=reason,
                 accessed_at=utc_now(),
             )
+            if db_mgr is not None:
+                with db_mgr.session(immediate=True) as audit_db:
+                    audit_db.add(log_row)
+            elif db is not None:
+                db.add(log_row)
+                db.flush()
+            raise
+
+        ok_row = HoldoutAccessLog(
+            access_id=new_id("hal"),
+            holdout_id=holdout_id,
+            actor_role=role.value,
+            actor_id=actor_id,
+            allowed=allowed,
+            reason=reason,
+            accessed_at=utc_now(),
         )
-        db.flush()
+        if db_mgr is not None:
+            with db_mgr.session(immediate=True) as audit_db:
+                audit_db.add(ok_row)
+        elif db is not None:
+            db.add(ok_row)
+            db.flush()
 
     @staticmethod
     def assert_can_approve_config_or_risk(role: ActorRole, *, is_human_approved: bool) -> None:

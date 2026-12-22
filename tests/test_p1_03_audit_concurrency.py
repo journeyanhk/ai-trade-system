@@ -39,7 +39,7 @@ def test_p1_03_concurrent_writes_and_idempotency(tmp_path: Path):
 
     # 多线程并发写入 12 条审计记录
     def write_one(idx: int):
-        with db_mgr.session() as db:
+        with db_mgr.session(immediate=True) as db:
             AuditService.append(
                 db,
                 event_type="CONCURRENT_TEST",
