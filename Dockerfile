@@ -19,4 +19,4 @@ COPY . /app
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic upgrade head && python cli.py serve --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head && python cli.py bootstrap && python cli.py serve --host 0.0.0.0 --port 8000"]

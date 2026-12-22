@@ -247,25 +247,28 @@ def test_18_minimal_closed_loop_api_and_auth(tmp_path: Path):
     db_url = f"sqlite+pysqlite:///{tmp_path / 'api.db'}"
     _run_alembic_upgrade(db_url)
     settings = _make_settings(tmp_path, db_url)
-    app = create_app(settings)
+    bootstrap_system(settings)
+    app = create_app(settings, run_bootstrap=False)
     client = TestClient(app)
 
-    # 未鉴权访问受保护接口被拒绝
+    # 未鉴权访问受保护接口（含 /ui）均被拒绝
     assert client.get("/status").status_code == 401
     assert client.get("/accounts").status_code == 401
+    assert client.get("/ui").status_code == 401
 
     headers = {"X-Admin-Token": "test_secret_token"}
     health = client.get("/health").json()
-    assert health["status"] == "OK"
+    assert health["status"] == "ALIVE"
     assert health["trading_mode"] == "paper"
 
     st = client.get("/status", headers=headers).json()
     assert st["status"] == "READY"
+    assert st["allow_new_risk"] is False
     assert st["audit_chain_valid"] is True
 
     accs = client.get("/accounts", headers=headers).json()
     assert len(accs) == 3
 
-    ui = client.get("/ui")
+    ui = client.get("/ui", headers=headers)
     assert ui.status_code == 200
     assert "A_SPOT" in ui.text

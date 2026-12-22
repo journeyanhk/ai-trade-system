@@ -1,17 +1,16 @@
-"""PHASE 1 FastAPI 健康检查、内部只读状态接口及轻量级中文状态页。"""
+"""PHASE 1.1 FastAPI 健康/就绪检查、鉴权管理接口及只读内部状态页（无隐式写入副作用）。"""
 
 from __future__ import annotations
 
 import hmac
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy import desc, select
 
 from agents.budget import AIBudgetService
-from core.bootstrap import BootstrapResult, bootstrap_system
+from core.bootstrap import bootstrap_system
 from core.config_service import ConfigService
 from core.database import DatabaseManager
-from core.logging_audit import AuditService
 from core.models import AuditLog, KillSwitchState, SystemHeartbeat
 from core.readiness import OperationalReadinessService
 from core.settings import AppSettings, get_settings
@@ -20,38 +19,63 @@ from data.storage.duckdb_store import DuckDBParquetStore
 from portfolio.accounts import AccountService
 
 
-def create_app(settings: AppSettings | None = None) -> FastAPI:
+def create_app(settings: AppSettings | None = None, *, run_bootstrap: bool = False) -> FastAPI:
     cfg = settings or get_settings()
     app = FastAPI(
-        title="AITraderSys V2.2 — PHASE 1 基础设施状态服务",
-        version="0.1.0",
+        title="AITraderSys V2.2 — 基础设施状态服务",
+        version="0.1.1",
     )
 
-    boot_res, db_mgr, duck_store = bootstrap_system(cfg)
+    if run_bootstrap:
+        _, db_mgr, duck_store = bootstrap_system(cfg)
+    else:
+        db_mgr = DatabaseManager(cfg.database_url)
+        duck_store = DuckDBParquetStore(cfg.duckdb_path, cfg.parquet_root)
+
     app.state.settings = cfg
-    app.state.boot_result = boot_res
     app.state.db_mgr = db_mgr
     app.state.duck_store = duck_store
 
-    def require_admin_token(x_admin_token: str | None = Header(default=None)) -> str:
+    def require_admin_token(
+        x_admin_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> str:
         expected = app.state.settings.admin_api_token
-        if not x_admin_token or not hmac.compare_digest(x_admin_token, expected):
+        token = x_admin_token
+        if not token and authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not token or not hmac.compare_digest(token, expected):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="未授权访问：缺少或无效的 X-Admin-Token",
+                detail="未授权访问：缺少或无效的管理凭据",
             )
         return "human_admin"
 
     @app.get("/health")
     def health():
-        db_ok, db_err = app.state.db_mgr.check_health()
-        duck_ok, duck_err = app.state.duck_store.check_health()
-        overall = "OK" if (db_ok and duck_ok) else "DEGRADED"
+        """公开存活探针：仅返回最小状态，不暴露内部数据库错误详情。"""
         return {
-            "status": overall,
+            "status": "ALIVE",
+            "service_alive": True,
             "trading_mode": app.state.settings.trading_mode,
-            "database": {"healthy": db_ok, "error": db_err},
-            "duckdb": {"healthy": duck_ok, "error": duck_err},
+        }
+
+    @app.get("/readiness")
+    def readiness(response: Response):
+        """独立就绪检查：关键依赖或配置缺失时返回 503，不暴露内部错误堆栈。"""
+        report = OperationalReadinessService.evaluate(
+            settings=app.state.settings,
+            db_mgr=app.state.db_mgr,
+            duck_store=app.state.duck_store,
+        )
+        if not report.infrastructure_ready:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {
+            "infrastructure_ready": report.infrastructure_ready,
+            "execution_enabled": report.execution_enabled,
+            "allow_new_risk": report.allow_new_risk,
+            "risk_reduction_available": report.risk_reduction_available,
+            "degraded_reasons": report.degraded_reasons,
         }
 
     @app.get("/status", dependencies=[Depends(require_admin_token)])
@@ -61,7 +85,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             db_mgr=app.state.db_mgr,
             duck_store=app.state.duck_store,
         )
-        if not report.infrastructure_ready and "database_unavailable" in report.degraded_reasons:
+        if "database_unavailable" in report.degraded_reasons:
             return {
                 "status": "DEGRADED",
                 "service_alive": report.service_alive,
@@ -75,11 +99,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         with app.state.db_mgr.session() as db:
             snap = ConfigService.get_active_snapshot(db) if report.config_version_id else None
             bundle = ConfigService.parse_snapshot_bundle(snap) if snap else None
-            budget = (
-                AIBudgetService.get_status(db, bundle.research.ai_budget)
-                if bundle
-                else None
-            )
+            budget = AIBudgetService.get_status(db, bundle.research.ai_budget) if bundle else None
             hb = db.get(SystemHeartbeat, "core_platform")
             return {
                 "status": "READY" if report.infrastructure_ready else "DEGRADED",
@@ -109,9 +129,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/accounts", dependencies=[Depends(require_admin_token)])
     def list_accounts():
-        db_ok, db_err = app.state.db_mgr.check_health()
+        db_ok, _ = app.state.db_mgr.check_health()
         if not db_ok:
-            raise HTTPException(status_code=503, detail=f"数据库不可用（安全降级）: {db_err}")
+            raise HTTPException(status_code=503, detail="服务降级：数据库暂不可用")
         with app.state.db_mgr.session() as db:
             rows = AccountService.list_accounts(db)
             return [
@@ -203,16 +223,19 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 for r in rows
             ]
 
-    @app.get("/ui", response_class=HTMLResponse)
+    @app.get("/ui", response_class=HTMLResponse, dependencies=[Depends(require_admin_token)])
     def internal_status_page():
-        db_ok, _ = app.state.db_mgr.check_health()
+        report = OperationalReadinessService.evaluate(
+            settings=app.state.settings,
+            db_mgr=app.state.db_mgr,
+            duck_store=app.state.duck_store,
+        )
         accounts_html = ""
         cfg_ver = "N/A"
-        if db_ok:
+        if "database_unavailable" not in report.degraded_reasons:
             with app.state.db_mgr.session() as db:
-                snap = ConfigService.get_active_snapshot(db)
-                if snap:
-                    cfg_ver = f"v{snap.version_num} ({snap.config_hash[:12]}...)"
+                if report.config_version_num:
+                    cfg_ver = f"v{report.config_version_num} ({(report.config_hash or '')[:12]}...)"
                 for a in AccountService.list_accounts(db):
                     accounts_html += (
                         f"<tr><td>{a.account_id}</td><td>{a.name}</td>"
@@ -221,14 +244,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     )
         html = f"""<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>AITraderSys V2.2 — PHASE 1 状态面板</title>
+<head><meta charset="utf-8"><title>AITraderSys V2.2 — 状态面板</title>
 <style>body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}}
 table{{width:100%;border-collapse:collapse;background:#fff;margin-top:12px}}th,td{{border:1px solid #cbd5e1;padding:8px;text-align:left}}
 .badge{{display:inline-block;padding:4px 10px;border-radius:6px;background:#dcfce7;color:#166534;font-weight:600}}</style>
 </head>
 <body>
-<h1>AITraderSys V2.2 — 基础设施内部状态页 (PHASE 1)</h1>
-<p>运行模式：<span class="badge">{app.state.settings.trading_mode.upper()} ONLY</span> | 数据库健康：<b>{db_ok}</b> | 当前配置快照：<code>{cfg_ver}</code></p>
+<h1>AITraderSys V2.2 — 基础设施内部状态页</h1>
+<p>运行模式：<span class="badge">{app.state.settings.trading_mode.upper()} ONLY</span> | 基础设施就绪：<b>{report.infrastructure_ready}</b> | 允许新增风险：<b>{report.allow_new_risk}</b> | 配置快照：<code>{cfg_ver}</code></p>
 <h2>A/B/C 隔离模拟账户</h2>
 <table><thead><tr><th>账户ID</th><th>名称</th><th>市场类型</th><th>当前权益</th><th>默认杠杆</th></tr></thead>
 <tbody>{accounts_html}</tbody></table>
@@ -238,4 +261,4 @@ table{{width:100%;border-collapse:collapse;background:#fff;margin-top:12px}}th,t
     return app
 
 
-app = create_app()
+app = create_app(run_bootstrap=False)
