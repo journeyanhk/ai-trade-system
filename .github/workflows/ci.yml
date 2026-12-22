@@ -1,0 +1,92 @@
+name: PHASE 1.1 CI (SQLite + PostgreSQL 16 + Docker Compose)
+
+on:
+  push:
+    branches: ["main", "fix/phase1-review"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  unit-and-sqlite-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Run SQLite & unit tests with coverage
+        run: |
+          pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing
+      - name: Run minimal closed-loop CLI verification
+        run: |
+          alembic upgrade head
+          python cli.py bootstrap
+          python cli.py readiness
+          python cli.py status
+          python cli.py verify-audit
+
+  postgres-16-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: aitradersys_test
+          POSTGRES_USER: aitrader
+          POSTGRES_PASSWORD: ci_pg_strong_password_2026
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Run PostgreSQL 16 integration & recovery tests
+        env:
+          PG_TEST_DATABASE_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_test
+        run: |
+          pytest tests/test_postgres_integration.py -v
+
+  docker-compose-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify Docker Compose stack
+        env:
+          APP_ENV: production
+          POSTGRES_PASSWORD: ci_compose_strong_password_2026
+          ADMIN_API_TOKEN: ci_admin_token_at_least_16_chars
+          API_PORT: "18000"
+        run: |
+          docker compose build
+          docker compose up -d
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18000/readiness; then
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:18000/health | grep -q '"ALIVE"'
+          curl -sf http://127.0.0.1:18000/readiness | grep -q '"infrastructure_ready":true'
+          curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/status | grep -q '"allow_new_risk":false'
+          docker compose restart core_api
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:18000/readiness; then
+              break
+            fi
+            sleep 2
+          done
+          docker compose down -v

@@ -12,8 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.lock /app/requirements.lock
-RUN pip install --no-cache-dir -r /app/requirements.lock
+COPY requirements-runtime.txt /app/requirements-runtime.txt
+RUN pip install --no-cache-dir -r /app/requirements-runtime.txt
 
 COPY . /app
 
