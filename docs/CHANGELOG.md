@@ -1,5 +1,13 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.2-patch1] - 2026-12-22 (PHASE 2.2 独立审查整改)
+- `P0-01`：移除 `2分钟` 启发式可信判定，新增 `ESTIMATED_CONSERVATIVE_MODEL`，将 `UNVERIFIED_FINAL_ONLY` 排除出严格 PIT 与 `query_latest`。
+- `P0-02`：新增 `data/collectors/ingestion.py` (`MarketIngestionService`) 隔离未完成 K 线监控缓存并实现确定性修订版本管理（`v1/v2/...`）；`content_hash` 排除请求观察元数据。
+- `P0-03`：K 线收盘增加 `request_start_time < close_time` 跨边界保护、`check_server_time` 时钟偏差检查及原始 `closeTime` 边界校验。
+- `P0-04`：分离 `fetch_funding_rate_history`（`SETTLED`）与 `fetch_current_funding_snapshot`（`INDICATIVE`），取消硬编码 `8h` 周期与编造 `next_funding_time`。
+- `P1-01~P1-04`：新增 `data/service.py` (`PlatformDataService.initialize_from_runtime`) 落地 `TD-P2-01`；严格 `exchangeInfo` (`INCOMPLETE`/`ELIGIBLE`)；HTTP 418 非阻塞冷却与代理脱敏；大小写敏感周期（拒绝 `"1M"`）。
+- 新增 `tests/test_phase2_2_review_fixes.py`（`EX-01`~`EX-18`）与 `scripts/probe_binance_public.py`，全量 `98 passed`（92% 覆盖率）。
+
 ## [0.2.2-dev] - 2026-12-22 (PHASE 2.2 交易所公开行情适配器)
 - 新增 `data/collectors/base.py`：`ExchangeAdapter` 统一抽象（严禁传入任何交易密钥）、`initialize_trusted_data_store`（落地 `TD-P2-01`，由受信任组件初始化并冻结资源绑定）。
 - 新增 `data/collectors/binance.py`：`BinancePublicAdapter`（Spot + USDT-M Perp 公开 REST K线/Funding/Spread/ExchangeInfo，支持代理与限流退避重试）及多交易所预留工厂（`okx`, `bybit`, `hyperliquid`）。
