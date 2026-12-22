@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from core.config_schema import ConfigValidationError, load_and_validate_config_dir
-from core.security import ActorRole, DataZone, PermissionGuard, SecurityViolationError
+from core.security import ActorRole, DataAccessScope, DataZone, PermissionGuard, SecurityViolationError
 from core.settings import AppSettings, LiveTradingForbiddenError
 from core.time_utils import shanghai_day_bounds_utc, shanghai_trading_day, to_shanghai
 from core.types import PrecisionError, quantize_money, to_decimal, validate_ratio
@@ -116,8 +116,18 @@ def test_15_unauthorized_modifications_and_holdout_blocked():
         PermissionGuard.assert_data_zone_access(ActorRole.HUNTER_AGENT, DataZone.SEALED_HOLDOUT)
     with pytest.raises(SecurityViolationError):
         PermissionGuard.assert_data_zone_access(ActorRole.STRATEGIST_AGENT, DataZone.SEALED_HOLDOUT)
-    # 独立 Verifier 允许访问 Sealed Holdout
-    PermissionGuard.assert_data_zone_access(ActorRole.VERIFIER_AGENT, DataZone.SEALED_HOLDOUT)
+    # AI Verifier 禁止自由读取 Sealed Holdout 原始测试集，仅允许读聚合审查报告
+    with pytest.raises(SecurityViolationError):
+        PermissionGuard.assert_data_zone_access(
+            ActorRole.VERIFIER_AGENT, DataZone.SEALED_HOLDOUT, DataAccessScope.RAW_DATASET
+        )
+    PermissionGuard.assert_data_zone_access(
+        ActorRole.VERIFIER_AGENT, DataZone.SEALED_HOLDOUT, DataAccessScope.AGGREGATED_REVIEW_REPORT
+    )
+    # 确定性 Validation Runner 允许读取 Sealed Holdout 原始测试集
+    PermissionGuard.assert_data_zone_access(
+        ActorRole.VALIDATION_RUNNER, DataZone.SEALED_HOLDOUT, DataAccessScope.RAW_DATASET
+    )
 
     # AI 不得直接将策略升级为 PAPER_APPROVED
     with pytest.raises(SecurityViolationError):
