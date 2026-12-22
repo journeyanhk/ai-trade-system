@@ -1,4 +1,4 @@
-"""P1-07 隔离临时库备份与恢复演练测试（绝不触碰运行库）。"""
+"""P1-07 & R3-02 隔离临时库备份恢复演练与禁止自动选容器参数校验测试。"""
 
 from __future__ import annotations
 
@@ -72,3 +72,56 @@ def test_p1_07_isolated_backup_restore_and_overwrite_protection(tmp_path: Path):
         check=True,
     )
     assert "RESTORE_OK:sqlite:accounts=3" in res_ok.stdout
+
+
+def test_r3_02_reject_missing_or_unknown_mode_and_incomplete_container_params(tmp_path: Path):
+    dummy_bak = tmp_path / "dummy.gz"
+    dummy_bak.write_bytes(b"")
+
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    # 1. 未指定模式直接拒绝
+    r1 = subprocess.run(["bash", "scripts/backup_db.sh", str(tmp_path)], env=clean_env, capture_output=True, text=True)
+    assert r1.returncode == 1
+    assert "BACKUP_MODE" in r1.stderr
+
+    r2 = subprocess.run(["bash", "scripts/restore_db.sh", str(dummy_bak)], env=clean_env, capture_output=True, text=True)
+    assert r2.returncode == 1
+    assert "RESTORE_MODE" in r2.stderr
+
+    # 2. 未知模式或未知参数直接拒绝
+    r3 = subprocess.run(
+        ["bash", "scripts/backup_db.sh", str(tmp_path)],
+        env={**clean_env, "BACKUP_MODE": "auto"},
+        capture_output=True,
+        text=True,
+    )
+    assert r3.returncode == 1
+
+    r4 = subprocess.run(
+        ["bash", "scripts/restore_db.sh", "--unknown-flag", str(dummy_bak)],
+        env={**clean_env, "RESTORE_MODE": "sqlite"},
+        capture_output=True,
+        text=True,
+    )
+    assert r4.returncode == 1
+
+    # 3. pg_container 缺少 POSTGRES_DB / POSTGRES_USER 时拒绝
+    r5 = subprocess.run(
+        ["bash", "scripts/backup_db.sh", str(tmp_path)],
+        env={**clean_env, "BACKUP_MODE": "pg_container", "PG_CONTAINER": "some_pg"},
+        capture_output=True,
+        text=True,
+    )
+    assert r5.returncode == 2
+    assert "POSTGRES_DB" in r5.stderr
+
+    # 4. pg_url 缺少 PG_DATABASE_URL 时拒绝
+    r6 = subprocess.run(
+        ["bash", "scripts/backup_db.sh", str(tmp_path)],
+        env={**clean_env, "BACKUP_MODE": "pg_url"},
+        capture_output=True,
+        text=True,
+    )
+    assert r6.returncode == 2
+    assert "PG_DATABASE_URL" in r6.stderr
