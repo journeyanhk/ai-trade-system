@@ -264,7 +264,8 @@ def test_18_minimal_closed_loop_api_and_auth(tmp_path: Path):
     st = client.get("/status", headers=headers).json()
     assert st["status"] == "READY"
     assert st["allow_new_risk"] is False
-    assert st["audit_chain_valid"] is True
+    assert st["audit_tail_valid"] is True
+    assert st["audit_full_last_status"] == "NOT_CHECKED"
 
     accs = client.get("/accounts", headers=headers).json()
     assert len(accs) == 3

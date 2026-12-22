@@ -44,7 +44,8 @@ def test_p0_01_default_phase1_execution_and_new_risk_disabled(tmp_path: Path):
     assert report.infrastructure_ready is True
     assert report.execution_enabled is False
     assert report.allow_new_risk is False
-    assert report.risk_reduction_available is True
+    assert report.risk_reduction_permitted is True
+    assert report.risk_reduction_available is False
     assert "execution_engine_not_implemented_phase1" in report.degraded_reasons
 
 
@@ -90,6 +91,7 @@ def test_p0_01_active_kill_switch_blocks_execution_but_allows_risk_reduction(tmp
     assert report.infrastructure_ready is True
     assert report.execution_enabled is False
     assert report.allow_new_risk is False
+    assert report.risk_reduction_permitted is True
     assert report.risk_reduction_available is True
     assert "kill_switch_active:GLOBAL" in report.degraded_reasons
 
@@ -115,7 +117,7 @@ def test_p0_01_audit_corruption_and_missing_config_and_db_down(tmp_path: Path):
     assert report.execution_enabled is False
     assert report.allow_new_risk is False
     assert "missing_active_config" in report.degraded_reasons
-    assert "audit_chain_corrupted" in report.degraded_reasons
+    assert "audit_tail_corrupted" in report.degraded_reasons
 
     # 2. 数据库不可用时进入完全安全降级
     bad_db = DatabaseManager("postgresql+psycopg://bad:bad@127.0.0.1:59999/none?connect_timeout=1")

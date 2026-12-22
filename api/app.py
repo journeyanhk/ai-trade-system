@@ -72,9 +72,12 @@ def create_app(settings: AppSettings | None = None, *, run_bootstrap: bool = Fal
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return {
             "infrastructure_ready": report.infrastructure_ready,
+            "bootstrap_phase": report.bootstrap_phase,
             "execution_enabled": report.execution_enabled,
             "allow_new_risk": report.allow_new_risk,
+            "risk_reduction_permitted": report.risk_reduction_permitted,
             "risk_reduction_available": report.risk_reduction_available,
+            "missing_states": report.missing_states,
             "degraded_reasons": report.degraded_reasons,
         }
 
@@ -90,9 +93,12 @@ def create_app(settings: AppSettings | None = None, *, run_bootstrap: bool = Fal
                 "status": "DEGRADED",
                 "service_alive": report.service_alive,
                 "infrastructure_ready": report.infrastructure_ready,
+                "bootstrap_phase": report.bootstrap_phase,
                 "execution_enabled": report.execution_enabled,
                 "allow_new_risk": report.allow_new_risk,
+                "risk_reduction_permitted": report.risk_reduction_permitted,
                 "risk_reduction_available": report.risk_reduction_available,
+                "missing_states": report.missing_states,
                 "degraded_reasons": report.degraded_reasons,
                 "trading_mode": report.trading_mode,
             }
@@ -105,9 +111,12 @@ def create_app(settings: AppSettings | None = None, *, run_bootstrap: bool = Fal
                 "status": "READY" if report.infrastructure_ready else "DEGRADED",
                 "service_alive": report.service_alive,
                 "infrastructure_ready": report.infrastructure_ready,
+                "bootstrap_phase": report.bootstrap_phase,
                 "execution_enabled": report.execution_enabled,
                 "allow_new_risk": report.allow_new_risk,
+                "risk_reduction_permitted": report.risk_reduction_permitted,
                 "risk_reduction_available": report.risk_reduction_available,
+                "missing_states": report.missing_states,
                 "degraded_reasons": report.degraded_reasons,
                 "active_kill_switches": report.active_kill_switches,
                 "trading_mode": report.trading_mode,
@@ -123,7 +132,9 @@ def create_app(settings: AppSettings | None = None, *, run_bootstrap: bool = Fal
                     "monthly_limit_usd": str(budget.monthly_limit_usd),
                     "state": budget.state,
                 } if budget else None,
-                "audit_chain_valid": report.audit_tail_valid,
+                "audit_tail_valid": report.audit_tail_valid,
+                "audit_full_last_status": report.audit_full_last_status,
+                "audit_full_last_checked_at": report.audit_full_last_checked_at,
                 "last_heartbeat_shanghai": to_shanghai(hb.last_heartbeat_at).isoformat() if hb else None,
             }
 

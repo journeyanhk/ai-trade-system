@@ -38,6 +38,7 @@ def main() -> int:
         res, _, _ = bootstrap_system(settings)
         print(json.dumps({
             "status": res.status,
+            "bootstrap_phase": res.bootstrap_phase.value,
             "trading_mode": res.trading_mode,
             "db_healthy": res.db_healthy,
             "duckdb_healthy": res.duckdb_healthy,
@@ -45,6 +46,8 @@ def main() -> int:
             "config_version_num": res.config_version_num,
             "config_hash": res.config_hash,
             "accounts_count": res.accounts_count,
+            "missing_states": res.missing_states,
+            "recovery_instructions": res.recovery_instructions,
             "degraded_reason": res.degraded_reason,
         }, ensure_ascii=False, indent=2))
         return 0 if (res.db_healthy and res.duckdb_healthy and res.status == "READY") else 1
@@ -59,12 +62,16 @@ def main() -> int:
         print(json.dumps({
             "service_alive": report.service_alive,
             "infrastructure_ready": report.infrastructure_ready,
+            "bootstrap_phase": report.bootstrap_phase,
             "execution_enabled": report.execution_enabled,
             "allow_new_risk": report.allow_new_risk,
+            "risk_reduction_permitted": report.risk_reduction_permitted,
             "risk_reduction_available": report.risk_reduction_available,
+            "missing_states": report.missing_states,
             "degraded_reasons": report.degraded_reasons,
             "config_version_num": report.config_version_num,
             "audit_tail_valid": report.audit_tail_valid,
+            "audit_full_last_status": report.audit_full_last_status,
         }, ensure_ascii=False, indent=2))
         return 0 if report.infrastructure_ready else 1
 

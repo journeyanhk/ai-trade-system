@@ -195,6 +195,20 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
 
 
+class SystemBootstrapState(Base):
+    """持久化系统首次初始化标记，用于区分 FIRST_INITIALIZATION 与 INCOMPLETE_STATE。"""
+
+    __tablename__ = "system_bootstrap_state"
+
+    bootstrap_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="GLOBAL")
+    initialized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    bootstrap_version: Mapped[str] = mapped_column(String(16), nullable=False, default="V2.2")
+    expected_accounts_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    expected_kill_switches_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    initialized_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class SystemHeartbeat(Base):
     __tablename__ = "system_heartbeats"
 
