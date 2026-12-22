@@ -81,6 +81,7 @@ def _new_store(
             data_type=dtype,
             timeframe=tf,
             zone=zone,
+            actor_role=ActorRole.SYSTEM_CORE,
         )
     return store
 

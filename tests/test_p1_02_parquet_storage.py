@@ -51,6 +51,7 @@ def test_p1_02_multi_batch_append_preserves_history_and_deduplicates(tmp_path: P
         data_type="ohlcv",
         timeframe="1h",
         zone=DataZone.HISTORICAL_RESEARCH,
+        actor_role=ActorRole.SYSTEM_CORE,
     )
     t1 = datetime(2026, 11, 30, 23, 0, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)

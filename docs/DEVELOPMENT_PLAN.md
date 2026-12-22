@@ -2,8 +2,8 @@
 
 1. **PHASE 1**：项目规则与基础设施（已完成）
 2. **PHASE 2（数据中心，7 个独立可验收子阶段）**：
-   - **PHASE 2.1**：数据契约及 Point-in-Time（`data/contracts.py`、`query_latest` vs `query_point_in_time`、整型 `data_version_num` 排序、`TD-01` 落地）—— **已完成**
-   - **PHASE 2.2**：交易所公开行情适配器（`ExchangeAdapter`、`BinancePublicAdapter`）
+   - **PHASE 2.1**：数据契约及 Point-in-Time（`data/contracts.py`、`query_latest` vs `query_point_in_time`、整型 `data_version_num` 排序、`TD-01` 落地）—— **已验收 (`2c89d5a`)**
+   - **PHASE 2.2**：交易所公开行情适配器（`ExchangeAdapter`、`BinancePublicAdapter`、`TD-P2-01` 初始化注册与冻结）—— **已完成（待人工验收）**
    - **PHASE 2.3**：历史行情下载与增量补齐（不可变批次、断点续传、禁止静默填补）
      - **前置验收要求（P1-C）**：历史指纹增量读取优化（避免每次追加扫描全部历史文件）、同分区写入并发协调、大规模重复批次幂等验证、中断恢复及批次发布完整性。
    - **PHASE 2.4**：多周期 K 线生成（仅聚合已完成 K 线，`available_time = max(component available/received_time)`）

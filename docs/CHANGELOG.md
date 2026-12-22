@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.2-dev] - 2026-12-22 (PHASE 2.2 交易所公开行情适配器)
+- 新增 `data/collectors/base.py`：`ExchangeAdapter` 统一抽象（严禁传入任何交易密钥）、`initialize_trusted_data_store`（落地 `TD-P2-01`，由受信任组件初始化并冻结资源绑定）。
+- 新增 `data/collectors/binance.py`：`BinancePublicAdapter`（Spot + USDT-M Perp 公开 REST K线/Funding/Spread/ExchangeInfo，支持代理与限流退避重试）及多交易所预留工厂（`okx`, `bybit`, `hyperliquid`）。
+- 移动 `httpx`/`httpcore` 至 `requirements-runtime.txt` 与 `requirements-runtime.lock`。
+- 新增 `tests/test_phase2_2_exchange_adapters.py`（5 项测试），全量 `92 passed`（92% 覆盖率），并完成 Binance 公开接口实测连通。
+
 ## [0.2.1-patch2] - 2026-12-22 (PHASE 2.1 FINAL REVIEW PATCH)
 - `R2-P0-01`：支持同版本跨批反序写入保留最早 `received_time` 证据；三类模型统一重算并校验 `content_hash` 与 `revision_id`。
 - `R2-P0-02`：所有正式读取入口统一 `_authorize_formal_data_access` 边界；支持 `freeze_resource_registry` 与冲突重绑定拒绝；`Sealed Holdout` 原始数据默认关闭。

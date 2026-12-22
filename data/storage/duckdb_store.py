@@ -102,7 +102,7 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
         zone: DataZone,
-        actor_role: ActorRole = ActorRole.SYSTEM_CORE,
+        actor_role: ActorRole,
     ) -> None:
         if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
             raise SecurityViolationError(
