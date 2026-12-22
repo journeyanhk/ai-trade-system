@@ -20,4 +20,20 @@
 | **P2-02** | 区分运行与测试依赖 | 已确认 | `Dockerfile` 直接安装了包含测试工具的 `requirements.lock` | 新增 `requirements-runtime.txt` 与 `requirements-dev.txt`，`Dockerfile` 仅装运行依赖 | `requirements-runtime.txt`, `requirements-dev.txt`, `Dockerfile` | `df39303` | — | CI `docker build` 验证 | 否 |
 | **P2-03** | 可配置部署参数 | 已确认 | `docker-compose.yml` 固定 `container_name` 与部分参数 | 移除固定 `container_name`，全量支持环境变量配置，健康检查改用 `/readiness` | `docker-compose.yml` | `a765cb3` | — | CI `docker compose` 验证 | 否 |
 | **P2-04** | 模拟执行占位语义 | 已确认 | 占位返回 `PHASE1_STUB_ACCEPTED` 语义不准确 | 改为返回 `EXECUTION_DISABLED` 与 `NOT_IMPLEMENTED` | `bot/paper/adapters.py` | `462904a` | `test_p2_04_*` | PASS (SQLite) | 否 |
-| **P2-05** | 可追溯测试与覆盖率报告 | 已确认 | 缺乏覆盖率及 Commit 关联报告 | 运行 `pytest --cov`（94% 覆盖率）并写入 `docs/TEST_REPORT.md` | `docs/TEST_REPORT.md` | 本次文档提交 | 全量 52 项 | PASS (94% 覆盖率) | 否 |
+| **P2-05** | 可追溯测试与覆盖率报告 | 已确认 | 缺乏覆盖率及 Commit 关联报告 | 运行 `pytest --cov` 并写入 `docs/TEST_REPORT.md` | `docs/TEST_REPORT.md` | `413589f` | 全量测试 | PASS | 否 |
+
+---
+
+## PHASE 1.2 第二次独立源码审查整改（基线 `413589f`）
+
+| 问题编号 | 问题描述 | 是否确认 | 根本原因 | 修改方式 | 涉及文件 | 对应 Commit ID | 对应测试函数 | 测试执行结果 | 是否仍有未完成部分 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **R2-P0-01** | 关键状态缺失恢复问题 | 已确认 | `bootstrap_system` 无持久初始化标记，缺失账户或 Kill Switch 时可能被重新初始化；`risk_reduction_available` 在 PHASE 1 误报为 True | 新增 `system_bootstrap_state` 表与 `BootstrapPhase` 四态机；已初始化库缺失配置/账户/Kill Switch 拒绝自动重建并进入 `RECOVERY_REQUIRED`；账户检查核对 ID 集合、字段与预算；区分 `risk_reduction_permitted=True` 与 `risk_reduction_available=False` | `core/models.py`, `core/bootstrap.py`, `core/readiness.py`, `api/app.py`, `cli.py`, `alembic/versions/e5f6a7b8c9d0_*.py` | `95dad8a` | `test_r2_p0_01_*` (7项) + `test_p0_01_*` (4项) | PASS (SQLite) | 否 |
+| **R2-P0-02** | PostgreSQL 测试数据库保护 | 已确认 | 仅校验 postgresql 前缀，缺乏库名与显式清理标记保护，且 CI 缺变量时可能跳过 | 新增 `tests/pg_test_guard.py` 强制校验 `PG_TEST_ALLOW_CLEANUP=1` 与 `_test` 库名，禁止清理 `aitradersys`；CI 缺变量直接 `pytest.fail` | `tests/pg_test_guard.py`, `tests/test_r2_p0_02_pg_guard.py`, `tests/test_postgres_integration.py` | `1574106` | `test_r2_p0_02_*` | PASS (本地) + CI PG16 | 否 |
+| **R2-P0-03** | 配置发布校验和并发一致性 | 已确认 | 未对构造后被改属性的 `BundleConfig` 重校验；`version_num` 全局唯一而非 `(scope, version_num)` 唯一；初始化身份未明确为 `SYSTEM_BOOTSTRAP` | 发布前 `BundleConfig.model_validate` 完整重校验；PG `pg_advisory_xact_lock` 串行锁；迁移 `f6a7b8c9d0e1` 改为 `(scope, version_num)` 组合唯一；明确 `SYSTEM_BOOTSTRAP` vs `HUMAN_APPROVED:<id>` | `core/models.py`, `core/config_service.py`, `alembic/versions/f6a7b8c9d0e1_*.py` | `d70f4e4` | `test_r2_p0_03_*` (3项) + `test_pg_full_*` 并发审批 | PASS (SQLite) + CI PG16 | 否 |
+| **R2-P0-04** | 补全 CI 及真实恢复验证 | 已确认 | Docker 重启等待缺少超时失败判断；缺少真实容器重启/PG 备份恢复/老库升级测试 | CI 补全超时失败与脱敏日志、4 阶段真实容器重启与数据卷重建核对 9 项指标、独立源/目标 PG16 备份恢复演练、原始 `a8d8de4e9b06` 老库升级兼容测试 | `.github/workflows/ci.yml` | `1574106` | CI `postgres-16-integration` & `docker-compose-verification` | 推送后由 CI 实测 | 待查看本轮 CI Run 结果 |
+| **R2-P1-03** | 拒绝访问日志真实持久化 | 已确认 | 拒绝访问与外层事务共享 session，外层回滚会丢失拒绝日志 | `check_and_audit_holdout_access` 改用独立短事务提交拒绝记录后再抛异常 | `core/database.py`, `core/security.py` | `44171d4` | `test_p1_06_data_zone_access_matrix_and_audit_logging` | PASS (SQLite) | 否 |
+| **R2-P1-04** | 审计状态语义与 PG 并发审计 | 已确认 | `audit_chain_valid` 容易被误解为完整历史检查 | 明确区分 `audit_tail_valid`、`audit_full_last_status`、`audit_full_last_checked_at`；新增 PG 多连接并发审计测试 | `core/readiness.py`, `api/app.py`, `tests/test_postgres_integration.py` | `95dad8a` / `1574106` | `test_18` + `test_pg_full_*` 并发审计 | PASS (SQLite) + CI PG16 | 否 |
+| **R2-P1-05** | 恢复依赖可复现安装 | 已确认 | `Dockerfile` 与 CI 之前使用非精确版本范围文件 | 生成分离的 `requirements-runtime.lock` 与 `requirements-dev.lock` 供 Docker 与 CI 精确复现 | `requirements-runtime.lock`, `requirements-dev.lock`, `Dockerfile`, `.github/workflows/ci.yml` | `1574106` | CI `docker compose build` | 推送后由 CI 实测 | 否 |
+| **R2-P1-01** | AI 预算并发（延期） | 已确认 | 空月份无预占行时跨连接并发需要按月锁表 | 列入 `DEVELOPMENT_PLAN.md` PHASE 3 强制前置门槛 | `docs/DEVELOPMENT_PLAN.md` | 本次文档提交 | — | 已立项延期 | 是（P3 前完成） |
+| **R2-P1-02** | Point-in-Time 行情数据（延期） | 已确认 | 需支持 `decision_time`/`research_as_of` 与版本号排序（`v2` vs `v10`） | 列入 `DEVELOPMENT_PLAN.md` PHASE 2 首批强制任务 | `docs/DEVELOPMENT_PLAN.md` | 本次文档提交 | — | 已立项延期 | 是（P2 首批完成） |

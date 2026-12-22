@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.1.2] - 2026-12-22 (PHASE 1.2 二次审查最终整改)
+- **R2-P0-01**：新增 `system_bootstrap_state` 与 `BootstrapPhase` 四态机，禁止已初始化库缺状态时自动重建，区分 `risk_reduction_permitted` 与 `risk_reduction_available`。
+- **R2-P0-02**：新增 `pg_test_guard` 防止测试误清理正式数据库，CI 缺 PG 变量直接失败。
+- **R2-P0-03**：配置发布前完整重校验、`(scope, version_num)` 组合唯一、PG 并发咨询锁、明确 `SYSTEM_BOOTSTRAP` 与 `HUMAN_APPROVED` 身份。
+- **R2-P0-04 & R2-P1-05**：生成 `requirements-runtime.lock` / `requirements-dev.lock`；CI 补全真实容器重启/数据卷重建、PG16 备份恢复演练与原始 `a8d8de4e9b06` 老库升级兼容测试。
+- **R2-P1-03 & R2-P1-04**：拒绝访问审计采用独立短事务持久化；明确区分 `audit_tail_valid` 与 `audit_full_last_status`。
+
 ## [0.1.1] - 2026-12-22 (PHASE 1.1 审查整改)
 - **P0-01**：新增 `OperationalReadinessService`，移除硬编码 `allow_new_risk=True`，Kill Switch 缺失视为阻断。
 - **P0-02**：新增数据库级部分唯一索引 `uq_config_active_per_scope`、并发审批锁、哈希校验与已初始化无 `ACTIVE` 保护。

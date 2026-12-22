@@ -10,5 +10,5 @@
 - **回滚至空库**：`alembic downgrade base`
 
 ## 3. 服务重启恢复协议
-- 重启后严格从数据库恢复 `ACTIVE` 配置快照、`paper_accounts`（含 `peak_equity`）及 `kill_switch_states`，不重置权益高点或已触发熔断。
-- 关键依赖缺失时 `/readiness` 返回 `503`，`allow_new_risk=False`。
+- 重启后严格根据 `system_bootstrap_state` 区分 `FIRST_INITIALIZATION`、`NORMAL_RESTART`、`INCOMPLETE_STATE` 与 `RECOVERY_REQUIRED`；已初始化库缺失配置、账户或 Kill Switch 时拒绝自动重建或解除熔断。
+- 关键依赖或核心状态缺失时 `/readiness` 返回 `503`，`execution_enabled=False`、`allow_new_risk=False`、`risk_reduction_available=False`（PHASE 1 未实现执行器，但风控策略层 `risk_reduction_permitted=True` 不禁止未来减仓）。
