@@ -119,16 +119,22 @@ def compute_record_content_hash(payload: dict[str, Any], *, exclude_fields: set[
 
 def _finalize_derived_identity(record: BaseModel) -> None:
     """统一计算并验证 content_hash 与 revision_id，禁止外部传入与业务内容不一致的派生字段。"""
+    exclude = {
+        "received_time",
+        "revision_id",
+        "content_hash",
+        "request_start_time",
+        "request_end_time",
+        "observed_time",
+    }
+    if (
+        getattr(record, "availability_basis", None) == AvailabilityBasis.OBSERVED_LIVE.value
+        and getattr(record, "available_time", None) == getattr(record, "received_time", None)
+    ):
+        exclude.add("available_time")
     expected_hash = compute_record_content_hash(
         record.model_dump(mode="python"),
-        exclude_fields={
-            "received_time",
-            "revision_id",
-            "content_hash",
-            "request_start_time",
-            "request_end_time",
-            "observed_time",
-        },
+        exclude_fields=exclude,
     )
     expected_rev = f"rev_{expected_hash[:12]}"
     cur_hash = getattr(record, "content_hash", None)
@@ -188,7 +194,7 @@ class BaseMarketRecord(BaseModel):
 
     @field_validator("timeframe")
     @classmethod
-    def check_timeframe(cls, v: str) -> str:
+    def check_timeframe(cls, v: str, info) -> str:
         # 严禁将月线 '1M' 静默转为分钟线 '1m'
         if not isinstance(v, str) or not v.strip():
             raise DataContractError("timeframe 不能为空")
@@ -197,6 +203,9 @@ class BaseMarketRecord(BaseModel):
             raise DataContractError(
                 f"timeframe 严格区分大小写，拒绝非标准写法: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）"
             )
+        dtype = str((info.data or {}).get("data_type", "")).strip().lower()
+        if raw == "unknown" and dtype == "funding_rate":
+            return raw
         if raw not in TIMEFRAME_SECONDS:
             raise DataContractError(f"不支持的 timeframe: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）")
         return raw
@@ -328,6 +337,7 @@ class FundingRateRecord(BaseMarketRecord):
     rate_kind: str  # PREDICTED | INDICATIVE | SETTLED (禁止默认)
     next_funding_time: datetime | None = None
     funding_interval_hours: int | None = None
+    funding_interval_status: str | None = None  # CONFIRMED | ESTIMATED | UNKNOWN
 
     @field_validator("funding_rate", mode="before")
     @classmethod
@@ -362,6 +372,17 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("FundingRateRecord 仅适用于 perp 永续合约市场")
         if self.rate_kind == "SETTLED" and self.available_time < self.event_time:
             raise DataContractError("SETTLED 资金费率不得早于结算时间 event_time 对外可用")
+        if self.funding_interval_status is None:
+            self.funding_interval_status = "UNKNOWN" if self.timeframe == "unknown" else "CONFIRMED"
+        else:
+            norm_st = self.funding_interval_status.strip().upper()
+            if norm_st not in {"CONFIRMED", "ESTIMATED", "UNKNOWN"}:
+                raise DataContractError(f"非法的 funding_interval_status: {self.funding_interval_status!r}")
+            self.funding_interval_status = norm_st
+        if self.timeframe == "unknown" and self.funding_interval_status != "UNKNOWN":
+            raise DataContractError("timeframe='unknown' 时 funding_interval_status 必须为 UNKNOWN")
+        if self.funding_interval_status == "UNKNOWN" and self.funding_interval_hours is not None:
+            raise DataContractError("未知周期不得保留非空 funding_interval_hours")
         _finalize_derived_identity(self)
         return self
 
@@ -446,6 +467,7 @@ ARROW_SCHEMAS: dict[str, pa.Schema] = {
             pa.field("rate_kind", pa.string(), nullable=False),
             pa.field("next_funding_time", _UTC_TS, nullable=True),
             pa.field("funding_interval_hours", pa.int64(), nullable=True),
+            pa.field("funding_interval_status", pa.string(), nullable=False),
         ]
     ),
     "spread": pa.schema(

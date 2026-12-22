@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from data.contracts import validate_market_row
+from core.security import ActorRole, SecurityViolationError
+from data.contracts import AvailabilityBasis, DataConflictError, DataContractError, validate_market_row
 from data.storage.duckdb_store import DuckDBParquetStore
+
+_UNFINALIZED_CACHE_ROLES: set[ActorRole] = {
+    ActorRole.SYSTEM_CORE,
+    ActorRole.RISK_ENGINE,
+    ActorRole.EXECUTION_BOT,
+    ActorRole.HUMAN_ADMIN,
+}
 
 
 class MarketIngestionService:
@@ -28,9 +37,15 @@ class MarketIngestionService:
         symbol: str,
         timeframe: str,
         event_time: datetime,
+        actor_role: ActorRole,
     ) -> dict[str, Any] | None:
-        key = (exchange, market_type, symbol, timeframe, event_time.astimezone(timezone.utc))
-        return self._unfinalized_cache.get(key)
+        if actor_role not in _UNFINALIZED_CACHE_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 禁止读取未完成 K 线监控缓存"
+            )
+        key = (exchange, market_type.strip().lower(), symbol.upper(), timeframe, event_time.astimezone(timezone.utc))
+        cached = self._unfinalized_cache.get(key)
+        return copy.deepcopy(cached) if cached is not None else None
 
     def _load_existing_versions(
         self,
@@ -40,8 +55,8 @@ class MarketIngestionService:
         symbol: str,
         data_type: str,
         timeframe: str,
-    ) -> dict[tuple[Any, ...], list[tuple[int, str]]]:
-        """返回 (event_time, subtype) -> [(data_version_num, content_hash_without_version), ...]。"""
+    ) -> dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime]]]:
+        """返回 (event_time, subtype) -> [(data_version_num, biz_sig, availability_basis, first_rx), ...]（按版本升序）。"""
         base_dir = self.store.parquet_root / exchange / market_type / symbol / data_type / timeframe
         if not base_dir.exists() or not list(base_dir.glob("*/part_*.parquet")):
             return {}
@@ -54,7 +69,7 @@ class MarketIngestionService:
             subtype_expr = "rate_kind" if "rate_kind" in col_names else "''"
             extra_cols = []
             if data_type == "ohlcv":
-                extra_cols = ["open", "high", "low", "close", "volume", "is_final"]
+                extra_cols = ["open", "high", "low", "close", "volume", "quote_volume", "trade_count", "is_final"]
             elif data_type == "funding_rate":
                 extra_cols = ["funding_rate", "rate_kind", "is_final"]
             elif data_type == "spread":
@@ -62,19 +77,23 @@ class MarketIngestionService:
             extra_sql = ", ".join(extra_cols)
             rows = con.execute(
                 f"""
-                SELECT DISTINCT event_time, {subtype_expr} AS _sub, data_version_num, {extra_sql}
+                SELECT event_time, {subtype_expr} AS _sub, data_version_num, availability_basis,
+                       MIN(received_time) AS first_rx, {extra_sql}
                 FROM read_parquet(?)
-                ORDER BY data_version_num ASC
+                GROUP BY event_time, _sub, data_version_num, availability_basis, {extra_sql}
+                ORDER BY data_version_num ASC, first_rx ASC
                 """,
                 [glob_pattern],
             ).fetchall()
-            out: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...]]]] = {}
+            out: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
             for r in rows:
                 ev_t = r[0].astimezone(timezone.utc) if r[0].tzinfo else r[0].replace(tzinfo=timezone.utc)
                 sub = r[1] or ""
                 vnum = int(r[2])
-                biz_sig = tuple(r[3:])
-                out.setdefault((ev_t, sub), []).append((vnum, biz_sig))
+                basis = str(r[3])
+                first_rx = r[4].astimezone(timezone.utc) if r[4].tzinfo else r[4].replace(tzinfo=timezone.utc)
+                biz_sig = tuple(r[5:])
+                out.setdefault((ev_t, sub), []).append((vnum, biz_sig, basis, first_rx))
             return out
         finally:
             con.close()
@@ -82,7 +101,16 @@ class MarketIngestionService:
     @staticmethod
     def _business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any, ...]:
         if data_type == "ohlcv":
-            return (rec["open"], rec["high"], rec["low"], rec["close"], rec["volume"], rec["is_final"])
+            return (
+                rec["open"],
+                rec["high"],
+                rec["low"],
+                rec["close"],
+                rec["volume"],
+                rec.get("quote_volume"),
+                rec.get("trade_count"),
+                rec["is_final"],
+            )
         if data_type == "funding_rate":
             return (rec["funding_rate"], rec["rate_kind"], rec["is_final"])
         if data_type == "spread":
@@ -99,19 +127,30 @@ class MarketIngestionService:
         timeframe: str,
         records: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """连续采集写入：未完成入监控缓存，已完成按业务内容分配确定性版本并幂等写入。"""
+        """连续采集写入：未完成入监控缓存，已完成按当前最新有效状态分配确定性版本并保护观察证据。"""
         unfinalized_updated = 0
         final_candidates: list[dict[str, Any]] = []
 
+        norm_mtype = market_type.strip().lower()
+        norm_sym = symbol.upper()
         for raw in records:
             rec = validate_market_row(data_type, raw)
+            if (
+                rec["exchange"] != exchange
+                or rec["market_type"] != norm_mtype
+                or rec["symbol"] != norm_sym
+                or rec["data_type"] != data_type
+                or rec["timeframe"] != timeframe
+            ):
+                raise DataContractError(
+                    f"写入记录分区身份与目标 ({exchange}/{norm_mtype}/{norm_sym}/{data_type}/{timeframe}) 不一致"
+                )
             if not rec["is_final"]:
-                key = (exchange, market_type, symbol, timeframe, rec["event_time"])
+                key = (exchange, norm_mtype, norm_sym, timeframe, rec["event_time"])
                 self._unfinalized_cache[key] = rec
                 unfinalized_updated += 1
                 continue
-            # 若此前有未完成缓存且现在已变为正式完成，清理未完成缓存
-            cache_key = (exchange, market_type, symbol, timeframe, rec["event_time"])
+            cache_key = (exchange, norm_mtype, norm_sym, timeframe, rec["event_time"])
             self._unfinalized_cache.pop(cache_key, None)
             final_candidates.append(rec)
 
@@ -119,7 +158,7 @@ class MarketIngestionService:
             return {"written_paths": [], "unfinalized_updated": unfinalized_updated, "assigned_versions": []}
 
         existing_map = self._load_existing_versions(
-            exchange=exchange, market_type=market_type, symbol=symbol,
+            exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
             data_type=data_type, timeframe=timeframe,
         )
         to_append: list[dict[str, Any]] = []
@@ -129,26 +168,44 @@ class MarketIngestionService:
             sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
             id_key = (rec["event_time"], sub)
             biz_sig = self._business_signature(data_type, rec)
+            rec_basis = rec["availability_basis"]
+            rec_rx = rec["received_time"]
             known = existing_map.get(id_key, [])
 
-            matched_ver: int | None = None
-            max_ver = 0
-            for vnum, existing_sig in known:
-                if vnum > max_ver:
-                    max_ver = vnum
-                if existing_sig == biz_sig and matched_ver is None:
-                    matched_ver = vnum
+            if not known:
+                target_ver = 1
+                known.append((target_ver, biz_sig, rec_basis, rec_rx))
+                existing_map[id_key] = known
+            else:
+                latest_ver, latest_sig, latest_basis, latest_rx = known[-1]
+                max_ver = max(item[0] for item in known)
+                if biz_sig == latest_sig:
+                    if (
+                        latest_basis == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
+                        and rec_basis != AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
+                    ):
+                        # 已有未验证终值，后取得可信观察证据：分配新正式版本保留可信来源语义
+                        target_ver = max_ver + 1
+                        known.append((target_ver, biz_sig, rec_basis, rec_rx))
+                    elif (
+                        rec_rx < latest_rx
+                        and rec_basis != AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
+                    ):
+                        # 先写较晚记录再补更早可信观察证据：保留同版本更早 received_time
+                        target_ver = latest_ver
+                        known[-1] = (latest_ver, latest_sig, latest_basis, rec_rx)
+                    else:
+                        assigned_versions.append(f"v{latest_ver}")
+                        continue
+                else:
+                    if rec_rx < latest_rx:
+                        raise DataConflictError(
+                            f"反序导入冲突：新记录 received_time ({rec_rx.isoformat()}) 早于当前最新有效版本 v{latest_ver} ({latest_rx.isoformat()})，无法可靠判定修订顺序"
+                        )
+                    target_ver = max_ver + 1
+                    known.append((target_ver, biz_sig, rec_basis, rec_rx))
 
-            if matched_ver is not None:
-                # 已有完全相同业务内容的正式版本：幂等跳过写入，保留首次观察证据
-                assigned_versions.append(f"v{matched_ver}")
-                continue
-
-            next_ver = max_ver + 1
-            target_ver_str = f"v{next_ver}"
-            existing_map.setdefault(id_key, []).append((next_ver, biz_sig))
-
-            # 使用新分配的确定性版本号重算派生字段并校验
+            target_ver_str = f"v{target_ver}"
             clean_row = dict(rec)
             clean_row["data_version"] = target_ver_str
             clean_row.pop("data_version_num", None)
