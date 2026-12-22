@@ -83,10 +83,12 @@ jobs:
         env:
           CI: "true"
           PG_TEST_DATABASE_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_test
-          PG_TEST_ALLOW_CLEANUP: "1"
+          PG_TEST_ISOLATED_INSTANCE: "1"
         run: |
           mkdir -p reports
           pytest tests/test_postgres_integration.py -v --junitxml=reports/junit-pg16.xml
+          # R3-03: 严禁全量 SKIPPED 获得绿色结果
+          python3 -c "import xml.etree.ElementTree as ET; r=ET.parse('reports/junit-pg16.xml').getroot(); ts=r if r.tag=='testsuite' else r.find('testsuite'); tests=int(ts.attrib['tests']); skipped=int(ts.attrib['skipped']); assert tests>0 and skipped==0, f'PG16 tests={tests}, skipped={skipped}'"
 
       - name: Verify Legacy PHASE 1 (a8d8de4e9b06) Upgrade & Data Preservation
         env:
