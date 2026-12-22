@@ -130,15 +130,16 @@ def initialize_trusted_data_store(
                     zone=DataZone.HISTORICAL_RESEARCH,
                     actor_role=actor_role,
                 )
-            store.register_resource_zone(
-                exchange=primary_exchange,
-                market_type="perp",
-                symbol=symbol,
-                data_type="funding_rate",
-                timeframe="8h",
-                zone=DataZone.HISTORICAL_RESEARCH,
-                actor_role=actor_role,
-            )
+            for funding_tf in ("1h", "4h", "8h"):
+                store.register_resource_zone(
+                    exchange=primary_exchange,
+                    market_type="perp",
+                    symbol=symbol,
+                    data_type="funding_rate",
+                    timeframe=funding_tf,
+                    zone=DataZone.HISTORICAL_RESEARCH,
+                    actor_role=actor_role,
+                )
             for mtype in ("spot", "perp"):
                 store.register_resource_zone(
                     exchange=primary_exchange,

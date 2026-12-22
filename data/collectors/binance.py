@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -54,7 +55,7 @@ def _parse_positive_decimal(val: Any) -> Decimal | None:
         return None
     try:
         d = Decimal(str(val).strip())
-        return d if d > Decimal("0") else None
+        return d if (d.is_finite() and d > Decimal("0")) else None
     except (InvalidOperation, ValueError):
         return None
 
@@ -72,7 +73,10 @@ class BinancePublicAdapter(ExchangeAdapter):
         max_retries: int = 3,
         backoff_base_seconds: float = 0.5,
         default_418_cooldown_seconds: float = 60.0,
+        max_retry_wait_seconds: float = 30.0,
         max_clock_skew_seconds: float = 5.0,
+        clock_ttl_seconds: float = 60.0,
+        close_safety_window_seconds: float = 2.0,
         proxy_url: str | None = None,
         transport: httpx.BaseTransport | None = None,
         clock_fn=utc_now,
@@ -85,11 +89,15 @@ class BinancePublicAdapter(ExchangeAdapter):
         self.max_retries = max_retries
         self.backoff_base_seconds = backoff_base_seconds
         self.default_418_cooldown_seconds = default_418_cooldown_seconds
+        self.max_retry_wait_seconds = max_retry_wait_seconds
         self.max_clock_skew_seconds = max_clock_skew_seconds
+        self.clock_ttl_seconds = clock_ttl_seconds
+        self.close_safety_window_seconds = close_safety_window_seconds
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
         self.cooldown_until: datetime | None = None
         self.last_clock_offset_seconds: float | None = None
+        self._clock_cache: dict[str, dict[str, Any]] = {}
 
         effective_proxy = proxy_url or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
         self._sanitized_proxy = _sanitize_url(effective_proxy)
@@ -113,7 +121,7 @@ class BinancePublicAdapter(ExchangeAdapter):
             return fallback
         try:
             v = float(raw_val.strip())
-            return v if v > 0 else fallback
+            return v if (math.isfinite(v) and v > 0) else fallback
         except (ValueError, TypeError):
             return fallback
 
@@ -138,14 +146,19 @@ class BinancePublicAdapter(ExchangeAdapter):
                         f"Binance 触发 HTTP 418 IP 封禁预警，进入 {cooldown_sec}s 冷却受限状态: {path}"
                     )
                 if resp.status_code == 429:
-                    if attempt >= self.max_retries:
-                        raise ExchangeRateLimitError(
-                            f"Binance 公开接口触发 HTTP 429 限流且重试耗尽: {path}"
-                        )
                     delay = self._parse_retry_after(
                         resp.headers.get("Retry-After"),
                         self.backoff_base_seconds * (2**attempt),
                     )
+                    if delay > self.max_retry_wait_seconds:
+                        self.cooldown_until = self._clock_fn() + timedelta(seconds=delay)
+                        raise ExchangeRateLimitError(
+                            f"Binance HTTP 429 Retry-After ({delay}s) 超过最大等待阈值 {self.max_retry_wait_seconds}s，进入非阻塞冷却: {path}"
+                        )
+                    if attempt >= self.max_retries:
+                        raise ExchangeRateLimitError(
+                            f"Binance 公开接口触发 HTTP 429 限流且重试耗尽: {path}"
+                        )
                     self._sleep_fn(delay)
                     continue
                 if resp.status_code >= 500:
@@ -193,11 +206,34 @@ class BinancePublicAdapter(ExchangeAdapter):
         if not isinstance(data, dict) or "serverTime" not in data:
             raise ExchangeAdapterError(f"Binance 时间接口返回格式异常: {data!r}")
         server_time = _ms_to_utc(data["serverTime"])
+        rtt = max((req_end - req_start).total_seconds(), 0.0)
         local_mid = req_start + (req_end - req_start) / 2
         offset = (server_time - local_mid).total_seconds()
         self.last_clock_offset_seconds = offset
         is_healthy = abs(offset) <= self.max_clock_skew_seconds
+        self._clock_cache[mtype] = {
+            "server_time": server_time,
+            "offset": offset,
+            "rtt": rtt,
+            "is_healthy": is_healthy,
+            "synced_at": req_end,
+        }
         return server_time, offset, is_healthy
+
+    def _get_valid_clock_state(self, *, market_type: str, now: datetime) -> tuple[bool, float, float]:
+        """获取未过期的交易所参考时钟状态，返回 (clock_trusted, offset_sec, rtt_sec)。"""
+        cached = self._clock_cache.get(market_type)
+        if cached is not None:
+            age = (now - cached["synced_at"]).total_seconds()
+            if 0.0 <= age <= self.clock_ttl_seconds:
+                return bool(cached["is_healthy"]), float(cached["offset"]), float(cached["rtt"])
+        try:
+            _, offset, is_healthy = self.check_server_time(market_type=market_type)
+            rtt = float(self._clock_cache[market_type]["rtt"])
+            return is_healthy, offset, rtt
+        except ExchangeAdapterError:
+            self._clock_cache.pop(market_type, None)
+            return False, 0.0, 0.0
 
     def fetch_ohlcv(
         self,
@@ -211,7 +247,7 @@ class BinancePublicAdapter(ExchangeAdapter):
         observation_mode: str = "historical_backfill",  # live | historical_backfill
         latency_model_version: str | None = None,
         estimated_latency_seconds: float | None = None,
-        verify_clock_skew: bool = False,
+        verify_clock_skew: bool | None = None,
     ) -> list[dict[str, Any]]:
         if not isinstance(timeframe, str) or timeframe.strip() != timeframe or timeframe not in TIMEFRAME_SECONDS or timeframe == "8h":
             raise DataContractError(f"Binance OHLCV 不支持或非标准大小写周期: {timeframe!r}")
@@ -237,9 +273,14 @@ class BinancePublicAdapter(ExchangeAdapter):
         if start_time is not None and end_time is not None and start_time > end_time:
             raise DataContractError("start_time 不得晚于 end_time")
 
-        clock_ok = True
-        if verify_clock_skew:
-            _, _, clock_ok = self.check_server_time(market_type=mtype)
+        should_verify_clock = (observation_mode == "live") if verify_clock_skew is None else verify_clock_skew
+        clock_trusted = True
+        clock_offset = 0.0
+        clock_rtt = 0.0
+        if should_verify_clock:
+            clock_trusted, clock_offset, clock_rtt = self._get_valid_clock_state(
+                market_type=mtype, now=self._clock_fn()
+            )
 
         req_start = self._clock_fn()
         raw_klines = self._get_json(base_url, path, params)
@@ -269,8 +310,25 @@ class BinancePublicAdapter(ExchangeAdapter):
             open_time = _ms_to_utc(open_ms)
             close_time = open_time + tf_delta
 
-            # 保守完成确认：必须请求开始时间与响应结束时间均 >= close_time，且时钟未异常
-            is_final = bool(clock_ok and req_start >= close_time and req_end >= close_time)
+            # 保守完成确认：结合本地请求区间、修正后的交易所可信时间与收盘安全窗口
+            if observation_mode == "live":
+                if should_verify_clock:
+                    est_server_start = req_start + timedelta(seconds=clock_offset - clock_rtt / 2.0)
+                    est_server_end = req_end + timedelta(seconds=clock_offset - clock_rtt / 2.0)
+                    safe_close = close_time + timedelta(seconds=self.close_safety_window_seconds)
+                    is_final = bool(
+                        clock_trusted
+                        and req_start >= close_time
+                        and req_end >= close_time
+                        and est_server_start >= safe_close
+                        and est_server_end >= safe_close
+                    )
+                else:
+                    is_final = bool(req_start >= close_time and req_end >= close_time)
+            else:
+                # 历史回补：明显远离收盘边界 (>1h) 按历史保守完成处理；临近边界仍严格校验
+                far_from_close = (req_start - close_time) > timedelta(hours=1)
+                is_final = bool(far_from_close or (req_start >= close_time and req_end >= close_time))
 
             if not is_final:
                 basis = AvailabilityBasis.OBSERVED_LIVE.value
@@ -351,15 +409,39 @@ class BinancePublicAdapter(ExchangeAdapter):
         if not isinstance(settled_list, list):
             raise ExchangeAdapterError("Binance fundingRate 响应应为数组")
 
-        # 若未显式传入周期，从相邻两条结算时间差推导（至少需要2条），否则回退配置/默认并注明
-        inferred_hours = funding_interval_hours
-        if inferred_hours is None and len(settled_list) >= 2:
-            t_a = int(settled_list[0]["fundingTime"])
-            t_b = int(settled_list[1]["fundingTime"])
-            diff_h = round(abs(t_b - t_a) / 3600000)
-            if diff_h in {1, 4, 8}:
-                inferred_hours = diff_h
-        tf_str = f"{inferred_hours}h" if inferred_hours in {1, 4, 8} else "8h"
+        # R2-P0-03: 严禁未经确认默认回退 8h；区分 CONFIRMED / ESTIMATED / UNKNOWN
+        if funding_interval_hours is not None:
+            if funding_interval_hours not in {1, 4, 8}:
+                raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
+            tf_str = f"{funding_interval_hours}h"
+            interval_status = "CONFIRMED"
+            inferred_hours: int | None = funding_interval_hours
+        elif len(settled_list) < 2:
+            tf_str = "unknown"
+            interval_status = "UNKNOWN"
+            inferred_hours = None
+        else:
+            sorted_times = sorted(int(x["fundingTime"]) for x in settled_list)
+            diffs_h = {
+                round((sorted_times[i + 1] - sorted_times[i]) / 3600000)
+                for i in range(len(sorted_times) - 1)
+                if sorted_times[i + 1] > sorted_times[i]
+            }
+            if len(diffs_h) == 1:
+                only_h = next(iter(diffs_h))
+                if only_h in {1, 4, 8}:
+                    tf_str = f"{only_h}h"
+                    interval_status = "ESTIMATED"
+                    inferred_hours = only_h
+                else:
+                    tf_str = "unknown"
+                    interval_status = "UNKNOWN"
+                    inferred_hours = None
+            else:
+                # 历史周期发生变更或存在缺口 -> 标记 UNKNOWN，绝不静默转为 8h
+                tf_str = "unknown"
+                interval_status = "UNKNOWN"
+                inferred_hours = None
 
         records: list[dict[str, Any]] = []
         for item in settled_list:
@@ -390,6 +472,7 @@ class BinancePublicAdapter(ExchangeAdapter):
                 # 不自行编造 next_funding_time；无真实来源时保持 None
                 "next_funding_time": None,
                 "funding_interval_hours": inferred_hours,
+                "funding_interval_status": interval_status,
                 # 历史 REST 无法证明首次发布时间，标为 UNVERIFIED_FINAL_ONLY
                 "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
                 "source_publish_time": None,
@@ -418,7 +501,14 @@ class BinancePublicAdapter(ExchangeAdapter):
 
         next_ft = _ms_to_utc(prem["nextFundingTime"]) if prem.get("nextFundingTime") else None
         obs_time = _ms_to_utc(prem["time"]) if prem.get("time") else req_end
-        tf_str = f"{funding_interval_hours}h" if funding_interval_hours in {1, 4, 8} else "8h"
+        if funding_interval_hours is not None:
+            if funding_interval_hours not in {1, 4, 8}:
+                raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
+            tf_str = f"{funding_interval_hours}h"
+            interval_status = "CONFIRMED"
+        else:
+            tf_str = "unknown"
+            interval_status = "UNKNOWN"
 
         row = {
             "source": "binance_perp_rest",
@@ -436,6 +526,7 @@ class BinancePublicAdapter(ExchangeAdapter):
             "rate_kind": "INDICATIVE",
             "next_funding_time": next_ft,
             "funding_interval_hours": funding_interval_hours,
+            "funding_interval_status": interval_status,
             "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
             "source_publish_time": None,
             "request_start_time": req_start,
@@ -548,8 +639,11 @@ class BinancePublicAdapter(ExchangeAdapter):
             )
             quote_asset = s.get("quoteAsset")
             contract_type = s.get("contractType") if mtype == "perp" else None
+            trading_status = str(s.get("status") or "").upper()
 
             missing_fields: list[str] = []
+            if trading_status != "TRADING":
+                missing_fields.append(f"status:{s.get('status')}")
             if tick_size is None:
                 missing_fields.append("tick_size")
             if step_size is None:
@@ -565,10 +659,15 @@ class BinancePublicAdapter(ExchangeAdapter):
 
             if missing_fields and strict:
                 raise DataContractError(
-                    f"交易规则不完整 ({sym}/{mtype}): 缺失或非法字段 {missing_fields}"
+                    f"交易规则不完整或不可交易 ({sym}/{mtype}): 缺失或异常字段 {missing_fields}"
                 )
 
-            eligibility_status = "ELIGIBLE" if not missing_fields else "INCOMPLETE"
+            if trading_status != "TRADING":
+                eligibility_status = "NOT_ELIGIBLE"
+            elif missing_fields:
+                eligibility_status = "INCOMPLETE"
+            else:
+                eligibility_status = "ELIGIBLE"
             out.append(
                 {
                     "exchange": self.exchange_name,
@@ -586,6 +685,30 @@ class BinancePublicAdapter(ExchangeAdapter):
                     "missing_fields": missing_fields,
                 }
             )
+        if target_set is not None:
+            found_syms = {item["symbol"] for item in out}
+            missing_syms = sorted(target_set - found_syms)
+            if missing_syms:
+                if strict:
+                    raise DataContractError(f"exchangeInfo 未返回指定交易对 ({mtype}): {missing_syms}")
+                for msym in missing_syms:
+                    out.append(
+                        {
+                            "exchange": self.exchange_name,
+                            "market_type": mtype,
+                            "symbol": msym,
+                            "status": None,
+                            "base_asset": None,
+                            "quote_asset": None,
+                            "contract_type": None,
+                            "tick_size": None,
+                            "step_size": None,
+                            "min_qty": None,
+                            "min_notional": None,
+                            "eligibility_status": "MISSING",
+                            "missing_fields": ["symbol_not_found"],
+                        }
+                    )
         return out
 
 
