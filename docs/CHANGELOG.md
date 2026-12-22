@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.2-patch2] - 2026-12-22 (PHASE 2.2 FINAL REVIEW PATCH)
+- `R2-P0-01`：修复 `A → B → A` 真实连续修订，纳入 `quote_volume`/`trade_count` 签名，保护更早 `received_time` 证据与反序冲突检测，确保 `UNVERIFIED_FINAL_ONLY` 不阻止后续可信观察进入 `OBSERVED_AS_OF`。
+- `R2-P0-02`：live 采集默认启用带 TTL 的交易所参考时钟缓存，结合 `offset`、`RTT` 与 `close_safety_window_seconds` 保守确认收盘，同步失败或过期保守保持 `is_final=False`。
+- `R2-P0-03`：删除未经确认的 `8h` 默认回退，区分 `CONFIRMED`/`ESTIMATED`/`UNKNOWN` 周期，单条或周期变更标为 `unknown`，正式初始化注册 `1h`/`4h`/`8h` Funding。
+- `R2-P1-01/02/03`：对齐查询权限矩阵与 `EXPLORATORY_ESTIMATED` 拒绝、移除 `initialize_from_runtime` 默认角色并隔离未完成缓存、校验 `TRADING` 状态/有限 Decimal/超长 `Retry-After` 与探测脚本空响应非零退出码。
+- 新增 `tests/test_phase2_2_final_review.py`（`R2-EX-01`~`R2-EX-15`），全量 `104 passed`（92% 覆盖率）。
+
 ## [0.2.2-patch1] - 2026-12-22 (PHASE 2.2 独立审查整改)
 - `P0-01`：移除 `2分钟` 启发式可信判定，新增 `ESTIMATED_CONSERVATIVE_MODEL`，将 `UNVERIFIED_FINAL_ONLY` 排除出严格 PIT 与 `query_latest`。
 - `P0-02`：新增 `data/collectors/ingestion.py` (`MarketIngestionService`) 隔离未完成 K 线监控缓存并实现确定性修订版本管理（`v1/v2/...`）；`content_hash` 排除请求观察元数据。

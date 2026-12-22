@@ -32,4 +32,19 @@
 ## 三、明确延期事项
 - **多任务共享请求权重控制器**：留待 PHASE 2.3 批量历史下载前实现。
 - **`TD-P2-02`**：正式封存数据（`Sealed Holdout`）隔离与冻结数据集快照留待 PHASE 2.7 前完成。
+## 四、FINAL REVIEW PATCH (二次独立审查最终整改)
+
+- **二次审查基线**：`d07945cc20ec8349bbddd30dfc1237c8745f7d5a`
+- **修复提交序列**：`d49d93f` (`R2-P0-01`) -> `62a1519` (`R2-P0-02`, `R2-P0-03`, `R2-P1-03`) -> `4e9df2c` (`R2-P1-01`, `R2-P1-02`, `R2-EX-01`~`R2-EX-15`)
+
+| 编号 | 整改内容 | Commit | 对应测试 |
+| :--- | :--- | :--- | :--- |
+| **R2-P0-01** | 基于当前最新有效状态处理 `A → B → A` 真实修订；`quote_volume`/`trade_count` 纳入 OHLCV 签名；保留同版本更早 `received_time` 证据；反序异值导入抛 `DataConflictError`；`UNVERIFIED_FINAL_ONLY` 不阻止后续可信观察进入 `OBSERVED_AS_OF` | `d49d93f` | `R2-EX-01` ~ `R2-EX-06` |
+| **R2-P0-02** | `live` 模式默认开启交易所参考时钟缓存 (`clock_ttl_seconds=60s`)；结合 `offset`、`RTT` 与 `close_safety_window_seconds=2.0` 判定边界收盘；同步失败/过期/时钟超限保守保持 `is_final=False` | `62a1519` | `R2-EX-07`, `R2-EX-08` |
+| **R2-P0-03** | 删除未经确认的 `"8h"` 默认回退；区分 `CONFIRMED`/`ESTIMATED`/`UNKNOWN`；单条或周期变更/缺口标为 `unknown`；`initialize_trusted_data_store` 注册 `1h`/`4h`/`8h` Funding | `62a1519` | `R2-EX-09`, `R2-EX-10`, `R2-EX-11` |
+| **R2-P1-01** | `OBSERVED_AS_OF` 仅限 `OBSERVED_LIVE`、`MARKET_AS_OF` 仅限 `EXCHANGE_HISTORY_RECONSTRUCTED`、`EXPLORATORY_ESTIMATED` 明确抛 `NotImplementedError`、`query_latest` 采用白名单 | `4e9df2c` | `R2-EX-12` |
+| **R2-P1-02** | 移除 `initialize_from_runtime` 默认 `SYSTEM_CORE`；新增 `ReadOnlyResearchDataView`；`get_unfinalized_snapshot` 强制角色检查并返回 `deepcopy`；写入前校验目标分区一致 | `4e9df2c`, `d49d93f` | `R2-EX-13` |
+| **R2-P1-03** | `exchangeInfo` 校验 `TRADING` 状态、`is_finite()` 有限 Decimal 与缺失 `symbol` (`MISSING`/`strict` 拒绝)；超长 `Retry-After` 非阻塞进冷却；探测脚本分离 `expected_result_valid` 且空响应返回非零码 | `62a1519` | `R2-EX-14`, `R2-EX-15` |
+
 - **`TD-P2-03`**：大规模历史指纹增量读取与同分区并发写入优化留待 PHASE 2.3。
+
