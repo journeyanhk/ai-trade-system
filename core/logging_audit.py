@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.orm import Session
 
-from core.models import AuditLog
+from core.models import AuditChainHead, AuditLog
 from core.time_utils import utc_now
 from core.types import TraceContext, new_id
 
@@ -101,12 +101,44 @@ class AuditService:
         detail: dict[str, Any] | None = None,
     ) -> AuditLog:
         detail_dict = detail or {}
-        last = db.execute(
-            select(AuditLog).order_by(desc(AuditLog.seq_no)).limit(1)
-        ).scalar_one_or_none()
 
-        next_seq = 1 if last is None else last.seq_no + 1
-        prev_hash = GENESIS_HASH if last is None else last.record_hash
+        # 幂等去重：相同 event_id 已持久化则直接返回
+        dup = db.execute(
+            select(AuditLog).where(AuditLog.event_id == trace.event_id)
+        ).scalar_one_or_none()
+        if dup is not None:
+            return dup
+
+        # 事务级串行锁协调：SQLite 使用 IMMEDIATE 锁；PG 使用行锁 FOR UPDATE 锁定 audit_chain_head
+        if db.bind and db.bind.dialect.name == "sqlite":
+            # 若当前连接尚未持有写锁，先执行一次虚拟更新或利用 SQLite 写事务串行化
+            head = db.execute(
+                select(AuditChainHead).where(AuditChainHead.chain_id == "GLOBAL")
+            ).scalar_one_or_none()
+        else:
+            db.execute(text("SELECT pg_advisory_xact_lock(9021001)"))
+            head = db.execute(
+                select(AuditChainHead)
+                .where(AuditChainHead.chain_id == "GLOBAL")
+                .with_for_update()
+            ).scalar_one_or_none()
+
+        if head is None:
+            # 兼容尚未初始化 chain_head 的库，回退读取当前最大记录并创建 head
+            last = db.execute(
+                select(AuditLog).order_by(desc(AuditLog.seq_no)).limit(1)
+            ).scalar_one_or_none()
+            head = AuditChainHead(
+                chain_id="GLOBAL",
+                last_seq_no=0 if last is None else last.seq_no,
+                last_hash=GENESIS_HASH if last is None else last.record_hash,
+                updated_at=utc_now(),
+            )
+            db.add(head)
+            db.flush()
+
+        next_seq = head.last_seq_no + 1
+        prev_hash = head.last_hash
 
         record_hash = _compute_record_hash(
             seq_no=next_seq,
@@ -141,6 +173,9 @@ class AuditService:
             record_hash=record_hash,
             created_at=utc_now(),
         )
+        head.last_seq_no = next_seq
+        head.last_hash = record_hash
+        head.updated_at = utc_now()
         db.add(row)
         db.flush()
 

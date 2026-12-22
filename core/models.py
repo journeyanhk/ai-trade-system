@@ -163,6 +163,15 @@ class RiskEvent(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
 
 
+class AuditChainHead(Base):
+    __tablename__ = "audit_chain_head"
+
+    chain_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="GLOBAL")
+    last_seq_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
@@ -176,7 +185,7 @@ class AuditLog(Base):
     resource_id: Mapped[str] = mapped_column(String(64), nullable=False)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
     correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     strategy_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     config_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
