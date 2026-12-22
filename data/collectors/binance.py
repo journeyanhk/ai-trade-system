@@ -487,7 +487,7 @@ class BinancePublicAdapter(ExchangeAdapter):
         if str(data.get("symbol", "")).upper() != sym:
             raise ExchangeAdapterError(f"响应 symbol ({data.get('symbol')}) 与请求 ({sym}) 不一致")
 
-        ev_time = _ms_to_utc(data["time"]) if "time" in data else req_end
+        src_pub = _ms_to_utc(data["time"]) if "time" in data else None
         row = {
             "source": src,
             "exchange": self.exchange_name,
@@ -495,7 +495,7 @@ class BinancePublicAdapter(ExchangeAdapter):
             "symbol": sym,
             "data_type": "spread",
             "timeframe": "1m",
-            "event_time": ev_time,
+            "event_time": req_end,
             "available_time": req_end,
             "received_time": req_end,
             "data_version": "v1",
@@ -503,7 +503,7 @@ class BinancePublicAdapter(ExchangeAdapter):
             "bid_price": str(data["bidPrice"]),
             "ask_price": str(data["askPrice"]),
             "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
-            "source_publish_time": None,
+            "source_publish_time": src_pub,
             "request_start_time": req_start,
             "request_end_time": req_end,
         }

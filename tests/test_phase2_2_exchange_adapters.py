@@ -55,12 +55,12 @@ def test_p2_2_binance_spot_and_perp_ohlcv_final_and_unfinalized_to_pit_store(tmp
     transport = httpx.MockTransport(handler)
     adapter = BinancePublicAdapter(transport=transport, clock_fn=lambda: now_clock)
 
-    spot_rows = adapter.fetch_ohlcv(symbol="BTCUSDT", market_type="spot", timeframe="1h")
-    perp_rows = adapter.fetch_ohlcv(symbol="BTCUSDT", market_type="perp", timeframe="1h")
+    spot_rows = adapter.fetch_ohlcv(symbol="BTCUSDT", market_type="spot", timeframe="1h", observation_mode="live")
+    perp_rows = adapter.fetch_ohlcv(symbol="BTCUSDT", market_type="perp", timeframe="1h", observation_mode="live")
     assert len(spot_rows) == 2 and len(perp_rows) == 2
     assert spot_rows[0]["is_final"] is True
     assert spot_rows[1]["is_final"] is False
-    assert spot_rows[0]["availability_basis"] == "EXCHANGE_HISTORY_RECONSTRUCTED"
+    assert spot_rows[0]["availability_basis"] == "OBSERVED_LIVE"
 
     # 通过 TD-P2-01 受控初始化并写入 Store，验证 PIT 只返回已完成的第一根 K 线
     store = DuckDBParquetStore(tmp_path / "p2_2.duckdb", tmp_path / "pq_p2_2")
@@ -101,6 +101,7 @@ def test_p2_2_funding_rate_spread_and_exchange_info(tmp_path: Path):
                             "status": "TRADING",
                             "baseAsset": "BTC",
                             "quoteAsset": "USDT",
+                            "contractType": "PERPETUAL",
                             "filters": [
                                 {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
                                 {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
@@ -116,7 +117,7 @@ def test_p2_2_funding_rate_spread_and_exchange_info(tmp_path: Path):
 
     fr_rows = adapter.fetch_funding_rate(symbol="BTCUSDT", include_predicted=True)
     assert len(fr_rows) == 2
-    assert {r["rate_kind"] for r in fr_rows} == {"SETTLED", "PREDICTED"}
+    assert {r["rate_kind"] for r in fr_rows} == {"SETTLED", "INDICATIVE"}
 
     sp = adapter.fetch_spread(symbol="BTCUSDT", market_type="spot")
     assert sp["spread"] == "1.50000000"

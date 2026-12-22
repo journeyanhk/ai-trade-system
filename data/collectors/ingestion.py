@@ -140,11 +140,13 @@ class MarketIngestionService:
                     matched_ver = vnum
 
             if matched_ver is not None:
-                target_ver_str = f"v{matched_ver}"
-            else:
-                next_ver = max_ver + 1
-                target_ver_str = f"v{next_ver}"
-                existing_map.setdefault(id_key, []).append((next_ver, biz_sig))
+                # 已有完全相同业务内容的正式版本：幂等跳过写入，保留首次观察证据
+                assigned_versions.append(f"v{matched_ver}")
+                continue
+
+            next_ver = max_ver + 1
+            target_ver_str = f"v{next_ver}"
+            existing_map.setdefault(id_key, []).append((next_ver, biz_sig))
 
             # 使用新分配的确定性版本号重算派生字段并校验
             clean_row = dict(rec)
@@ -155,6 +157,13 @@ class MarketIngestionService:
             normalized = validate_market_row(data_type, clean_row)
             to_append.append(normalized)
             assigned_versions.append(target_ver_str)
+
+        if not to_append:
+            return {
+                "written_paths": [],
+                "unfinalized_updated": unfinalized_updated,
+                "assigned_versions": assigned_versions,
+            }
 
         written_paths = self.store.append_market_data_batch(
             exchange=exchange,

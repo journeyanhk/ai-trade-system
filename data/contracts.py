@@ -121,7 +121,14 @@ def _finalize_derived_identity(record: BaseModel) -> None:
     """统一计算并验证 content_hash 与 revision_id，禁止外部传入与业务内容不一致的派生字段。"""
     expected_hash = compute_record_content_hash(
         record.model_dump(mode="python"),
-        exclude_fields={"received_time", "revision_id", "content_hash"},
+        exclude_fields={
+            "received_time",
+            "revision_id",
+            "content_hash",
+            "request_start_time",
+            "request_end_time",
+            "observed_time",
+        },
     )
     expected_rev = f"rev_{expected_hash[:12]}"
     cur_hash = getattr(record, "content_hash", None)
