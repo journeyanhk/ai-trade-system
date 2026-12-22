@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.1-dev] - 2026-12-22 (PHASE 2.1 数据契约及 Point-in-Time)
+- 同步 `main` 合并提交 `ad4ad3e` 并推送稳定标签 `v0.1.0`；基于 `main` 切出 `feature/phase2-data-center`。
+- 新增 `data/contracts.py`：OHLCV、Funding Rate（区分 `PREDICTED`/`SETTLED`）、Spread 精确契约与整型 `parse_data_version_num`（解决 `v2` vs `v10` 错序）。
+- 升级 `data/storage/duckdb_store.py`：分离 `query_latest` 与 `query_point_in_time`（`available_time <= min(decision_time, research_as_of, data_cutoff)`、`is_final=TRUE` 与四区权限硬拦截）。
+- 新增 `tests/test_phase2_1_pit_contracts.py`（5 项核心测试），全量本地测试 `75 passed`。
+
 ## [0.1.3] - 2026-12-22 (PHASE 1.2 FINAL PATCH)
 - **R3-01**：移除已初始化系统对本地 YAML 的强制依赖；`bootstrap_system` 仅在全 10 张核心表均为空时才读取 YAML，正常重启完全以数据库 `ACTIVE` 快照为准。
 - **R3-02**：彻底删除 `backup_db.sh` / `restore_db.sh` 自动搜索 PostgreSQL 容器逻辑，强制显式指定模式与完整容器参数。

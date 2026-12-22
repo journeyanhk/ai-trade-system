@@ -1,8 +1,14 @@
 # DEVELOPMENT_PLAN.md — 13 阶段开发计划
 
 1. **PHASE 1**：项目规则与基础设施（已完成）
-2. **PHASE 2**：数据中心（`ExchangeAdapter`、Binance 公开行情、质量校验与复现）
-   - **首批强制任务（R2-P1-02 Point-in-Time 行情数据）**：严格区分“查询当前最新数据”与“查询历史决策时刻可用数据”；历史研究查询必须支持 `decision_time`, `research_as_of`, `available_time`, `received_time`, `data_cutoff`, `dataset_version`；先过滤决策时刻已可获得的数据再选择确定性排序的最新版本（正确处理 `v2` vs `v10` 等语义排序）；覆盖历史行情修订、原始版本保留、重复批次、禁止未来数据、跨月分区与发布完整性。
+2. **PHASE 2（数据中心，7 个独立可验收子阶段）**：
+   - **PHASE 2.1**：数据契约及 Point-in-Time（`data/contracts.py`、`query_latest` vs `query_point_in_time`、整型 `data_version_num` 排序、`TD-01` 落地）—— **已完成**
+   - **PHASE 2.2**：交易所公开行情适配器（`ExchangeAdapter`、`BinancePublicAdapter`）
+   - **PHASE 2.3**：历史行情下载与增量补齐（不可变批次、断点续传、禁止静默填补）
+   - **PHASE 2.4**：多周期 K 线生成（仅聚合已完成 K 线，`available_time = max(component available/received_time)`）
+   - **PHASE 2.5**：永续合约及资金费用数据（Funding Rate 事前/事后区分、OI、Mark Price、Spread）
+   - **PHASE 2.6**：数据质量及异常监控（缺失、重复、迟到、修订、5 倍异常价差、`TD-05` 同步）
+   - **PHASE 2.7**：数据版本、快照及查询服务（`dataset_version_id` 冻结与可复现回放）
 3. **PHASE 3**：Market Hunter（统一 AI 网关 + 每日异常发现）
    - **前置强制门槛（R2-P1-01 AI 预算并发）**：在首次接入任何付费 AI 模型前，必须解决空月份无预占记录时的跨连接并发竞态问题，建立按月稳定的锁行/月度配额表机制，并通过真实 PostgreSQL 多连接并发测试（50 美元预算下两个并发 30 美元申请不能同时获批 60 美元额度；禁止为测试调用付费模型）。
 4. **PHASE 4**：Mood Detector（确定性市场状态机）
