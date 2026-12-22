@@ -9,12 +9,14 @@ from sqlalchemy import (
     Boolean,
     Date,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,8 +29,18 @@ RATIO_TYPE = Numeric(10, 6)
 
 class ConfigSnapshot(Base):
     __tablename__ = "config_snapshots"
+    __table_args__ = (
+        Index(
+            "uq_config_active_per_scope",
+            "scope",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
+    )
 
     config_version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False, default="GLOBAL")
     version_num: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
     config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
