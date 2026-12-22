@@ -1,4 +1,4 @@
-name: PHASE 1.1 CI (SQLite + PostgreSQL 16 + Docker Compose)
+name: PHASE 1.2 CI (SQLite + PG16 + Legacy Upgrade + Backup/Restore + Docker Compose)
 
 on:
   push:
@@ -14,13 +14,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install runtime and dev dependencies
+      - name: Install locked dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-      - name: Run SQLite & unit tests with coverage
+          pip install --no-cache-dir -r requirements-runtime.lock -r requirements-dev.lock
+      - name: Run SQLite & unit tests with JUnit and coverage
         run: |
-          pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing
+          mkdir -p reports
+          pytest --ignore=tests/test_postgres_integration.py \
+            --junitxml=reports/junit-sqlite.xml \
+            --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api \
+            --cov-report=term-missing --cov-report=xml:reports/coverage.xml
       - name: Run minimal closed-loop CLI verification
         run: |
           alembic upgrade head
@@ -28,6 +32,14 @@ jobs:
           python cli.py readiness
           python cli.py status
           python cli.py verify-audit
+      - name: Upload SQLite test & coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-test-reports
+          path: |
+            reports/junit-sqlite.xml
+            reports/coverage.xml
 
   postgres-16-integration:
     runs-on: ubuntu-latest
@@ -50,43 +62,230 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install runtime and dev dependencies
+      - name: Install postgresql-client and locked Python dependencies
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
           python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-      - name: Run PostgreSQL 16 integration & recovery tests
+          pip install --no-cache-dir -r requirements-runtime.lock -r requirements-dev.lock
+
+      - name: Run PostgreSQL 16 integration, concurrency & recovery tests
         env:
+          CI: "true"
           PG_TEST_DATABASE_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_test
+          PG_TEST_ALLOW_CLEANUP: "1"
         run: |
-          pytest tests/test_postgres_integration.py -v
+          mkdir -p reports
+          pytest tests/test_postgres_integration.py -v --junitxml=reports/junit-pg16.xml
+
+      - name: Verify Legacy PHASE 1 (a8d8de4e9b06) Upgrade & Data Preservation
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          LEGACY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
+        run: |
+          psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_legacy_test;"
+          DATABASE_URL="$LEGACY_URL" alembic upgrade a8d8de4e9b06
+          DATABASE_URL="$LEGACY_URL" python - <<'PY'
+          from decimal import Decimal
+          from pathlib import Path
+          from core.config_schema import load_and_validate_config_dir
+          from core.database import DatabaseManager
+          from core.models import AuditLog, ConfigSnapshot, KillSwitchState, PaperAccount, RiskBudgetSnapshot
+          from core.time_utils import shanghai_trading_day, utc_now
+          from core.types import TraceContext, new_id
+          from core.logging_audit import AuditService
+
+          mgr = DatabaseManager(__import__("os").environ["LEGACY_URL"])
+          bundle = load_and_validate_config_dir(Path("./config"))
+          now = utc_now()
+          day = shanghai_trading_day(now)
+          with mgr.session() as db:
+              cfg = ConfigSnapshot(
+                  config_version_id="cfg_legacy_1", version_num=1, config_hash=bundle.compute_hash(),
+                  payload_json=bundle.model_dump(mode="json"), status="ACTIVE",
+                  change_reason="legacy phase1", approved_by="SYSTEM_BOOTSTRAP",
+                  approved_at=now, effective_at=now, created_at=now,
+              )
+              db.add(cfg)
+              for aid, eq, pk in [
+                  ("A_SPOT", Decimal("9875.25"), Decimal("10320.50")),
+                  ("B_PERP", Decimal("10125.75"), Decimal("10250.00")),
+                  ("C_PORTFOLIO", Decimal("10000.00"), Decimal("10000.00")),
+              ]:
+                  db.add(PaperAccount(
+                      account_id=aid, name=aid, market_type="spot" if aid == "A_SPOT" else "perp",
+                      initial_equity=Decimal("10000"), current_equity=eq, peak_equity=pk,
+                      daily_start_equity=Decimal("10000"), daily_cutoff_date_shanghai=day,
+                      allow_short=(aid != "A_SPOT"), default_leverage=Decimal("1"), is_active=True,
+                      created_at=now, updated_at=now,
+                  ))
+                  db.add(RiskBudgetSnapshot(
+                      snapshot_id=new_id("rbs"), account_id=aid,
+                      total_budget_ratio=Decimal("0.01"), reserved_ratio=Decimal("0"),
+                      used_ratio=Decimal("0"), available_ratio=Decimal("0.01"), created_at=now,
+                  ))
+              for sc in ["GLOBAL", "A_SPOT", "B_PERP", "C_PORTFOLIO"]:
+                  db.add(KillSwitchState(
+                      switch_id=new_id("ks"), scope=sc, is_active=(sc == "A_SPOT"),
+                      trigger_level="DAILY_BREAKER_2PCT" if sc == "A_SPOT" else "NORMAL",
+                      reason="legacy active" if sc == "A_SPOT" else None,
+                      requires_human_reset=True, updated_at=now,
+                  ))
+          PY
+          DATABASE_URL="$LEGACY_URL" alembic upgrade head
+          DATABASE_URL="$LEGACY_URL" python cli.py bootstrap
+          DATABASE_URL="$LEGACY_URL" python cli.py readiness
+          DATABASE_URL="$LEGACY_URL" python cli.py status
+          DATABASE_URL="$LEGACY_URL" python - <<'PY'
+          import os
+          from decimal import Decimal
+          from core.database import DatabaseManager
+          from core.models import PaperAccount
+          from risk.kill_switch.service import KillSwitchService
+          mgr = DatabaseManager(os.environ["LEGACY_URL"])
+          with mgr.session() as db:
+              assert db.get(PaperAccount, "A_SPOT").current_equity == Decimal("9875.25000000")
+              assert db.get(PaperAccount, "A_SPOT").peak_equity == Decimal("10320.50000000")
+              assert KillSwitchService.is_blocked(db, "A_SPOT") is True
+              assert KillSwitchService.is_blocked(db, "B_PERP") is False
+          PY
+
+      - name: Verify PostgreSQL Backup & Isolated Restore Drill
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          SRC_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
+          DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+        run: |
+          psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_restore_verify;"
+          BAK_OUT=$(BACKUP_MODE=pg_url PG_DATABASE_URL="$SRC_PG" bash scripts/backup_db.sh ./backups)
+          BAK_FILE=${BAK_OUT#BACKUP_OK:}
+          RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE"
+          DATABASE_URL="postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify" python - <<'PY'
+          import os
+          from decimal import Decimal
+          from core.database import DatabaseManager
+          from core.config_service import ConfigService
+          from core.logging_audit import AuditService
+          from core.models import PaperAccount
+          from risk.kill_switch.service import KillSwitchService
+          mgr = DatabaseManager(os.environ["DATABASE_URL"])
+          with mgr.session() as db:
+              assert db.get(PaperAccount, "A_SPOT").current_equity == Decimal("9875.25000000")
+              assert db.get(PaperAccount, "A_SPOT").peak_equity == Decimal("10320.50000000")
+              assert db.get(PaperAccount, "B_PERP").current_equity == Decimal("10125.75000000")
+              assert ConfigService.get_active_snapshot(db).version_num == 1
+              assert KillSwitchService.is_blocked(db, "A_SPOT") is True
+              ok, bad = AuditService.verify_chain(db)
+              assert ok is True and bad is None
+          PY
+
+      - name: Upload PG16 test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg16-test-reports
+          path: reports/junit-pg16.xml
 
   docker-compose-verification:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and verify Docker Compose stack
+      - name: Build, start, and run real container restart & volume recovery verification
         env:
           APP_ENV: production
           POSTGRES_PASSWORD: ci_compose_strong_password_2026
           ADMIN_API_TOKEN: ci_admin_token_at_least_16_chars
           API_PORT: "18000"
         run: |
+          wait_ready() {
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:18000/readiness >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "ERROR: core_api /readiness timed out" >&2
+            docker compose logs --tail=50 >&2 || true
+            return 1
+          }
+
+          verify_all_9_invariants() {
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/status > /tmp/st.json
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/accounts > /tmp/acc.json
+            curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/risk/kill-switch > /tmp/ks.json
+            docker compose exec -T core_api python cli.py verify-audit > /tmp/aud.json
+            python3 - <<'PY'
+          import json
+          from decimal import Decimal
+          st = json.load(open("/tmp/st.json"))
+          accs = {a["account_id"]: a for a in json.load(open("/tmp/acc.json"))}
+          ks = {k["scope"]: k for k in json.load(open("/tmp/ks.json"))}
+          aud = json.load(open("/tmp/aud.json"))
+
+          assert len(accs) == 3 and set(accs.keys()) == {"A_SPOT", "B_PERP", "C_PORTFOLIO"}
+          assert Decimal(accs["A_SPOT"]["current_equity"]) == Decimal("9875.25000000")
+          assert Decimal(accs["A_SPOT"]["peak_equity"]) == Decimal("10320.50000000")
+          assert Decimal(accs["B_PERP"]["current_equity"]) == Decimal("10125.75000000")
+          assert Decimal(accs["B_PERP"]["peak_equity"]) == Decimal("10250.00000000")
+          assert Decimal(accs["C_PORTFOLIO"]["current_equity"]) == Decimal("10000.00000000")
+          assert Decimal(accs["C_PORTFOLIO"]["peak_equity"]) == Decimal("10000.00000000")
+          assert ks["A_SPOT"]["is_active"] is True
+          assert ks["B_PERP"]["is_active"] is False
+          assert ks["C_PORTFOLIO"]["is_active"] is False
+          assert ks["GLOBAL"]["is_active"] is False
+          assert st["active_config"]["version_num"] == 1
+          assert st["allow_new_risk"] is False
+          assert aud["valid"] is True
+          print("COMPOSE_9_INVARIANTS_OK")
+          PY
+          }
+
           docker compose build
           docker compose up -d
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:18000/readiness; then
-              break
-            fi
-            sleep 2
-          done
-          curl -sf http://127.0.0.1:18000/health | grep -q '"ALIVE"'
-          curl -sf http://127.0.0.1:18000/readiness | grep -q '"infrastructure_ready":true'
-          curl -sf -H "X-Admin-Token: ${ADMIN_API_TOKEN}" http://127.0.0.1:18000/status | grep -q '"allow_new_risk":false'
+          wait_ready
+
+          # 写入测试 Fixture 状态
+          docker compose exec -T core_api python - <<'PY'
+          from decimal import Decimal
+          from core.database import DatabaseManager
+          from core.models import PaperAccount
+          from core.settings import get_settings
+          from core.types import TraceContext
+          from risk.kill_switch.service import KillSwitchService
+
+          mgr = DatabaseManager(get_settings().database_url)
+          with mgr.session() as db:
+              a = db.get(PaperAccount, "A_SPOT")
+              b = db.get(PaperAccount, "B_PERP")
+              a.current_equity = Decimal("9875.25000000")
+              a.peak_equity = Decimal("10320.50000000")
+              b.current_equity = Decimal("10125.75000000")
+              b.peak_equity = Decimal("10250.00000000")
+              KillSwitchService.trigger(
+                  db, scope="A_SPOT", trigger_level="DAILY_BREAKER_2PCT",
+                  reason="compose test", actor_id="risk_engine", trace=TraceContext(account_id="A_SPOT")
+              )
+          PY
+
+          echo "=== Step 1: Repeat bootstrap ==="
+          docker compose exec -T core_api python cli.py bootstrap
+          verify_all_9_invariants
+
+          echo "=== Step 2: Restart core_api container ==="
           docker compose restart core_api
-          for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:18000/readiness; then
-              break
-            fi
-            sleep 2
-          done
-          docker compose down -v
+          wait_ready
+          verify_all_9_invariants
+
+          echo "=== Step 3: Restart postgres container ==="
+          docker compose restart postgres
+          sleep 5
+          wait_ready
+          verify_all_9_invariants
+
+          echo "=== Step 4: Force recreate containers keeping volumes ==="
+          docker compose up -d --force-recreate
+          wait_ready
+          verify_all_9_invariants
+
+      - name: Cleanup Compose stack
+        if: always()
+        run: docker compose down -v

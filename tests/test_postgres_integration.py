@@ -1,9 +1,9 @@
-"""P0-04 PostgreSQL 16 真实环境集成测试（严禁自动回退 SQLite）。"""
+"""P0-04 / R2-P0-02 / R2-P0-03 / R2-P1-04 PostgreSQL 16 真实环境集成与并发测试（严禁回退 SQLite）。"""
 
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,20 +12,25 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
 
-from core.bootstrap import bootstrap_system
+from core.bootstrap import BootstrapPhase, bootstrap_system
 from core.config_service import ConfigService
 from core.database import DatabaseManager
 from core.logging_audit import AuditService
-from core.models import PaperAccount
+from core.models import ApprovalRequest, ConfigSnapshot, PaperAccount
 from core.readiness import OperationalReadinessService
 from core.security import ActorRole
 from core.settings import AppSettings
 from core.types import TraceContext
-from data.storage.duckdb_store import DuckDBParquetStore
 from portfolio.accounts import AccountService
 from risk.kill_switch.service import KillSwitchService
+from tests.pg_test_guard import assert_safe_pg_test_target
 
 PG_URL = os.environ.get("PG_TEST_DATABASE_URL", "").strip()
+PG_ALLOW_CLEANUP = os.environ.get("PG_TEST_ALLOW_CLEANUP", "").strip()
+IS_CI = os.environ.get("CI", "").strip().lower() in {"1", "true"}
+
+if IS_CI and not PG_URL:
+    pytest.fail("CI 环境下缺少 PG_TEST_DATABASE_URL，禁止通过 SKIPPED 获得绿色结果")
 
 pytestmark = pytest.mark.skipif(
     not PG_URL or not PG_URL.startswith("postgresql"),
@@ -33,7 +38,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _reset_pg_schema(db_url: str) -> None:
+def _reset_isolated_pg_schema(db_url: str) -> None:
+    # 必须通过隔离测试库安全守卫，否则拒绝任何清理
+    assert_safe_pg_test_target(db_url, allow_cleanup=PG_ALLOW_CLEANUP)
     mgr = DatabaseManager(db_url)
     with mgr.engine.begin() as conn:
         conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
@@ -41,8 +48,8 @@ def _reset_pg_schema(db_url: str) -> None:
     mgr.engine.dispose()
 
 
-def test_pg_full_lifecycle_migrations_recovery_and_isolation(tmp_path: Path):
-    _reset_pg_schema(PG_URL)
+def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
+    _reset_isolated_pg_schema(PG_URL)
 
     # 1. 空库迁移 -> 降级 -> 升级
     alembic_cfg = Config("alembic.ini")
@@ -62,12 +69,13 @@ def test_pg_full_lifecycle_migrations_recovery_and_isolation(tmp_path: Path):
         admin_api_token="pg_integration_strong_token_2026",
     )
 
-    # 2. 初始化与账户隔离
+    # 2. 首次初始化
     res1, db_mgr1, duck1 = bootstrap_system(settings)
     assert res1.status == "READY"
+    assert res1.bootstrap_phase == BootstrapPhase.FIRST_INITIALIZATION
     assert res1.accounts_count == 3
 
-    # 3. Decimal 与 UTC 带时区写入读取 + 第五节恢复场景
+    # 3. 写入状态并触发 A_SPOT 熔断
     with db_mgr1.session() as db:
         a = db.get(PaperAccount, "A_SPOT")
         b = db.get(PaperAccount, "B_PERP")
@@ -86,41 +94,87 @@ def test_pg_full_lifecycle_migrations_recovery_and_isolation(tmp_path: Path):
             trace=TraceContext(account_id="A_SPOT"),
         )
 
-    # 4. 配置审批与历史保留
-    with db_mgr1.session() as db:
-        assert res1.active_config is not None
-        bundle2 = res1.active_config.model_copy(deep=True)
-        bundle2.risk.risk_limits.default_risk_per_trade_ratio = Decimal("0.003000")
-        snap2 = ConfigService.apply_approved_bundle(
-            db,
-            bundle=bundle2,
-            actor_role=ActorRole.HUMAN_ADMIN,
-            actor_id="pg_admin",
-            is_human_approved=True,
-            change_reason="PG 审批测试",
-            trace=TraceContext(),
-        )
-        assert snap2.version_num == 2
+    # 4. PostgreSQL 真实多连接并发审批测试 (R2-P0-03)
+    assert res1.active_config is not None
 
-    # 5. 事务回滚保护
+    def concurrent_approve(idx: int) -> int:
+        local_mgr = DatabaseManager(PG_URL)
+        try:
+            with local_mgr.session() as db:
+                b_copy = res1.active_config.model_copy(deep=True)
+                b_copy.risk.risk_limits.default_risk_per_trade_ratio = Decimal(f"0.003{idx}00")
+                snap = ConfigService.apply_approved_bundle(
+                    db,
+                    bundle=b_copy,
+                    actor_role=ActorRole.HUMAN_ADMIN,
+                    actor_id=f"pg_admin_{idx}",
+                    is_human_approved=True,
+                    change_reason=f"PG 并发审批测试 #{idx}",
+                    trace=TraceContext(),
+                )
+                return snap.version_num
+        finally:
+            local_mgr.engine.dispose()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        versions = sorted(list(pool.map(concurrent_approve, [1, 2])))
+    assert versions == [2, 3]
+
+    with db_mgr1.session() as db:
+        active_cnt = db.query(ConfigSnapshot).filter(
+            ConfigSnapshot.scope == "GLOBAL", ConfigSnapshot.status == "ACTIVE"
+        ).count()
+        assert active_cnt == 1
+        assert ConfigService.get_active_snapshot(db).version_num == 3
+        assert db.query(ApprovalRequest).count() == 2
+
+    # 5. PostgreSQL 真实多连接并发审计测试 + 幂等去重 + 事务回滚 (R2-P1-04)
+    def concurrent_audit(idx: int) -> None:
+        local_mgr = DatabaseManager(PG_URL)
+        try:
+            with local_mgr.session() as db:
+                AuditService.append(
+                    db,
+                    event_type="PG_CONCURRENT_AUDIT",
+                    actor_role=ActorRole.SYSTEM_CORE.value,
+                    actor_id=f"pg_worker_{idx}",
+                    action="AUDIT_ACT",
+                    resource_type="pg_test",
+                    resource_id=f"r_{idx}",
+                    trace=TraceContext(),
+                    detail={"idx": idx},
+                )
+        finally:
+            local_mgr.engine.dispose()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(concurrent_audit, range(10)))
+
+    with db_mgr1.session() as db:
+        fixed_t = TraceContext(event_id="evt_pg_idempotent_1")
+        r_a = AuditService.append(
+            db, event_type="PG_IDEM", actor_role="SYSTEM_CORE", actor_id="a",
+            action="ACT", resource_type="t", resource_id="1", trace=fixed_t,
+        )
+        r_b = AuditService.append(
+            db, event_type="PG_IDEM", actor_role="SYSTEM_CORE", actor_id="a",
+            action="ACT", resource_type="t", resource_id="1", trace=fixed_t,
+        )
+        assert r_a.audit_id == r_b.audit_id
+
     with pytest.raises(RuntimeError, match="pg_rollback"):
         with db_mgr1.session() as db:
             AuditService.append(
-                db,
-                event_type="PG_ROLLBACK",
-                actor_role=ActorRole.SYSTEM_CORE.value,
-                actor_id="test",
-                action="ACT",
-                resource_type="t",
-                resource_id="1",
-                trace=TraceContext(),
+                db, event_type="PG_RB", actor_role="SYSTEM_CORE", actor_id="test",
+                action="ACT", resource_type="t", resource_id="1", trace=TraceContext(),
             )
             raise RuntimeError("pg_rollback")
 
-    # 6. 模拟应用重启：释放连接池并重建连接读取恢复状态
+    # 6. 模拟重启检查
     db_mgr1.engine.dispose()
     res2, db_mgr2, duck2 = bootstrap_system(settings)
-    assert res2.config_version_num == 2
+    assert res2.bootstrap_phase == BootstrapPhase.NORMAL_RESTART
+    assert res2.config_version_num == 3
 
     with db_mgr2.session() as db:
         accs = {x.account_id: x for x in AccountService.list_accounts(db)}
@@ -132,6 +186,7 @@ def test_pg_full_lifecycle_migrations_recovery_and_isolation(tmp_path: Path):
         assert KillSwitchService.is_blocked(db, "B_PERP") is False
         ok, bad = AuditService.verify_chain(db)
         assert ok is True and bad is None
+        db_mgr2.engine.dispose()
 
     # 7. 数据库不可用降级
     bad_mgr = DatabaseManager("postgresql+psycopg://bad:bad@127.0.0.1:59999/none?connect_timeout=1")
@@ -140,4 +195,5 @@ def test_pg_full_lifecycle_migrations_recovery_and_isolation(tmp_path: Path):
     )
     assert report_down.infrastructure_ready is False
     assert report_down.allow_new_risk is False
+    assert report_down.risk_reduction_available is False
     assert "database_unavailable" in report_down.degraded_reasons
