@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.1.3] - 2026-12-22 (PHASE 1.2 FINAL PATCH)
+- **R3-01**：移除已初始化系统对本地 YAML 的强制依赖；`bootstrap_system` 仅在全 10 张核心表均为空时才读取 YAML，正常重启完全以数据库 `ACTIVE` 快照为准。
+- **R3-02**：彻底删除 `backup_db.sh` / `restore_db.sh` 自动搜索 PostgreSQL 容器逻辑，强制显式指定模式与完整容器参数。
+- **R3-03**：取消 `DROP SCHEMA public CASCADE`，PG 集成测试改为动态创建并清理隔离临时空库 `aitradersys_tmp_test_<hex>`，CI 缺变量/不安全条件/全量 `SKIPPED` 直接失败。
+
 ## [0.1.2] - 2026-12-22 (PHASE 1.2 二次审查最终整改)
 - **R2-P0-01**：新增 `system_bootstrap_state` 与 `BootstrapPhase` 四态机，禁止已初始化库缺状态时自动重建，区分 `risk_reduction_permitted` 与 `risk_reduction_available`。
 - **R2-P0-02**：新增 `pg_test_guard` 防止测试误清理正式数据库，CI 缺 PG 变量直接失败。

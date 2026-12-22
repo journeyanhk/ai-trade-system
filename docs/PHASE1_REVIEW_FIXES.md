@@ -36,4 +36,14 @@
 | **R2-P1-04** | 审计状态语义与 PG 并发审计 | 已确认 | `audit_chain_valid` 容易被误解为完整历史检查 | 明确区分 `audit_tail_valid`、`audit_full_last_status`、`audit_full_last_checked_at`；新增 PG 多连接并发审计测试 | `core/readiness.py`, `api/app.py`, `tests/test_postgres_integration.py` | `95dad8a` / `1574106` | `test_18` + `test_pg_full_*` 并发审计 | PASS (SQLite) + CI PG16 | 否 |
 | **R2-P1-05** | 恢复依赖可复现安装 | 已确认 | `Dockerfile` 与 CI 之前使用非精确版本范围文件 | 生成分离的 `requirements-runtime.lock` 与 `requirements-dev.lock` 供 Docker 与 CI 精确复现 | `requirements-runtime.lock`, `requirements-dev.lock`, `Dockerfile`, `.github/workflows/ci.yml` | `1574106` | CI `docker compose build` | 推送后由 CI 实测 | 否 |
 | **R2-P1-01** | AI 预算并发（延期） | 已确认 | 空月份无预占行时跨连接并发需要按月锁表 | 列入 `DEVELOPMENT_PLAN.md` PHASE 3 强制前置门槛 | `docs/DEVELOPMENT_PLAN.md` | 本次文档提交 | — | 已立项延期 | 是（P3 前完成） |
-| **R2-P1-02** | Point-in-Time 行情数据（延期） | 已确认 | 需支持 `decision_time`/`research_as_of` 与版本号排序（`v2` vs `v10`） | 列入 `DEVELOPMENT_PLAN.md` PHASE 2 首批强制任务 | `docs/DEVELOPMENT_PLAN.md` | 本次文档提交 | — | 已立项延期 | 是（P2 首批完成） |
+| **R2-P1-02** | Point-in-Time 行情数据（延期） | 已确认 | 需支持 `decision_time`/`research_as_of` 与版本号排序（`v2` vs `v10`） | 列入 `DEVELOPMENT_PLAN.md` PHASE 2 首批强制任务 | `docs/DEVELOPMENT_PLAN.md` | `16bb57b` | — | 已立项延期 | 是（P2 首批完成） |
+
+---
+
+## PHASE 1.2 FINAL PATCH — 第三次独立源码审查合并前收尾（基线 `b92180f`）
+
+| 问题编号 | 问题描述 | 是否确认 | 根本原因 | 修改方式 | 涉及文件 | 对应 Commit ID | 对应测试函数 | 测试执行结果 | 是否仍有未完成部分 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **R3-01** | 修复已初始化系统对 YAML 的强制依赖 | 已确认 | `bootstrap_system` 在读库前无条件调用 `load_and_validate_config_dir`，且空库判定仅查 3 张表 | 仅在 `_is_truly_empty_database(db)` 全 10 张核心表均为空时才读取 YAML；已初始化系统完全以数据库 `ACTIVE` 快照为唯一权威，YAML 缺失/损坏/未审批修改均不影响正常重启；库内配置异常不回退 YAML | `core/bootstrap.py` | `5d92771` | `test_r3_01_A_*` ~ `test_r3_01_F_*` (6项) | PASS (SQLite) | 否 |
+| **R3-02** | 删除自动选择 PostgreSQL 容器的逻辑 | 已确认 | 未提供 `PG_CONTAINER` 时脚本仍自动搜索第一个名称含 `postgres` 的容器 | 彻底删除 `docker ps` 自动搜索；强制显式指定 `BACKUP_MODE` / `RESTORE_MODE` (`sqlite` \| `pg_url` \| `pg_container`)；`pg_container` 必须同时提供 `PG_CONTAINER`, `POSTGRES_DB`, `POSTGRES_USER` | `scripts/backup_db.sh`, `scripts/restore_db.sh` | `7065017` | `test_p1_07_*`, `test_r3_02_*` | PASS (本地) + CI PG16 | 否 |
+| **R3-03** | 完善 PostgreSQL 测试数据库隔离 | 已确认 | 仍对已有数据库执行 `DROP SCHEMA public CASCADE` | 取消整体 `DROP SCHEMA public CASCADE`，改为动态创建全新临时空库 `aitradersys_tmp_test_<hex>` 并在测试后清理；要求 `PG_TEST_ISOLATED_INSTANCE=1`；CI 缺变量/非法条件/全部 SKIPPED 时直接 FAIL | `tests/pg_test_guard.py`, `tests/test_postgres_integration.py`, `.github/workflows/ci.yml` | `b4fb036` | `test_r2_p0_02_and_r3_03_*` + CI `test_pg_*` | PASS (本地) + CI PG16 | 否 |
