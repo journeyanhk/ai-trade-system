@@ -1,8 +1,8 @@
-name: PHASE 1.2 CI (SQLite + PG16 + Legacy Upgrade + Backup/Restore + Docker Compose)
+name: AI Trade System CI (SQLite + PG16 + Docker Compose)
 
 on:
   push:
-    branches: ["main", "fix/phase1-review"]
+    branches: ["main", "fix/**", "feature/**"]
   pull_request:
     branches: ["main"]
 
