@@ -20,7 +20,11 @@ fi
 
 # 1. 备份完整性校验
 if [[ -f "${BACKUP_FILE}.sha256" ]]; then
-  shasum -a 256 -c "${BACKUP_FILE}.sha256" >/dev/null
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "${BACKUP_FILE}.sha256" >/dev/null
+  else
+    shasum -a 256 -c "${BACKUP_FILE}.sha256" >/dev/null
+  fi
 fi
 gzip -t "$BACKUP_FILE"
 

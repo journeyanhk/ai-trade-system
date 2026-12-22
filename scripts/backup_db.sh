@@ -40,5 +40,9 @@ if [[ ! -s "$OUT_FILE" ]]; then
   exit 4
 fi
 gzip -t "$OUT_FILE"
-shasum -a 256 "$OUT_FILE" > "${OUT_FILE}.sha256"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$OUT_FILE" > "${OUT_FILE}.sha256"
+else
+  shasum -a 256 "$OUT_FILE" > "${OUT_FILE}.sha256"
+fi
 echo "BACKUP_OK:$OUT_FILE"

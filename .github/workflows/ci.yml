@@ -83,71 +83,7 @@ jobs:
           LEGACY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
         run: |
           psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_legacy_test;"
-          DATABASE_URL="$LEGACY_URL" alembic upgrade a8d8de4e9b06
-          DATABASE_URL="$LEGACY_URL" python - <<'PY'
-          from decimal import Decimal
-          from pathlib import Path
-          from core.config_schema import load_and_validate_config_dir
-          from core.database import DatabaseManager
-          from core.models import AuditLog, ConfigSnapshot, KillSwitchState, PaperAccount, RiskBudgetSnapshot
-          from core.time_utils import shanghai_trading_day, utc_now
-          from core.types import TraceContext, new_id
-          from core.logging_audit import AuditService
-
-          mgr = DatabaseManager(__import__("os").environ["LEGACY_URL"])
-          bundle = load_and_validate_config_dir(Path("./config"))
-          now = utc_now()
-          day = shanghai_trading_day(now)
-          with mgr.session() as db:
-              cfg = ConfigSnapshot(
-                  config_version_id="cfg_legacy_1", version_num=1, config_hash=bundle.compute_hash(),
-                  payload_json=bundle.model_dump(mode="json"), status="ACTIVE",
-                  change_reason="legacy phase1", approved_by="SYSTEM_BOOTSTRAP",
-                  approved_at=now, effective_at=now, created_at=now,
-              )
-              db.add(cfg)
-              for aid, eq, pk in [
-                  ("A_SPOT", Decimal("9875.25"), Decimal("10320.50")),
-                  ("B_PERP", Decimal("10125.75"), Decimal("10250.00")),
-                  ("C_PORTFOLIO", Decimal("10000.00"), Decimal("10000.00")),
-              ]:
-                  db.add(PaperAccount(
-                      account_id=aid, name=aid, market_type="spot" if aid == "A_SPOT" else "perp",
-                      initial_equity=Decimal("10000"), current_equity=eq, peak_equity=pk,
-                      daily_start_equity=Decimal("10000"), daily_cutoff_date_shanghai=day,
-                      allow_short=(aid != "A_SPOT"), default_leverage=Decimal("1"), is_active=True,
-                      created_at=now, updated_at=now,
-                  ))
-                  db.add(RiskBudgetSnapshot(
-                      snapshot_id=new_id("rbs"), account_id=aid,
-                      total_budget_ratio=Decimal("0.01"), reserved_ratio=Decimal("0"),
-                      used_ratio=Decimal("0"), available_ratio=Decimal("0.01"), created_at=now,
-                  ))
-              for sc in ["GLOBAL", "A_SPOT", "B_PERP", "C_PORTFOLIO"]:
-                  db.add(KillSwitchState(
-                      switch_id=new_id("ks"), scope=sc, is_active=(sc == "A_SPOT"),
-                      trigger_level="DAILY_BREAKER_2PCT" if sc == "A_SPOT" else "NORMAL",
-                      reason="legacy active" if sc == "A_SPOT" else None,
-                      requires_human_reset=True, updated_at=now,
-                  ))
-          PY
-          DATABASE_URL="$LEGACY_URL" alembic upgrade head
-          DATABASE_URL="$LEGACY_URL" python cli.py bootstrap
-          DATABASE_URL="$LEGACY_URL" python cli.py readiness
-          DATABASE_URL="$LEGACY_URL" python cli.py status
-          DATABASE_URL="$LEGACY_URL" python - <<'PY'
-          import os
-          from decimal import Decimal
-          from core.database import DatabaseManager
-          from core.models import PaperAccount
-          from risk.kill_switch.service import KillSwitchService
-          mgr = DatabaseManager(os.environ["LEGACY_URL"])
-          with mgr.session() as db:
-              assert db.get(PaperAccount, "A_SPOT").current_equity == Decimal("9875.25000000")
-              assert db.get(PaperAccount, "A_SPOT").peak_equity == Decimal("10320.50000000")
-              assert KillSwitchService.is_blocked(db, "A_SPOT") is True
-              assert KillSwitchService.is_blocked(db, "B_PERP") is False
-          PY
+          PYTHONPATH=. python scripts/ci_verify_legacy_upgrade.py
 
       - name: Verify PostgreSQL Backup & Isolated Restore Drill
         env:
@@ -187,14 +123,14 @@ jobs:
 
   docker-compose-verification:
     runs-on: ubuntu-latest
+    env:
+      APP_ENV: production
+      POSTGRES_PASSWORD: ci_compose_strong_password_2026
+      ADMIN_API_TOKEN: ci_admin_token_at_least_16_chars
+      API_PORT: "18000"
     steps:
       - uses: actions/checkout@v4
       - name: Build, start, and run real container restart & volume recovery verification
-        env:
-          APP_ENV: production
-          POSTGRES_PASSWORD: ci_compose_strong_password_2026
-          ADMIN_API_TOKEN: ci_admin_token_at_least_16_chars
-          API_PORT: "18000"
         run: |
           wait_ready() {
             for i in $(seq 1 30); do
