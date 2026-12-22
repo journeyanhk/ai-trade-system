@@ -1,22 +1,54 @@
-"""PHASE 2.1 统一量化行情数据契约、整型版本解析与严格时间/精度校验。"""
+"""PHASE 2.1 统一量化行情数据契约、整型版本解析、内容哈希与显式 Arrow Schema。"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any
 
+import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from core.types import PrecisionError, quantize_money, quantize_price, quantize_qty, to_decimal
+from core.types import PrecisionError, new_id, quantize_money, quantize_price, quantize_qty, to_decimal
 
 _VERSION_RE = re.compile(r"^[vV]?(\d+)$")
+
+SCHEMA_VERSION = "2.1.0"
+
+TIMEFRAME_SECONDS: dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "8h": 28800,
+    "1d": 86400,
+}
+
+VALID_MARKET_TYPES = {"spot", "perp"}
+VALID_AVAILABILITY_BASES = {
+    "OBSERVED_LIVE",
+    "EXCHANGE_HISTORY_RECONSTRUCTED",
+    "UNVERIFIED_FINAL_ONLY",
+}
+IMPLEMENTED_DATA_TYPES = {"ohlcv", "funding_rate", "spread"}
+KNOWN_DATA_TYPES = IMPLEMENTED_DATA_TYPES | {"open_interest", "mark_price", "order_book", "trades"}
 
 
 class DataContractError(ValueError):
     """行情数据违反契约（空值、非 UTC、逻辑错误、版本非法或未来时间异常）。"""
+
+
+class NotImplementedDataContractError(DataContractError):
+    """未知或尚未实现专用契约的数据类型，禁止静默退回基础模型。"""
+
+
+class DataConflictError(DataContractError):
+    """相同业务事件与版本号但内容哈希冲突，禁止静默覆盖。"""
 
 
 class MarketDataType(str, Enum):
@@ -29,9 +61,10 @@ class MarketDataType(str, Enum):
     TRADES = "trades"
 
 
-class MarketType(str, Enum):
-    SPOT = "spot"
-    PERP = "perp"
+class AvailabilityBasis(str, Enum):
+    OBSERVED_LIVE = "OBSERVED_LIVE"
+    EXCHANGE_HISTORY_RECONSTRUCTED = "EXCHANGE_HISTORY_RECONSTRUCTED"
+    UNVERIFIED_FINAL_ONLY = "UNVERIFIED_FINAL_ONLY"
 
 
 def parse_data_version_num(version: str | int) -> int:
@@ -67,8 +100,22 @@ def _dec_str(v: Any, field_name: str, quant_fn) -> str:
         raise DataContractError(str(exc)) from exc
 
 
+def compute_record_content_hash(payload: dict[str, Any], *, exclude_fields: set[str]) -> str:
+    """基于业务与版本关键字段计算确定性 SHA-256（排除 received_time/revision_id/content_hash）。"""
+    clean = {}
+    for k, v in payload.items():
+        if k in exclude_fields:
+            continue
+        if isinstance(v, datetime):
+            clean[k] = v.astimezone(timezone.utc).isoformat()
+        else:
+            clean[k] = v
+    raw = json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 class BaseMarketRecord(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     source: str
     exchange: str
@@ -82,7 +129,12 @@ class BaseMarketRecord(BaseModel):
     data_version: str
     data_version_num: int | None = None
     revision_id: str | None = None
-    is_final: bool = True
+    content_hash: str | None = None
+    is_final: bool
+    source_publish_time: datetime | None = None
+    availability_basis: str = AvailabilityBasis.OBSERVED_LIVE.value
+    latency_model_version: str | None = None
+    schema_version: str = SCHEMA_VERSION
 
     @field_validator("source", "exchange", "market_type", "symbol", "data_type", "timeframe", "data_version")
     @classmethod
@@ -91,13 +143,42 @@ class BaseMarketRecord(BaseModel):
             raise DataContractError(f"契约字段 {info.field_name!r} 不能为空")
         return v.strip()
 
+    @field_validator("market_type")
+    @classmethod
+    def check_market_type(cls, v: str) -> str:
+        norm = v.strip().lower()
+        if norm not in VALID_MARKET_TYPES:
+            raise DataContractError(f"不支持的 market_type: {v!r}（仅允许 {sorted(VALID_MARKET_TYPES)}）")
+        return norm
+
+    @field_validator("timeframe")
+    @classmethod
+    def check_timeframe(cls, v: str) -> str:
+        norm = v.strip().lower()
+        if norm not in TIMEFRAME_SECONDS:
+            raise DataContractError(f"不支持的 timeframe: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）")
+        return norm
+
+    @field_validator("availability_basis")
+    @classmethod
+    def check_basis(cls, v: str) -> str:
+        norm = v.strip().upper()
+        if norm not in VALID_AVAILABILITY_BASES:
+            raise DataContractError(f"非法的 availability_basis: {v!r}")
+        return norm
+
     @field_validator("event_time", "available_time", "received_time", mode="before")
     @classmethod
     def check_utc_dt(cls, v: Any, info) -> datetime:
         return _ensure_utc_dt(v, info.field_name)
 
+    @field_validator("source_publish_time", mode="before")
+    @classmethod
+    def check_opt_utc_dt(cls, v: Any, info) -> datetime | None:
+        return _ensure_utc_dt(v, info.field_name) if v is not None else None
+
     @model_validator(mode="after")
-    def populate_and_validate_base(self) -> "BaseMarketRecord":
+    def populate_base_metadata(self) -> "BaseMarketRecord":
         parsed_num = parse_data_version_num(self.data_version)
         if self.data_version_num is not None and self.data_version_num != parsed_num:
             raise DataContractError(
@@ -110,7 +191,7 @@ class BaseMarketRecord(BaseModel):
 
 
 class OHLCVRecord(BaseMarketRecord):
-    open_time: datetime | None = None
+    open_time: datetime
     close_time: datetime
     open: str
     high: str
@@ -120,15 +201,10 @@ class OHLCVRecord(BaseMarketRecord):
     quote_volume: str | None = None
     trade_count: int | None = None
 
-    @field_validator("close_time", mode="before")
+    @field_validator("open_time", "close_time", mode="before")
     @classmethod
-    def check_close_utc(cls, v: Any) -> datetime:
-        return _ensure_utc_dt(v, "close_time")
-
-    @field_validator("open_time", mode="before")
-    @classmethod
-    def check_open_utc(cls, v: Any) -> datetime | None:
-        return _ensure_utc_dt(v, "open_time") if v is not None else None
+    def check_oc_utc(cls, v: Any, info) -> datetime:
+        return _ensure_utc_dt(v, info.field_name)
 
     @field_validator("open", "high", "low", "close", mode="before")
     @classmethod
@@ -145,6 +221,13 @@ class OHLCVRecord(BaseMarketRecord):
     def check_qvol(cls, v: Any) -> str | None:
         return _dec_str(v, "quote_volume", quantize_money) if v is not None else None
 
+    @field_validator("trade_count")
+    @classmethod
+    def check_trade_count(cls, v: int | None) -> int | None:
+        if v is not None and v < 0:
+            raise DataContractError(f"trade_count 不能为负数: {v}")
+        return v
+
     @model_validator(mode="after")
     def validate_ohlcv_logic(self) -> "OHLCVRecord":
         o = Decimal(self.open)
@@ -158,19 +241,46 @@ class OHLCVRecord(BaseMarketRecord):
             raise DataContractError(f"OHLC 价格高低关系非法: O={o}, H={h}, L={l}, C={c}")
         if vol < Decimal("0"):
             raise DataContractError(f"成交量不能为负数: {vol}")
-        if self.open_time is not None and self.close_time < self.open_time:
-            raise DataContractError("close_time 不得早于 open_time")
-        if self.available_time < self.close_time:
+        if self.quote_volume is not None and Decimal(self.quote_volume) < Decimal("0"):
+            raise DataContractError(f"quote_volume 不能为负数: {self.quote_volume}")
+
+        # 周期对齐与 [open_time, close_time) 半开区间约定
+        tf_sec = TIMEFRAME_SECONDS[self.timeframe]
+        if self.event_time != self.open_time:
             raise DataContractError(
-                f"未来数据风险：available_time ({self.available_time}) 不得早于 close_time ({self.close_time})"
+                f"OHLCV event_time ({self.event_time}) 必须等于 open_time ({self.open_time})"
             )
+        if int(self.open_time.timestamp()) % tf_sec != 0:
+            raise DataContractError(
+                f"open_time ({self.open_time}) 未按周期 {self.timeframe} ({tf_sec}s) 对齐"
+            )
+        expected_close = self.open_time + timedelta(seconds=tf_sec)
+        if self.close_time != expected_close:
+            raise DataContractError(
+                f"close_time ({self.close_time}) 必须等于 open_time + {tf_sec}s ({expected_close})"
+            )
+
+        if self.is_final and self.available_time < self.close_time:
+            raise DataContractError(
+                f"未来数据风险：已完成 K 线 available_time ({self.available_time}) 不得早于 close_time ({self.close_time})"
+            )
+        if not self.is_final and self.available_time < self.open_time:
+            raise DataContractError("未完成 K 线 available_time 不得早于 open_time")
+
+        if self.content_hash is None:
+            self.content_hash = compute_record_content_hash(
+                self.model_dump(mode="python"),
+                exclude_fields={"received_time", "revision_id", "content_hash"},
+            )
+        if self.revision_id is None:
+            self.revision_id = f"rev_{self.content_hash[:12]}"
         return self
 
 
 class FundingRateRecord(BaseMarketRecord):
     funding_rate: str
-    rate_kind: str = Field(default="SETTLED")  # PREDICTED | SETTLED
-    next_funding_time: datetime | None = None
+    rate_kind: str  # PREDICTED | SETTLED (禁止默认)
+    next_funding_time: datetime
 
     @field_validator("funding_rate", mode="before")
     @classmethod
@@ -180,10 +290,32 @@ class FundingRateRecord(BaseMarketRecord):
     @field_validator("rate_kind")
     @classmethod
     def check_kind(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise DataContractError("FundingRate 必须显式提供 rate_kind (PREDICTED | SETTLED)")
         norm = v.strip().upper()
         if norm not in {"PREDICTED", "SETTLED"}:
             raise DataContractError(f"rate_kind 必须为 PREDICTED 或 SETTLED，当前为 {v!r}")
         return norm
+
+    @field_validator("next_funding_time", mode="before")
+    @classmethod
+    def check_nft_utc(cls, v: Any) -> datetime:
+        return _ensure_utc_dt(v, "next_funding_time")
+
+    @model_validator(mode="after")
+    def validate_funding_logic(self) -> "FundingRateRecord":
+        if self.market_type != "perp":
+            raise DataContractError("FundingRateRecord 仅适用于 perp 永续合约市场")
+        if self.rate_kind == "SETTLED" and self.available_time < self.event_time:
+            raise DataContractError("SETTLED 资金费率不得早于结算时间 event_time 对外可用")
+        if self.content_hash is None:
+            self.content_hash = compute_record_content_hash(
+                self.model_dump(mode="python"),
+                exclude_fields={"received_time", "revision_id", "content_hash"},
+            )
+        if self.revision_id is None:
+            self.revision_id = f"rev_{self.content_hash[:12]}"
+        return self
 
 
 class SpreadSnapshotRecord(BaseMarketRecord):
@@ -196,24 +328,108 @@ class SpreadSnapshotRecord(BaseMarketRecord):
     def check_px(cls, v: Any, info) -> str:
         return _dec_str(v, info.field_name, quantize_price)
 
+    @field_validator("spread", mode="before")
+    @classmethod
+    def check_spread_str(cls, v: Any) -> str | None:
+        return _dec_str(v, "spread", quantize_price) if v is not None else None
+
     @model_validator(mode="after")
     def validate_spread(self) -> "SpreadSnapshotRecord":
         bid = Decimal(self.bid_price)
         ask = Decimal(self.ask_price)
         if bid <= Decimal("0") or ask < bid:
             raise DataContractError(f"买卖价差非法: bid={bid}, ask={ask}")
-        if self.spread is None:
-            self.spread = str(quantize_price(ask - bid, field_name="spread"))
+        expected_spread = str(quantize_price(ask - bid, field_name="spread"))
+        if self.spread is not None and self.spread != expected_spread:
+            raise DataContractError(
+                f"spread ({self.spread}) 与 ask - bid ({expected_spread}) 不一致"
+            )
+        self.spread = expected_spread
+        if self.content_hash is None:
+            self.content_hash = compute_record_content_hash(
+                self.model_dump(mode="python"),
+                exclude_fields={"received_time", "revision_id", "content_hash"},
+            )
+        if self.revision_id is None:
+            self.revision_id = f"rev_{self.content_hash[:12]}"
         return self
 
 
+_UTC_TS = pa.timestamp("us", tz="UTC")
+
+_BASE_ARROW_FIELDS = [
+    pa.field("source", pa.string(), nullable=False),
+    pa.field("exchange", pa.string(), nullable=False),
+    pa.field("market_type", pa.string(), nullable=False),
+    pa.field("symbol", pa.string(), nullable=False),
+    pa.field("data_type", pa.string(), nullable=False),
+    pa.field("timeframe", pa.string(), nullable=False),
+    pa.field("event_time", _UTC_TS, nullable=False),
+    pa.field("available_time", _UTC_TS, nullable=False),
+    pa.field("received_time", _UTC_TS, nullable=False),
+    pa.field("data_version", pa.string(), nullable=False),
+    pa.field("data_version_num", pa.int64(), nullable=False),
+    pa.field("revision_id", pa.string(), nullable=False),
+    pa.field("content_hash", pa.string(), nullable=False),
+    pa.field("is_final", pa.bool_(), nullable=False),
+    pa.field("source_publish_time", _UTC_TS, nullable=True),
+    pa.field("availability_basis", pa.string(), nullable=False),
+    pa.field("latency_model_version", pa.string(), nullable=True),
+    pa.field("schema_version", pa.string(), nullable=False),
+]
+
+ARROW_SCHEMAS: dict[str, pa.Schema] = {
+    "ohlcv": pa.schema(
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("open_time", _UTC_TS, nullable=False),
+            pa.field("close_time", _UTC_TS, nullable=False),
+            pa.field("open", pa.string(), nullable=False),
+            pa.field("high", pa.string(), nullable=False),
+            pa.field("low", pa.string(), nullable=False),
+            pa.field("close", pa.string(), nullable=False),
+            pa.field("volume", pa.string(), nullable=False),
+            pa.field("quote_volume", pa.string(), nullable=True),
+            pa.field("trade_count", pa.int64(), nullable=True),
+        ]
+    ),
+    "funding_rate": pa.schema(
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("funding_rate", pa.string(), nullable=False),
+            pa.field("rate_kind", pa.string(), nullable=False),
+            pa.field("next_funding_time", _UTC_TS, nullable=False),
+        ]
+    ),
+    "spread": pa.schema(
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("bid_price", pa.string(), nullable=False),
+            pa.field("ask_price", pa.string(), nullable=False),
+            pa.field("spread", pa.string(), nullable=False),
+        ]
+    ),
+}
+
+
 def validate_market_row(data_type: str, row: dict[str, Any]) -> dict[str, Any]:
-    """按数据类型校验并规范化单条行情记录，返回含整型 data_version_num 的字典。"""
+    """正式行情记录强制契约校验；未知或未实现类型明确拒绝，绝不静默退回基础模型。"""
     dtype = data_type.strip().lower()
+    if dtype not in IMPLEMENTED_DATA_TYPES:
+        raise NotImplementedDataContractError(
+            f"数据类型 {data_type!r} 未知或尚未实现专用契约，禁止正式写入"
+        )
     if dtype == MarketDataType.OHLCV.value:
         return OHLCVRecord(**row).model_dump(mode="python")
     if dtype == MarketDataType.FUNDING_RATE.value:
         return FundingRateRecord(**row).model_dump(mode="python")
-    if dtype == MarketDataType.SPREAD.value:
-        return SpreadSnapshotRecord(**row).model_dump(mode="python")
-    return BaseMarketRecord(**row).model_dump(mode="python")
+    return SpreadSnapshotRecord(**row).model_dump(mode="python")
+
+
+def to_arrow_table(data_type: str, rows: list[dict[str, Any]]) -> pa.Table:
+    """使用显式 PyArrow Schema 构造 Table，确保空字段类型与跨文件读一致性。"""
+    dtype = data_type.strip().lower()
+    schema = ARROW_SCHEMAS.get(dtype)
+    if schema is None:
+        raise NotImplementedDataContractError(f"未定义数据类型 {data_type!r} 的显式 Arrow Schema")
+    return pa.Table.from_pylist(rows, schema=schema)
