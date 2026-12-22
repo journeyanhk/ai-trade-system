@@ -47,6 +47,7 @@ _MONITOR_AND_REALTIME_ROLES: set[ActorRole] = {
 class PITQueryMode(str, Enum):
     OBSERVED_AS_OF = "OBSERVED_AS_OF"
     MARKET_AS_OF = "MARKET_AS_OF"
+    EXPLORATORY_ESTIMATED = "EXPLORATORY_ESTIMATED"
 
 
 def _ensure_utc(dt: datetime, name: str) -> datetime:
@@ -382,12 +383,16 @@ class DuckDBParquetStore:
                                ORDER BY data_version_num DESC, received_time ASC
                            ) AS _rn
                     FROM read_parquet(?)
-                    WHERE is_final = TRUE AND availability_basis != ?
+                    WHERE is_final = TRUE AND availability_basis IN (?, ?)
                 ) t
                 WHERE _rn = 1
                 ORDER BY event_time ASC
                 """,
-                [glob_pattern, AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value],
+                [
+                    glob_pattern,
+                    AvailabilityBasis.OBSERVED_LIVE.value,
+                    AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value,
+                ],
             )
             cols = [d[0] for d in rel.description if d[0] != "_rn"]
             rows = rel.fetchall()
@@ -477,14 +482,18 @@ class DuckDBParquetStore:
         where_parts = ["is_final = TRUE", "available_time <= ?"]
         params: list[Any] = [eff_cutoff]
 
+        if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
+            raise NotImplementedError(
+                "模型估算探索性研究模式 (ESTIMATED_CONSERVATIVE_MODEL) 尚未开放，禁止将估算记录静默作为严格历史研究或实时风控数据"
+            )
         if query_mode == PITQueryMode.OBSERVED_AS_OF:
-            # 必须同时满足系统实际接收时间 <= effective_cutoff，且排除未经验证终值回补数据
+            # 必须同时满足系统实际接收时间 <= effective_cutoff，且仅允许 OBSERVED_LIVE 真实观察数据
             where_parts.append("received_time <= ?")
             params.append(eff_cutoff)
-            where_parts.append("availability_basis != ?")
-            params.append(AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value)
+            where_parts.append("availability_basis = ?")
+            params.append(AvailabilityBasis.OBSERVED_LIVE.value)
         elif query_mode == PITQueryMode.MARKET_AS_OF:
-            # 历史市场回补模式：必须具备可信 source_publish_time <= effective_cutoff 且禁止 UNVERIFIED_FINAL_ONLY
+            # 历史市场回补模式：必须具备可信 source_publish_time <= effective_cutoff 且仅限 EXCHANGE_HISTORY_RECONSTRUCTED
             where_parts.append("availability_basis = ?")
             params.append(AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value)
             where_parts.append("source_publish_time IS NOT NULL AND source_publish_time <= ?")

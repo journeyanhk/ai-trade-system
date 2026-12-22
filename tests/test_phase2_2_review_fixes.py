@@ -100,7 +100,13 @@ def test_ex_03_04_05_06_continuous_ingestion_and_revision_lifecycle(tmp_path: Pa
     for px, mins in [("90100", 20), ("90250", 40)]:
         clock = t0 + timedelta(minutes=mins)
         ad = BinancePublicAdapter(
-            transport=httpx.MockTransport(lambda req, p=px: httpx.Response(200, json=[_kline(t0, p)])),
+            transport=httpx.MockTransport(
+                lambda req, p=px, c=clock: (
+                    httpx.Response(200, json={"serverTime": _ms(c)})
+                    if req.url.path == "/api/v3/time"
+                    else httpx.Response(200, json=[_kline(t0, p)])
+                )
+            ),
             clock_fn=lambda c=clock: c,
         )
         rows = ad.fetch_ohlcv(symbol="BTCUSDT", market_type="spot", timeframe="1h", observation_mode="live")
@@ -111,14 +117,21 @@ def test_ex_03_04_05_06_continuous_ingestion_and_revision_lifecycle(tmp_path: Pa
         )
         assert res["unfinalized_updated"] == 1 and res["written_paths"] == []
         cached = ing.get_unfinalized_snapshot(
-            exchange="binance", market_type="spot", symbol="BTCUSDT", timeframe="1h", event_time=t0
+            exchange="binance", market_type="spot", symbol="BTCUSDT", timeframe="1h",
+            event_time=t0, actor_role=ActorRole.SYSTEM_CORE,
         )
         assert cached is not None and cached["close"] == f"{px}.00000000"
 
     # EX-05: 收盘后转为正式完成 K 线 -> 清理监控缓存，正式版本 v1 落盘
     c_final = t_close + timedelta(seconds=5)
     ad_final = BinancePublicAdapter(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[_kline(t0, "90300")])),
+        transport=httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, json={"serverTime": _ms(c_final)})
+                if req.url.path == "/api/v3/time"
+                else httpx.Response(200, json=[_kline(t0, "90300")])
+            )
+        ),
         clock_fn=lambda: c_final,
     )
     rows_final = ad_final.fetch_ohlcv(symbol="BTCUSDT", market_type="spot", timeframe="1h", observation_mode="live")
@@ -128,13 +141,20 @@ def test_ex_03_04_05_06_continuous_ingestion_and_revision_lifecycle(tmp_path: Pa
     )
     assert res_f["assigned_versions"] == ["v1"]
     assert ing.get_unfinalized_snapshot(
-        exchange="binance", market_type="spot", symbol="BTCUSDT", timeframe="1h", event_time=t0
+        exchange="binance", market_type="spot", symbol="BTCUSDT", timeframe="1h",
+        event_time=t0, actor_role=ActorRole.SYSTEM_CORE,
     ) is None
 
     # EX-03: 跨 2 分钟重复采集同一已完成 K 线 -> 幂等跳过，保持 v1 与首次 received_time=c_final
     c_dup = t_close + timedelta(minutes=3)
     ad_dup = BinancePublicAdapter(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[_kline(t0, "90300")])),
+        transport=httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, json={"serverTime": _ms(c_dup)})
+                if req.url.path == "/api/v3/time"
+                else httpx.Response(200, json=[_kline(t0, "90300")])
+            )
+        ),
         clock_fn=lambda: c_dup,
     )
     res_dup = ing.ingest_records(
@@ -146,7 +166,13 @@ def test_ex_03_04_05_06_continuous_ingestion_and_revision_lifecycle(tmp_path: Pa
     # EX-06: 正式完成 K 线发生真实历史修订 (90300 -> 90450) -> 自动分配 v2，保留 v1
     c_rev = t_close + timedelta(minutes=10)
     ad_rev = BinancePublicAdapter(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[_kline(t0, "90450")])),
+        transport=httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, json={"serverTime": _ms(c_rev)})
+                if req.url.path == "/api/v3/time"
+                else httpx.Response(200, json=[_kline(t0, "90450")])
+            )
+        ),
         clock_fn=lambda: c_rev,
     )
     res_rev = ing.ingest_records(
@@ -178,7 +204,10 @@ def test_ex_07_08_09_close_boundary_clock_skew_and_bad_close_time():
         transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[_kline(t0, "90000")])),
         clock_fn=lambda: next(times),
     )
-    rows_cross = ad_cross.fetch_ohlcv(symbol="BTCUSDT", market_type="spot", timeframe="1h", observation_mode="live")
+    rows_cross = ad_cross.fetch_ohlcv(
+        symbol="BTCUSDT", market_type="spot", timeframe="1h",
+        observation_mode="live", verify_clock_skew=False,
+    )
     assert rows_cross[0]["is_final"] is False
 
     # EX-08: 本地时钟与交易所服务器偏差超过 5 秒 -> 保守保持未完成

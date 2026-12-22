@@ -44,6 +44,8 @@ def test_p2_2_binance_spot_and_perp_ohlcv_final_and_unfinalized_to_pit_store(tmp
     now_clock = t1 + timedelta(minutes=30)
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in {"/api/v3/time", "/fapi/v1/time"}:
+            return httpx.Response(200, json={"serverTime": _ms(now_clock)})
         if request.url.path in {"/api/v3/klines", "/fapi/v1/klines"}:
             payload = [
                 [_ms(t0), "90000.0", "91000.0", "89500.0", "90500.0", "120.5", _ms(t1) - 1, "10900000.0", 450, "0", "0", "0"],

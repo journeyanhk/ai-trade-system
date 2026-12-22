@@ -31,7 +31,7 @@ class PlatformDataService:
         cls,
         settings: AppSettings,
         *,
-        actor_role: ActorRole = ActorRole.SYSTEM_CORE,
+        actor_role: ActorRole,
     ) -> "PlatformDataService":
         """正式启动/重启路径：仅从数据库 ACTIVE 配置加载并冻结数据区域注册表。"""
         if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
@@ -96,3 +96,17 @@ class PlatformDataService:
             research_as_of=research_as_of,
             data_cutoff=data_cutoff,
         )
+
+    def get_research_view(self) -> "ReadOnlyResearchDataView":
+        """向研究任务暴露最小受控只读 PIT 视图，不暴露底层存储与未完成行情。"""
+        return ReadOnlyResearchDataView(self)
+
+
+class ReadOnlyResearchDataView:
+    """普通研究任务持有的受控只读数据视图。"""
+
+    def __init__(self, service: PlatformDataService) -> None:
+        self._service = service
+
+    def query_point_in_time(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return self._service.query_point_in_time(**kwargs)
