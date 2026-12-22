@@ -382,12 +382,12 @@ class DuckDBParquetStore:
                                ORDER BY data_version_num DESC, received_time ASC
                            ) AS _rn
                     FROM read_parquet(?)
-                    WHERE is_final = TRUE
+                    WHERE is_final = TRUE AND availability_basis != ?
                 ) t
                 WHERE _rn = 1
                 ORDER BY event_time ASC
                 """,
-                [glob_pattern],
+                [glob_pattern, AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value],
             )
             cols = [d[0] for d in rel.description if d[0] != "_rn"]
             rows = rel.fetchall()

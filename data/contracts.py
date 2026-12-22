@@ -33,10 +33,12 @@ VALID_MARKET_TYPES = {"spot", "perp"}
 VALID_AVAILABILITY_BASES = {
     "OBSERVED_LIVE",
     "EXCHANGE_HISTORY_RECONSTRUCTED",
+    "ESTIMATED_CONSERVATIVE_MODEL",
     "UNVERIFIED_FINAL_ONLY",
 }
 IMPLEMENTED_DATA_TYPES = {"ohlcv", "funding_rate", "spread"}
 KNOWN_DATA_TYPES = IMPLEMENTED_DATA_TYPES | {"open_interest", "mark_price", "order_book", "trades"}
+VALID_RATE_KINDS = {"PREDICTED", "INDICATIVE", "SETTLED"}
 
 
 class DataContractError(ValueError):
@@ -64,6 +66,7 @@ class MarketDataType(str, Enum):
 class AvailabilityBasis(str, Enum):
     OBSERVED_LIVE = "OBSERVED_LIVE"
     EXCHANGE_HISTORY_RECONSTRUCTED = "EXCHANGE_HISTORY_RECONSTRUCTED"
+    ESTIMATED_CONSERVATIVE_MODEL = "ESTIMATED_CONSERVATIVE_MODEL"
     UNVERIFIED_FINAL_ONLY = "UNVERIFIED_FINAL_ONLY"
 
 
@@ -155,6 +158,10 @@ class BaseMarketRecord(BaseModel):
     source_publish_time: datetime | None = None
     availability_basis: str = AvailabilityBasis.OBSERVED_LIVE.value
     latency_model_version: str | None = None
+    request_start_time: datetime | None = None
+    request_end_time: datetime | None = None
+    source_field: str | None = None
+    observed_time: datetime | None = None
     schema_version: str = SCHEMA_VERSION
 
     @field_validator("source", "exchange", "market_type", "symbol", "data_type", "timeframe", "data_version")
@@ -175,10 +182,17 @@ class BaseMarketRecord(BaseModel):
     @field_validator("timeframe")
     @classmethod
     def check_timeframe(cls, v: str) -> str:
-        norm = v.strip().lower()
-        if norm not in TIMEFRAME_SECONDS:
+        # 严禁将月线 '1M' 静默转为分钟线 '1m'
+        if not isinstance(v, str) or not v.strip():
+            raise DataContractError("timeframe 不能为空")
+        raw = v.strip()
+        if raw != raw.lower():
+            raise DataContractError(
+                f"timeframe 严格区分大小写，拒绝非标准写法: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）"
+            )
+        if raw not in TIMEFRAME_SECONDS:
             raise DataContractError(f"不支持的 timeframe: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）")
-        return norm
+        return raw
 
     @field_validator("availability_basis")
     @classmethod
@@ -193,7 +207,7 @@ class BaseMarketRecord(BaseModel):
     def check_utc_dt(cls, v: Any, info) -> datetime:
         return _ensure_utc_dt(v, info.field_name)
 
-    @field_validator("source_publish_time", mode="before")
+    @field_validator("source_publish_time", "request_start_time", "request_end_time", "observed_time", mode="before")
     @classmethod
     def check_opt_utc_dt(cls, v: Any, info) -> datetime | None:
         return _ensure_utc_dt(v, info.field_name) if v is not None else None
@@ -206,13 +220,18 @@ class BaseMarketRecord(BaseModel):
                 f"data_version={self.data_version!r} 与 data_version_num={self.data_version_num} 不一致"
             )
         self.data_version_num = parsed_num
-        # 事前预测资金费率 (PREDICTED) 的观测/接收时间早于目标结算时间 event_time
-        is_predicted_funding = (
+        # 事前预测/指示性资金费率 (PREDICTED / INDICATIVE) 的观测/接收时间可早于目标结算时间 event_time
+        is_pre_settle_funding = (
             self.data_type == "funding_rate"
-            and str(getattr(self, "rate_kind", "")).upper() == "PREDICTED"
+            and str(getattr(self, "rate_kind", "")).upper() in {"PREDICTED", "INDICATIVE"}
         )
-        if not is_predicted_funding and self.received_time < self.event_time:
+        if not is_pre_settle_funding and self.received_time < self.event_time:
             raise DataContractError("received_time 不得早于 event_time")
+        if (
+            self.availability_basis == AvailabilityBasis.ESTIMATED_CONSERVATIVE_MODEL.value
+            and not self.latency_model_version
+        ):
+            raise DataContractError("ESTIMATED_CONSERVATIVE_MODEL 必须提供 latency_model_version")
         return self
 
 
@@ -299,8 +318,9 @@ class OHLCVRecord(BaseMarketRecord):
 
 class FundingRateRecord(BaseMarketRecord):
     funding_rate: str
-    rate_kind: str  # PREDICTED | SETTLED (禁止默认)
-    next_funding_time: datetime
+    rate_kind: str  # PREDICTED | INDICATIVE | SETTLED (禁止默认)
+    next_funding_time: datetime | None = None
+    funding_interval_hours: int | None = None
 
     @field_validator("funding_rate", mode="before")
     @classmethod
@@ -311,16 +331,23 @@ class FundingRateRecord(BaseMarketRecord):
     @classmethod
     def check_kind(cls, v: str) -> str:
         if not isinstance(v, str) or not v.strip():
-            raise DataContractError("FundingRate 必须显式提供 rate_kind (PREDICTED | SETTLED)")
+            raise DataContractError("FundingRate 必须显式提供 rate_kind (PREDICTED | INDICATIVE | SETTLED)")
         norm = v.strip().upper()
-        if norm not in {"PREDICTED", "SETTLED"}:
-            raise DataContractError(f"rate_kind 必须为 PREDICTED 或 SETTLED，当前为 {v!r}")
+        if norm not in VALID_RATE_KINDS:
+            raise DataContractError(f"rate_kind 必须为 {sorted(VALID_RATE_KINDS)} 之一，当前为 {v!r}")
         return norm
 
     @field_validator("next_funding_time", mode="before")
     @classmethod
-    def check_nft_utc(cls, v: Any) -> datetime:
-        return _ensure_utc_dt(v, "next_funding_time")
+    def check_nft_utc(cls, v: Any) -> datetime | None:
+        return _ensure_utc_dt(v, "next_funding_time") if v is not None else None
+
+    @field_validator("funding_interval_hours")
+    @classmethod
+    def check_interval_hours(cls, v: int | None) -> int | None:
+        if v is not None and (v <= 0 or v > 24):
+            raise DataContractError(f"funding_interval_hours 必须在 1..24 之间: {v}")
+        return v
 
     @model_validator(mode="after")
     def validate_funding_logic(self) -> "FundingRateRecord":
@@ -383,6 +410,10 @@ _BASE_ARROW_FIELDS = [
     pa.field("source_publish_time", _UTC_TS, nullable=True),
     pa.field("availability_basis", pa.string(), nullable=False),
     pa.field("latency_model_version", pa.string(), nullable=True),
+    pa.field("request_start_time", _UTC_TS, nullable=True),
+    pa.field("request_end_time", _UTC_TS, nullable=True),
+    pa.field("source_field", pa.string(), nullable=True),
+    pa.field("observed_time", _UTC_TS, nullable=True),
     pa.field("schema_version", pa.string(), nullable=False),
 ]
 
@@ -406,7 +437,8 @@ ARROW_SCHEMAS: dict[str, pa.Schema] = {
         + [
             pa.field("funding_rate", pa.string(), nullable=False),
             pa.field("rate_kind", pa.string(), nullable=False),
-            pa.field("next_funding_time", _UTC_TS, nullable=False),
+            pa.field("next_funding_time", _UTC_TS, nullable=True),
+            pa.field("funding_interval_hours", pa.int64(), nullable=True),
         ]
     ),
     "spread": pa.schema(
