@@ -90,29 +90,14 @@ jobs:
           PGPASSWORD: ci_pg_strong_password_2026
           SRC_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
           DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+          RESTORE_VERIFY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
         run: |
+          set -x
           psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_restore_verify;"
           BAK_OUT=$(BACKUP_MODE=pg_url PG_DATABASE_URL="$SRC_PG" bash scripts/backup_db.sh ./backups)
           BAK_FILE=${BAK_OUT#BACKUP_OK:}
           RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE"
-          DATABASE_URL="postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify" python - <<'PY'
-          import os
-          from decimal import Decimal
-          from core.database import DatabaseManager
-          from core.config_service import ConfigService
-          from core.logging_audit import AuditService
-          from core.models import PaperAccount
-          from risk.kill_switch.service import KillSwitchService
-          mgr = DatabaseManager(os.environ["DATABASE_URL"])
-          with mgr.session() as db:
-              assert db.get(PaperAccount, "A_SPOT").current_equity == Decimal("9875.25000000")
-              assert db.get(PaperAccount, "A_SPOT").peak_equity == Decimal("10320.50000000")
-              assert db.get(PaperAccount, "B_PERP").current_equity == Decimal("10125.75000000")
-              assert ConfigService.get_active_snapshot(db).version_num == 1
-              assert KillSwitchService.is_blocked(db, "A_SPOT") is True
-              ok, bad = AuditService.verify_chain(db)
-              assert ok is True and bad is None
-          PY
+          PYTHONPATH=. python scripts/ci_verify_backup_restore.py
 
       - name: Upload PG16 test artifacts
         if: always()
