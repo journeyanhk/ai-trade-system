@@ -1,4 +1,4 @@
-"""系统启动初始化闭环、状态机分类与缺失状态安全降级编排 (R2-P0-01)。"""
+"""系统启动初始化闭环、状态机分类与缺失状态安全降级编排 (R2-P0-01 & R3-01)。"""
 
 from __future__ import annotations
 
@@ -14,13 +14,18 @@ from core.config_service import ConfigIntegrityError, ConfigService
 from core.database import DatabaseManager
 from core.logging_audit import AuditService, get_logger, setup_structured_logging
 from core.models import (
+    AIBudgetUsage,
+    ApprovalRequest,
+    AuditLog,
     ConfigSnapshot,
     KillSwitchState,
     PaperAccount,
     RiskBudgetSnapshot,
+    RiskEvent,
     SystemBootstrapState,
     SystemHeartbeat,
 )
+from core.readiness import EXPECTED_ACCOUNT_IDS
 from core.security import ActorRole, PermissionGuard
 from core.settings import AppSettings, get_settings
 from core.time_utils import utc_now
@@ -54,29 +59,64 @@ class BootstrapResult:
     active_config: BundleConfig | None = None
 
 
+def _is_truly_empty_database(db) -> bool:
+    """只有全部核心配置、账户、风控、审计与历史表均为空时，才允许认定为全新空库。"""
+    tables_to_check = (
+        SystemBootstrapState,
+        ConfigSnapshot,
+        ApprovalRequest,
+        PaperAccount,
+        RiskBudgetSnapshot,
+        KillSwitchState,
+        RiskEvent,
+        AuditLog,
+        AIBudgetUsage,
+        SystemHeartbeat,
+    )
+    for model in tables_to_check:
+        cnt = db.execute(select(func.count()).select_from(model)).scalar_one()
+        if cnt > 0:
+            return False
+    return True
+
+
 def _inspect_missing_states(
     db,
     *,
-    expected_accounts: list[str],
-    expected_ks: list[str],
-) -> tuple[list[str], list[str], ConfigSnapshot | None]:
+    expected_accounts: list[str] | None,
+    expected_ks: list[str] | None,
+) -> tuple[list[str], list[str], ConfigSnapshot | None, BundleConfig | None]:
     missing: list[str] = []
     instructions: list[str] = []
 
     snap: ConfigSnapshot | None = None
+    active_bundle: BundleConfig | None = None
     try:
         snap = ConfigService.get_active_snapshot(db)
         if snap is None:
             missing.append("active_config_snapshot")
             instructions.append("缺少 ACTIVE 配置快照：请检查 config_snapshots 表并由人工审批激活或从备份恢复。")
         else:
-            ConfigService.parse_snapshot_bundle(snap)
+            active_bundle = ConfigService.parse_snapshot_bundle(snap)
     except ConfigIntegrityError as exc:
         missing.append(f"config_integrity:{exc}")
-        instructions.append("配置快照完整性异常：禁止自动覆盖，请人工核查或恢复备份。")
+        instructions.append("配置快照完整性异常：禁止自动覆盖或回退 YAML，请人工核查或恢复备份。")
+    except Exception as exc:
+        missing.append(f"config_invalid:{exc}")
+        instructions.append("数据库正式配置校验失败：禁止自动回退本地 YAML，请人工核查或恢复备份。")
+
+    # 优先使用持久化标记的预期账户，其次从数据库已批准配置快照推导，最后回退安全常量（绝不读本地 YAML）
+    if expected_accounts is not None:
+        exp_accs = expected_accounts
+    elif active_bundle is not None:
+        exp_accs = [a.account_id for a in active_bundle.markets.isolated_accounts]
+    else:
+        exp_accs = list(EXPECTED_ACCOUNT_IDS)
+
+    exp_ks = expected_ks if expected_ks is not None else (["GLOBAL"] + exp_accs)
 
     accounts = {a.account_id: a for a in AccountService.list_accounts(db)}
-    for acc_id in expected_accounts:
+    for acc_id in exp_accs:
         acc = accounts.get(acc_id)
         if acc is None:
             missing.append(f"paper_account:{acc_id}")
@@ -88,17 +128,17 @@ def _inspect_missing_states(
     budget_accs = set(
         db.execute(select(RiskBudgetSnapshot.account_id)).scalars().all()
     )
-    for acc_id in expected_accounts:
+    for acc_id in exp_accs:
         if acc_id in accounts and acc_id not in budget_accs:
             missing.append(f"risk_budget_snapshot:{acc_id}")
             instructions.append(f"缺少账户 {acc_id} 风险预算快照：请人工核查恢复。")
 
-    ks_missing, _ = KillSwitchService.inspect_states(db, expected_ks)
+    ks_missing, _ = KillSwitchService.inspect_states(db, exp_ks)
     for m in ks_missing:
         missing.append(f"kill_switch:{m}")
         instructions.append(f"缺少 Kill Switch 记录 {m}：禁止自动重置为 NORMAL，默认保持阻断并请从备份恢复。")
 
-    return missing, instructions, snap
+    return missing, instructions, snap, active_bundle
 
 
 def bootstrap_system(
@@ -106,7 +146,7 @@ def bootstrap_system(
     *,
     approved_by: str = "SYSTEM_BOOTSTRAP",
 ) -> tuple[BootstrapResult, DatabaseManager, DuckDBParquetStore]:
-    """严格区分首次初始化、正常重启、不完整状态与需人工恢复状态。"""
+    """仅首次空库读取 YAML 初始化；已初始化系统完全以数据库 ACTIVE 配置快照为唯一权威。"""
     cfg_settings = settings or get_settings()
     PermissionGuard.assert_paper_only(cfg_settings.trading_mode)
     setup_structured_logging(cfg_settings.log_dir, cfg_settings.log_level)
@@ -140,18 +180,17 @@ def bootstrap_system(
         )
 
     trace = TraceContext()
-    yaml_bundle = load_and_validate_config_dir(cfg_settings.config_dir)
-    expected_accounts = [a.account_id for a in yaml_bundle.markets.isolated_accounts]
-    expected_ks = ["GLOBAL"] + expected_accounts
 
     with db_mgr.session() as db:
         marker = db.get(SystemBootstrapState, "GLOBAL")
-        cfg_cnt = db.execute(select(func.count()).select_from(ConfigSnapshot)).scalar_one()
         acc_cnt = db.execute(select(func.count()).select_from(PaperAccount)).scalar_one()
-        ks_cnt = db.execute(select(func.count()).select_from(KillSwitchState)).scalar_one()
 
-        # 情况 1：完全空白的数据库 -> FIRST_INITIALIZATION
-        if marker is None and cfg_cnt == 0 and acc_cnt == 0 and ks_cnt == 0:
+        if _is_truly_empty_database(db):
+            # 仅全新空库时才读取本地 YAML 模板初始化
+            yaml_bundle = load_and_validate_config_dir(cfg_settings.config_dir)
+            expected_accounts = [a.account_id for a in yaml_bundle.markets.isolated_accounts]
+            expected_ks = ["GLOBAL"] + expected_accounts
+
             snapshot, _ = ConfigService.bootstrap_initial_config(
                 db,
                 config_dir=cfg_settings.config_dir,
@@ -181,13 +220,13 @@ def bootstrap_system(
             phase = BootstrapPhase.FIRST_INITIALIZATION
             snap = snapshot
         else:
-            # 情况 2/3：已有初始化标记，或兼容老库（部分/全部表已有数据）
-            exp_accs = marker.expected_accounts_json if marker else expected_accounts
-            exp_ks = marker.expected_kill_switches_json if marker else expected_ks
-            missing, instructions, snap = _inspect_missing_states(
+            # 已初始化或非空库：严禁读取本地 YAML，完全以数据库状态与 ACTIVE 快照为准
+            exp_accs = marker.expected_accounts_json if marker else None
+            exp_ks = marker.expected_kill_switches_json if marker else None
+            missing, instructions, snap, parsed_bundle = _inspect_missing_states(
                 db, expected_accounts=exp_accs, expected_ks=exp_ks
             )
-            if missing:
+            if missing or snap is None or parsed_bundle is None:
                 phase = (
                     BootstrapPhase.RECOVERY_REQUIRED
                     if marker is not None
@@ -217,24 +256,25 @@ def bootstrap_system(
                     duck_store,
                 )
 
-            # 兼容原始 PHASE 1 数据库升级：若无 marker 但全部关键状态完整，补写持久化标记
+            # 兼容原始 PHASE 1 数据库升级：若无 marker 但全部关键状态完整，从数据库配置推导并补写持久化标记
             if marker is None:
+                derived_accs = [a.account_id for a in parsed_bundle.markets.isolated_accounts]
+                derived_ks = ["GLOBAL"] + derived_accs
                 now = utc_now()
                 db.add(
                     SystemBootstrapState(
                         bootstrap_id="GLOBAL",
                         initialized=True,
                         bootstrap_version="V2.2-UPGRADED",
-                        expected_accounts_json=expected_accounts,
-                        expected_kill_switches_json=expected_ks,
+                        expected_accounts_json=derived_accs,
+                        expected_kill_switches_json=derived_ks,
                         initialized_at=now,
                         updated_at=now,
                     )
                 )
 
             phase = BootstrapPhase.NORMAL_RESTART
-            assert snap is not None
-            active_bundle = ConfigService.parse_snapshot_bundle(snap)
+            active_bundle = parsed_bundle
             accounts = AccountService.list_accounts(db)
 
         # 更新系统核心心跳
