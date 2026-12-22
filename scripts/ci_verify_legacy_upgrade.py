@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
 
+from sqlalchemy import JSON, String, Integer, Text, column, insert, table, text
+from core.database import UTCDatetime
+
 from core.config_schema import load_and_validate_config_dir
 from core.database import DatabaseManager
-from core.models import ConfigSnapshot, KillSwitchState, PaperAccount, RiskBudgetSnapshot
+from core.models import PaperAccount
 from core.time_utils import shanghai_trading_day, utc_now
 from core.types import new_id
 from risk.kill_switch.service import KillSwitchService
@@ -24,14 +28,27 @@ def main() -> int:
     print("[1/5] Upgrading legacy DB to initial revision a8d8de4e9b06...")
     subprocess.run(["alembic", "upgrade", "a8d8de4e9b06"], env=env, check=True)
 
-    print("[2/5] Seeding representative PHASE 1 state...")
+    print("[2/5] Seeding representative PHASE 1 state using a8d8de4e9b06 schema...")
     mgr = DatabaseManager(legacy_url)
     bundle = load_and_validate_config_dir(Path("./config"))
     now = utc_now()
     day = shanghai_trading_day(now)
     with mgr.session() as db:
-        db.add(
-            ConfigSnapshot(
+        legacy_cfg_table = table(
+            "config_snapshots",
+            column("config_version_id", String),
+            column("version_num", Integer),
+            column("config_hash", String),
+            column("payload_json", JSON),
+            column("status", String),
+            column("change_reason", Text),
+            column("approved_by", String),
+            column("approved_at", UTCDatetime),
+            column("effective_at", UTCDatetime),
+            column("created_at", UTCDatetime),
+        )
+        db.execute(
+            insert(legacy_cfg_table).values(
                 config_version_id="cfg_legacy_1",
                 version_num=1,
                 config_hash=bundle.compute_hash(),
@@ -45,49 +62,78 @@ def main() -> int:
             )
         )
         for aid, eq, pk in [
-            ("A_SPOT", Decimal("9875.25"), Decimal("10320.50")),
-            ("B_PERP", Decimal("10125.75"), Decimal("10250.00")),
-            ("C_PORTFOLIO", Decimal("10000.00"), Decimal("10000.00")),
+            ("A_SPOT", "9875.25000000", "10320.50000000"),
+            ("B_PERP", "10125.75000000", "10250.00000000"),
+            ("C_PORTFOLIO", "10000.00000000", "10000.00000000"),
         ]:
-            db.add(
-                PaperAccount(
-                    account_id=aid,
-                    name=aid,
-                    market_type="spot" if aid == "A_SPOT" else "perp",
-                    initial_equity=Decimal("10000"),
-                    current_equity=eq,
-                    peak_equity=pk,
-                    daily_start_equity=Decimal("10000"),
-                    daily_cutoff_date_shanghai=day,
-                    allow_short=(aid != "A_SPOT"),
-                    default_leverage=Decimal("1"),
-                    is_active=True,
-                    created_at=now,
-                    updated_at=now,
-                )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO paper_accounts (
+                        account_id, name, market_type, initial_equity, current_equity, peak_equity,
+                        daily_start_equity, daily_cutoff_date_shanghai, allow_short, default_leverage,
+                        margin_mode, is_active, created_at, updated_at
+                    ) VALUES (
+                        :aid, :name, :mtype, :init_eq, :cur_eq, :pk_eq,
+                        :day_eq, :day_dt, :short, :lev, :mm, :active, :cre, :upd
+                    )
+                    """
+                ),
+                {
+                    "aid": aid,
+                    "name": aid,
+                    "mtype": "spot" if aid == "A_SPOT" else "perp",
+                    "init_eq": "10000.00000000",
+                    "cur_eq": eq,
+                    "pk_eq": pk,
+                    "day_eq": "10000.00000000",
+                    "day_dt": day,
+                    "short": aid != "A_SPOT",
+                    "lev": "1.000000",
+                    "mm": "isolated" if aid == "B_PERP" else None,
+                    "active": True,
+                    "cre": now,
+                    "upd": now,
+                },
             )
-            db.add(
-                RiskBudgetSnapshot(
-                    snapshot_id=new_id("rbs"),
-                    account_id=aid,
-                    total_budget_ratio=Decimal("0.01"),
-                    reserved_ratio=Decimal("0"),
-                    used_ratio=Decimal("0"),
-                    available_ratio=Decimal("0.01"),
-                    created_at=now,
-                )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO risk_budget_snapshots (
+                        snapshot_id, account_id, total_budget_ratio, reserved_ratio,
+                        used_ratio, available_ratio, created_at
+                    ) VALUES (:sid, :aid, :tot, :res, :used, :avail, :cre)
+                    """
+                ),
+                {
+                    "sid": new_id("rbs"),
+                    "aid": aid,
+                    "tot": "0.010000",
+                    "res": "0.000000",
+                    "used": "0.000000",
+                    "avail": "0.010000",
+                    "cre": now,
+                },
             )
         for sc in ["GLOBAL", "A_SPOT", "B_PERP", "C_PORTFOLIO"]:
-            db.add(
-                KillSwitchState(
-                    switch_id=new_id("ks"),
-                    scope=sc,
-                    is_active=(sc == "A_SPOT"),
-                    trigger_level="DAILY_BREAKER_2PCT" if sc == "A_SPOT" else "NORMAL",
-                    reason="legacy active" if sc == "A_SPOT" else None,
-                    requires_human_reset=True,
-                    updated_at=now,
-                )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO kill_switch_states (
+                        switch_id, scope, is_active, trigger_level, reason,
+                        requires_human_reset, updated_at
+                    ) VALUES (:kid, :sc, :act, :lvl, :rsn, :req, :upd)
+                    """
+                ),
+                {
+                    "kid": new_id("ks"),
+                    "sc": sc,
+                    "act": sc == "A_SPOT",
+                    "lvl": "DAILY_BREAKER_2PCT" if sc == "A_SPOT" else "NORMAL",
+                    "rsn": "legacy active" if sc == "A_SPOT" else None,
+                    "req": True,
+                    "upd": now,
+                },
             )
     mgr.engine.dispose()
 
