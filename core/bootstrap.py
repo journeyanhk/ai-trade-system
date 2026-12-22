@@ -7,7 +7,7 @@ from typing import Any
 
 from agents.budget import AIBudgetService
 from core.config_schema import BundleConfig
-from core.config_service import ConfigService
+from core.config_service import ConfigIntegrityError, ConfigService
 from core.database import DatabaseManager
 from core.logging_audit import AuditService, get_logger, setup_structured_logging
 from core.models import SystemHeartbeat
@@ -70,83 +70,101 @@ def bootstrap_system(
         )
 
     trace = TraceContext()
-    with db_mgr.session() as db:
-        snapshot, created = ConfigService.bootstrap_initial_config(
-            db,
-            config_dir=cfg_settings.config_dir,
-            approved_by=approved_by,
-            trace=trace,
-        )
-        active_bundle = ConfigService.parse_snapshot_bundle(snapshot)
-        accounts = AccountService.initialize_isolated_accounts(
-            db,
-            config=active_bundle,
-            config_version_id=snapshot.config_version_id,
-            trace=trace,
-        )
-        KillSwitchService.ensure_initialized(
-            db, scopes=["GLOBAL"] + [a.account_id for a in accounts]
-        )
-
-        # 更新系统核心心跳
-        hb = db.get(SystemHeartbeat, "core_platform")
-        now = utc_now()
-        details: dict[str, Any] = {
-            "trading_mode": cfg_settings.trading_mode,
-            "config_version_id": snapshot.config_version_id,
-            "duckdb_healthy": duck_ok,
-            "duckdb_error": duck_err,
-        }
-        if hb is None:
-            hb = SystemHeartbeat(
-                service_name="core_platform",
-                status="READY" if duck_ok else "DEGRADED",
-                last_heartbeat_at=now,
-                details_json=details,
+    try:
+        with db_mgr.session() as db:
+            snapshot, created = ConfigService.bootstrap_initial_config(
+                db,
+                config_dir=cfg_settings.config_dir,
+                approved_by=approved_by,
+                trace=trace,
             )
-            db.add(hb)
-        else:
-            hb.status = "READY" if duck_ok else "DEGRADED"
-            hb.last_heartbeat_at = now
-            hb.details_json = details
-
-        AuditService.append(
-            db,
-            event_type="SYSTEM_STARTUP",
-            actor_role=ActorRole.SYSTEM_CORE.value,
-            actor_id="bootstrap",
-            action="SYSTEM_BOOTSTRAPPED",
-            resource_type="system",
-            resource_id="core_platform",
-            trace=TraceContext(
-                trace_id=trace.trace_id,
-                correlation_id=trace.correlation_id,
+            active_bundle = ConfigService.parse_snapshot_bundle(snapshot)
+            accounts = AccountService.initialize_isolated_accounts(
+                db,
+                config=active_bundle,
                 config_version_id=snapshot.config_version_id,
-            ),
-            detail={"config_created": created, "accounts_count": len(accounts)},
-        )
+                trace=trace,
+            )
+            KillSwitchService.ensure_initialized(
+                db, scopes=["GLOBAL"] + [a.account_id for a in accounts]
+            )
 
-        budget_status = AIBudgetService.get_status(db, active_bundle.research.ai_budget)
-        log.info(
-            "system_bootstrapped",
-            config_version_id=snapshot.config_version_id,
-            version_num=snapshot.version_num,
-            accounts_count=len(accounts),
-            ai_budget_state=budget_status.state,
-        )
+            # 更新系统核心心跳
+            hb = db.get(SystemHeartbeat, "core_platform")
+            now = utc_now()
+            details: dict[str, Any] = {
+                "trading_mode": cfg_settings.trading_mode,
+                "config_version_id": snapshot.config_version_id,
+                "duckdb_healthy": duck_ok,
+                "duckdb_error": duck_err,
+            }
+            if hb is None:
+                hb = SystemHeartbeat(
+                    service_name="core_platform",
+                    status="READY" if duck_ok else "DEGRADED",
+                    last_heartbeat_at=now,
+                    details_json=details,
+                )
+                db.add(hb)
+            else:
+                hb.status = "READY" if duck_ok else "DEGRADED"
+                hb.last_heartbeat_at = now
+                hb.details_json = details
 
+            AuditService.append(
+                db,
+                event_type="SYSTEM_STARTUP",
+                actor_role=ActorRole.SYSTEM_CORE.value,
+                actor_id="bootstrap",
+                action="SYSTEM_BOOTSTRAPPED",
+                resource_type="system",
+                resource_id="core_platform",
+                trace=TraceContext(
+                    trace_id=trace.trace_id,
+                    correlation_id=trace.correlation_id,
+                    config_version_id=snapshot.config_version_id,
+                ),
+                detail={"config_created": created, "accounts_count": len(accounts)},
+            )
+
+            budget_status = AIBudgetService.get_status(db, active_bundle.research.ai_budget)
+            log.info(
+                "system_bootstrapped",
+                config_version_id=snapshot.config_version_id,
+                version_num=snapshot.version_num,
+                accounts_count=len(accounts),
+                ai_budget_state=budget_status.state,
+            )
+
+            return (
+                BootstrapResult(
+                    status="READY" if duck_ok else "DEGRADED",
+                    trading_mode=cfg_settings.trading_mode,
+                    db_healthy=True,
+                    duckdb_healthy=duck_ok,
+                    config_version_id=snapshot.config_version_id,
+                    config_version_num=snapshot.version_num,
+                    config_hash=snapshot.config_hash,
+                    accounts_count=len(accounts),
+                    degraded_reason=duck_err,
+                    active_config=active_bundle,
+                ),
+                db_mgr,
+                duck_store,
+            )
+    except ConfigIntegrityError as exc:
+        log.error("system_degraded_config_integrity", reason=str(exc))
         return (
             BootstrapResult(
-                status="READY" if duck_ok else "DEGRADED",
+                status="DEGRADED",
                 trading_mode=cfg_settings.trading_mode,
                 db_healthy=True,
                 duckdb_healthy=duck_ok,
-                config_version_id=snapshot.config_version_id,
-                config_version_num=snapshot.version_num,
-                config_hash=snapshot.config_hash,
-                accounts_count=len(accounts),
-                degraded_reason=duck_err,
-                active_config=active_bundle,
+                config_version_id=None,
+                config_version_num=None,
+                config_hash=None,
+                accounts_count=0,
+                degraded_reason=f"config_integrity_error: {exc}",
             ),
             db_mgr,
             duck_store,

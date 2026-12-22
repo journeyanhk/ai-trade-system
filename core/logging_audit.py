@@ -183,5 +183,39 @@ class AuditService:
         return True, None
 
     @staticmethod
+    def verify_tail(db: Session, *, window: int = 20) -> tuple[bool, int | None]:
+        """仅校验最近 window 条审计日志的链式哈希连续性，避免普通查询全量扫描。"""
+        rows = list(
+            db.execute(
+                select(AuditLog).order_by(desc(AuditLog.seq_no)).limit(window)
+            ).scalars().all()
+        )
+        if not rows:
+            return True, None
+        rows.reverse()  # 按 seq_no 升序
+        for idx, row in enumerate(rows):
+            if row.seq_no == 1 and row.prev_hash != GENESIS_HASH:
+                return False, row.seq_no
+            if idx > 0:
+                prev_row = rows[idx - 1]
+                if row.seq_no != prev_row.seq_no + 1 or row.prev_hash != prev_row.record_hash:
+                    return False, row.seq_no
+            recomputed = _compute_record_hash(
+                seq_no=row.seq_no,
+                event_type=row.event_type,
+                actor_role=row.actor_role,
+                actor_id=row.actor_id,
+                action=row.action,
+                resource_type=row.resource_type,
+                resource_id=row.resource_id,
+                trace_id=row.trace_id,
+                detail_json=row.detail_json,
+                prev_hash=row.prev_hash,
+            )
+            if recomputed != row.record_hash:
+                return False, row.seq_no
+        return True, None
+
+    @staticmethod
     def count(db: Session) -> int:
         return db.execute(select(func.count()).select_from(AuditLog)).scalar_one()

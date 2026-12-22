@@ -13,6 +13,7 @@ from core.config_service import ConfigService
 from core.database import DatabaseManager
 from core.logging_audit import AuditService
 from core.models import AuditLog, KillSwitchState, SystemHeartbeat
+from core.readiness import OperationalReadinessService
 from core.settings import AppSettings, get_settings
 from core.time_utils import to_shanghai
 from data.storage.duckdb_store import DuckDBParquetStore
@@ -55,32 +56,45 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/status", dependencies=[Depends(require_admin_token)])
     def system_status():
-        db_ok, db_err = app.state.db_mgr.check_health()
-        if not db_ok:
+        report = OperationalReadinessService.evaluate(
+            settings=app.state.settings,
+            db_mgr=app.state.db_mgr,
+            duck_store=app.state.duck_store,
+        )
+        if not report.infrastructure_ready and "database_unavailable" in report.degraded_reasons:
             return {
                 "status": "DEGRADED",
-                "trading_mode": app.state.settings.trading_mode,
-                "allow_new_risk": False,
-                "error": db_err,
+                "service_alive": report.service_alive,
+                "infrastructure_ready": report.infrastructure_ready,
+                "execution_enabled": report.execution_enabled,
+                "allow_new_risk": report.allow_new_risk,
+                "risk_reduction_available": report.risk_reduction_available,
+                "degraded_reasons": report.degraded_reasons,
+                "trading_mode": report.trading_mode,
             }
         with app.state.db_mgr.session() as db:
-            snap = ConfigService.get_active_snapshot(db)
+            snap = ConfigService.get_active_snapshot(db) if report.config_version_id else None
             bundle = ConfigService.parse_snapshot_bundle(snap) if snap else None
             budget = (
                 AIBudgetService.get_status(db, bundle.research.ai_budget)
                 if bundle
                 else None
             )
-            chain_ok, bad_seq = AuditService.verify_chain(db)
             hb = db.get(SystemHeartbeat, "core_platform")
             return {
-                "status": "READY",
-                "trading_mode": app.state.settings.trading_mode,
-                "allow_new_risk": True,
+                "status": "READY" if report.infrastructure_ready else "DEGRADED",
+                "service_alive": report.service_alive,
+                "infrastructure_ready": report.infrastructure_ready,
+                "execution_enabled": report.execution_enabled,
+                "allow_new_risk": report.allow_new_risk,
+                "risk_reduction_available": report.risk_reduction_available,
+                "degraded_reasons": report.degraded_reasons,
+                "active_kill_switches": report.active_kill_switches,
+                "trading_mode": report.trading_mode,
                 "active_config": {
-                    "config_version_id": snap.config_version_id if snap else None,
-                    "version_num": snap.version_num if snap else None,
-                    "config_hash": snap.config_hash if snap else None,
+                    "config_version_id": report.config_version_id,
+                    "version_num": report.config_version_num,
+                    "config_hash": report.config_hash,
                     "effective_at_shanghai": to_shanghai(snap.effective_at).isoformat() if snap else None,
                 },
                 "ai_budget": {
@@ -89,8 +103,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "monthly_limit_usd": str(budget.monthly_limit_usd),
                     "state": budget.state,
                 } if budget else None,
-                "audit_chain_valid": chain_ok,
-                "audit_chain_bad_seq": bad_seq,
+                "audit_chain_valid": report.audit_tail_valid,
                 "last_heartbeat_shanghai": to_shanghai(hb.last_heartbeat_at).isoformat() if hb else None,
             }
 

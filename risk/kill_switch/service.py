@@ -124,7 +124,25 @@ class KillSwitchService:
 
     @staticmethod
     def is_blocked(db: Session, account_id: str) -> bool:
+        """任一必要 Kill Switch 记录缺失或已激活，均默认阻断新增风险。"""
+        required = {"GLOBAL", account_id}
         rows = db.execute(
-            select(KillSwitchState).where(KillSwitchState.scope.in_(["GLOBAL", account_id]))
+            select(KillSwitchState).where(KillSwitchState.scope.in_(required))
         ).scalars().all()
+        found_scopes = {r.scope for r in rows}
+        if not required.issubset(found_scopes):
+            return True
         return any(r.is_active for r in rows)
+
+    @staticmethod
+    def inspect_states(
+        db: Session, required_scopes: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """返回 (缺失的 scope 列表, 已激活熔断的 scope 列表)。"""
+        rows = db.execute(
+            select(KillSwitchState).where(KillSwitchState.scope.in_(required_scopes))
+        ).scalars().all()
+        by_scope = {r.scope: r for r in rows}
+        missing = [s for s in required_scopes if s not in by_scope]
+        active = [s for s in required_scopes if s in by_scope and by_scope[s].is_active]
+        return missing, active
