@@ -100,7 +100,12 @@ jobs:
           PGPASSWORD: ci_pg_strong_password_2026
           DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
         run: |
-          RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE"
+          if ! RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE" 2>/tmp/restore_err.log; then
+            ERR_MSG=$(tr '\n' ' ' < /tmp/restore_err.log | head -c 500)
+            echo "::error::RESTORE_FAILED: BAK_FILE=$BAK_FILE ERR=$ERR_MSG"
+            cat /tmp/restore_err.log >&2
+            exit 1
+          fi
 
       - name: Verify restored PG DB state
         env:
