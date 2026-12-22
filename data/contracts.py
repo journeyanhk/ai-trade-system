@@ -276,9 +276,9 @@ class OHLCVRecord(BaseMarketRecord):
             raise DataContractError(
                 f"OHLCV event_time ({self.event_time}) 必须等于 open_time ({self.open_time})"
             )
-        if int(self.open_time.timestamp()) % tf_sec != 0:
+        if self.open_time.microsecond != 0 or int(self.open_time.timestamp()) % tf_sec != 0:
             raise DataContractError(
-                f"open_time ({self.open_time}) 未按周期 {self.timeframe} ({tf_sec}s) 对齐"
+                f"open_time ({self.open_time}) 未按周期 {self.timeframe} ({tf_sec}s) 精确对齐（禁止亚秒偏移）"
             )
         expected_close = self.open_time + timedelta(seconds=tf_sec)
         if self.close_time != expected_close:

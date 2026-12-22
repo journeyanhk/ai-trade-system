@@ -454,6 +454,10 @@ class DuckDBParquetStore:
         dataset_version_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """受控 Point-in-Time 查询：支持 OBSERVED_AS_OF 与 MARKET_AS_OF，强制仅返回已完成数据。"""
+        if dataset_version_id is not None:
+            raise NotImplementedError(
+                "冻结数据集版本查询 (dataset_version_id) 将在 PHASE 2.7 实现，当前禁止伪造绑定"
+            )
         self._authorize_formal_data_access(
             actor_role=actor_role,
             exchange=exchange,

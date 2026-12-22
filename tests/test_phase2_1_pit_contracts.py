@@ -610,3 +610,45 @@ def test_r2_p0_02_unified_access_boundary_registry_freeze_and_default_closed_hol
             exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
             actor_role=ActorRole.RISK_ENGINE,
         )
+
+
+def test_p1_a_b_dataset_version_rejected_microsecond_alignment_and_shanghai_utc_equiv(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+
+    store = _new_store(tmp_path, "p1_ab")
+    t_utc = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    t_shanghai = datetime(2026, 12, 1, 8, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    t_close_shanghai = datetime(2026, 12, 1, 9, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    # 1. P1-A: dataset_version_id 非空时明确拒绝未实现冻结查询
+    with pytest.raises(NotImplementedError, match="PHASE 2.7"):
+        store.query_point_in_time(
+            exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            decision_time=t_utc + timedelta(hours=2),
+            actor_role=ActorRole.HUNTER_AGENT,
+            dataset_version_id="dsv_future_only",
+        )
+
+    # 2. P1-B: 微秒非零（亚秒偏移）必须被周期对齐校验拒绝
+    bad_micro = _ohlcv(open_time=t_utc.replace(microsecond=500000), close="90000")
+    with pytest.raises(DataContractError, match="精确对齐"):
+        validate_market_row("ohlcv", bad_micro)
+
+    # 3. P1-B: 北京时间 (+08:00) 写入与 UTC 查询完全等价
+    sh_row = _ohlcv(
+        open_time=t_shanghai,
+        close="90888.00",
+        available_time=t_close_shanghai,
+        received_time=t_close_shanghai,
+    )
+    store.append_market_data_batch(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        rows=[sh_row],
+    )
+    res_utc = store.query_point_in_time(
+        exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        decision_time=t_utc + timedelta(hours=1), actor_role=ActorRole.HUNTER_AGENT,
+    )
+    assert len(res_utc) == 1
+    assert res_utc[0]["event_time"] == t_utc
+    assert res_utc[0]["close"] == "90888.00000000"
