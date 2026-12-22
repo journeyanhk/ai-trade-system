@@ -41,13 +41,13 @@ if [[ "$TARGET_MODE" == "sqlite" ]] || { [[ "$TARGET_MODE" == "auto" ]] && [[ -n
   ACC_CNT="$(python3 -c "import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT COUNT(*) FROM paper_accounts').fetchone()[0])" "$DB_PATH")"
   echo "RESTORE_OK:sqlite:accounts=${ACC_CNT}"
 elif [[ "$TARGET_MODE" == "pg_url" ]] || { [[ "$TARGET_MODE" == "auto" ]] && [[ -n "${PG_DATABASE_URL:-}" ]]; }; then
-  EXISTING_TABLES="$(psql "${PG_DATABASE_URL}" -tAc "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';")"
+  EXISTING_TABLES="$(psql "${PG_DATABASE_URL}" -tAc "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';" | tr -d '[:space:]')"
   if [[ "${EXISTING_TABLES:-0}" -gt 0 && "$FORCE_OVERWRITE" != "true" ]]; then
     echo "[ERROR] 非空目标保护：目标 PostgreSQL 库已有 ${EXISTING_TABLES} 张表，必须显式传入 --force" >&2
     exit 5
   fi
   gunzip -c "$BACKUP_FILE" | psql "${PG_DATABASE_URL}" -v ON_ERROR_STOP=1 >/dev/null
-  ACC_CNT="$(psql "${PG_DATABASE_URL}" -tAc "SELECT COUNT(*) FROM paper_accounts;")"
+  ACC_CNT="$(psql "${PG_DATABASE_URL}" -tAc "SELECT COUNT(*) FROM paper_accounts;" | tr -d '[:space:]')"
   echo "RESTORE_OK:pg_url:accounts=${ACC_CNT}"
 else
   CONTAINER="${PG_CONTAINER:-}"

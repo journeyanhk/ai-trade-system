@@ -85,18 +85,26 @@ jobs:
           psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_legacy_test;"
           PYTHONPATH=. python scripts/ci_verify_legacy_upgrade.py
 
-      - name: Verify PostgreSQL Backup & Isolated Restore Drill
+      - name: Create isolated PG restore target DB and run backup
         env:
           PGPASSWORD: ci_pg_strong_password_2026
           SRC_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_legacy_test
-          DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
-          RESTORE_VERIFY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
         run: |
-          set -x
           psql -h 127.0.0.1 -U aitrader -d postgres -c "CREATE DATABASE aitradersys_restore_verify;"
           BAK_OUT=$(BACKUP_MODE=pg_url PG_DATABASE_URL="$SRC_PG" bash scripts/backup_db.sh ./backups)
-          BAK_FILE=${BAK_OUT#BACKUP_OK:}
+          echo "BAK_FILE=${BAK_OUT#BACKUP_OK:}" >> "$GITHUB_ENV"
+
+      - name: Restore backup into isolated PG target DB
+        env:
+          PGPASSWORD: ci_pg_strong_password_2026
+          DST_PG: postgresql://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+        run: |
           RESTORE_MODE=pg_url PG_DATABASE_URL="$DST_PG" bash scripts/restore_db.sh "$BAK_FILE"
+
+      - name: Verify restored PG DB state
+        env:
+          RESTORE_VERIFY_URL: postgresql+psycopg://aitrader:ci_pg_strong_password_2026@127.0.0.1:5432/aitradersys_restore_verify
+        run: |
           PYTHONPATH=. python scripts/ci_verify_backup_restore.py
 
       - name: Upload PG16 test artifacts

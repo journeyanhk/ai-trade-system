@@ -20,7 +20,7 @@ if [[ "$TARGET_MODE" == "sqlite" ]] || { [[ "$TARGET_MODE" == "auto" ]] && [[ -n
   gzip -f "${OUT_FILE%.gz}"
 elif [[ "$TARGET_MODE" == "pg_url" ]] || { [[ "$TARGET_MODE" == "auto" ]] && [[ -n "${PG_DATABASE_URL:-}" ]]; }; then
   OUT_FILE="${BACKUP_DIR}/aitradersys_pg_${TIMESTAMP}.sql.gz"
-  pg_dump "${PG_DATABASE_URL}" | gzip > "$OUT_FILE"
+  pg_dump --no-owner --no-acl "${PG_DATABASE_URL}" | gzip > "$OUT_FILE"
 else
   CONTAINER="${PG_CONTAINER:-}"
   if [[ -z "$CONTAINER" ]]; then
