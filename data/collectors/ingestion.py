@@ -16,6 +16,7 @@ from data.contracts import (
     DataContractError,
     compute_business_hash,
     compute_business_signature,
+    is_legacy_funding_signature,
     validate_market_row,
 )
 from data.storage.duckdb_store import DuckDBParquetStore
@@ -225,6 +226,11 @@ class MarketIngestionService:
                     target_ver = global_max + 1
                     known_all.append((target_ver, biz_sig, rec_basis, rec_rx, rec_rx))
                 else:
+                    if data_type == "funding_rate" and any(is_legacy_funding_signature(item[1]) for item in basis_chain):
+                        raise DataContractError(
+                            "MIGRATION_REQUIRED: 检测到旧版 3 字段 Funding 业务签名，"
+                            "禁止静默升级、虚假升版或覆盖不可变历史归档"
+                        )
                     basis_sorted = sorted(basis_chain, key=lambda x: (x[3], x[0]))
                     exact_match = next((item for item in basis_sorted if item[3] == rec_rx), None)
                     if exact_match is not None:
