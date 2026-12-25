@@ -74,3 +74,20 @@
 ### `R3-BF-01`~`R3-BF-11` 修复前后实测对比
 - **修复前 (`bffb686`)**：`4 failed in 0.69s`（`R3-BF-01/02` 日志删除后恢复误清空完好索引、`R3-BF-05` 底层丢弃 `A30`、`R3-BF-07` 乱序 ACK 误清 `seq_a`、`R3-BF-10` `resume_job` 绕过 `data_type == "ohlcv"` 校验）。
 - **修复后 (`7779889`)**：全量本地测试 **`131 passed, 0 failed, 0 skipped` (`18.86s`), `86 warnings`, 覆盖率 `TOTAL 3937 411 90%`**。
+
+## 六、FINAL ACCEPTANCE GATES (FINAL-GATE-01 / FINAL-GATE-02 / FINAL-P1)
+
+- **第四次审查基线**：`e2c040823669647e32ab41cc9879babd149b58a3`
+- **回归测试文件**：`tests/test_phase2_3_final_gates.py`
+
+| 编号 | 核心整改内容 | 具体故障场景实际断言 |
+| :--- | :--- | :--- |
+| **FINAL-GATE-01 Case 1 & 5** | `rebuild_partition_index(..., mode="normal_recovery")` 存在 `commit_journal` 时强制预校验全部 `BATCH_COMMITTED` 文件（存在/SHA-256/物理行数）后再幂等重放，严禁仅因 SQLite 已有 Batch A 就误标 `READY`；`_enqueue_outbox`/`_append_journal` 绑定稳定 `event_id`，明确为 **at-least-once 导出 + 幂等消费**（不宣称严格 exact-once） | Batch A+B 已提交，删除 Batch B 并重复注入 journal 行：第 1、2 次恢复均抛 `RECOVERY_REQUIRED` 且状态保持 `RECOVERY_REQUIRED`，正式 PIT 拒返半恢复 Batch A；恢复 Batch B 后受控恢复完整 A+B 且无重复批次 |
+| **FINAL-GATE-01 Case 2** | `rebuild_partition_index` 先读取 `prev_state` 再设 `REBUILDING`；若上次重建中断 (`REBUILDING`) 且缺少 `commit_journal`，拒绝将部分索引标为 `READY` | 独立子进程 `os._exit(9)` 中断于 `REBUILDING` 后，新进程正式 PIT 抛 `REBUILDING`、`normal_recovery` 抛 `RECOVERY_REQUIRED` |
+| **FINAL-GATE-01 Case 3** | SQLite 同事务持久化 `journal_outbox`，即使进程在导出 `commit_journal.jsonl` 前异常退出，新进程仍保留已提交数据及观察证据并可补刷 outbox | 独立子进程在 `flush_journal_outbox` 前 `os._exit(9)` 后，新进程确认 `journal` 不存在但 PIT 返回 1 条且 `flush_journal_outbox() == 1` |
+| **FINAL-GATE-01 Case 4** | `verify_archive_integrity()` 区分 `orphan_files`/`tmp_files` 与已提交正式文件真实损坏 (`committed_corruption=True`)，真实损坏立即将分区持久化锁定为 `RECOVERY_REQUIRED` | 孤儿文件仅报审计异常 (`committed_corruption=False`) 不锁区；篡改已提交 Parquet 字节后 `committed_corruption=True` 且分区锁定为 `RECOVERY_REQUIRED`，正式 PIT 读取与正式写入双双被阻断 |
+| **FINAL-GATE-02** | 新增 `FormalSchedulerLock` 与统一正式运行入口 `run_formal_backfill_job`（部署级 OS `fcntl.flock(..., LOCK_EX | LOCK_NB)` 互斥锁）；进程内多个 `HistoricalBackfillDownloader` 继续通过 `get_shared_rate_limiter()` 共享预算与冷却 | 独立子进程持有正式调度锁时，第二进程以不同 `job_id` 调 `run_formal_backfill_job` 在发出首个 HTTP 请求前抛 `SchedulerAlreadyRunningError`（`http_calls == []`）；第一进程 `SIGKILL` 退出后新进程正常取锁完成 |
+| **FINAL-P1** | `backfill_jobs` 持久化 `attempt_inserted_rows`、`duplicate_hit_rows`、`pre_existing_events`、`job_committed_rows`、`archive_unique_events`；旧任务缺少 `pre_existing_events` 时明确返回 `"UNKNOWN"` | 子进程提交 3 条后在更新检查点前 `os._exit(9)`，新进程恢复后：即时返回、`get_job()`、重开 `BackfillCheckpointStore`、重复 `resume_job()` 四路径统计完全一致（`rows_written=0`, `attempt_inserted_rows=0`, `duplicate_hit_rows=3`, `job_committed_rows=3`, `archive_unique_events=3`, `cursor_time=t3`）；遗留无基线任务 `job_committed_rows == "UNKNOWN"` |
+
+- **全量验证结果**：**`137 passed, 0 failed, 0 skipped` (`21.86s`), `85 warnings`, 覆盖率 `TOTAL 4053 419 90%`**
+- **明确 `NOT RUN`**：`100,000` / `1,000,000` 规模离线压测；跨进程共享 HTTP 请求权重预算（已由 `FINAL-GATE-02` 单一正式调度进程锁替代）；多年实盘历史全量下载。

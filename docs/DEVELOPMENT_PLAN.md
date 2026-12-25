@@ -4,7 +4,7 @@
 2. **PHASE 2（数据中心，7 个独立可验收子阶段）**：
    - **PHASE 2.1**：数据契约及 Point-in-Time（`data/contracts.py`、`query_latest` vs `query_point_in_time`、整型 `data_version_num` 排序、`TD-01` 落地）—— **APPROVED (`2c89d5a`)**
    - **PHASE 2.2**：交易所公开行情适配器（`ExchangeAdapter`、`BinancePublicAdapter`、`MarketIngestionService`、`PlatformDataService` 落地 `TD-P2-01` 与 `R3-P0-01`）—— **APPROVED WITH NON-BLOCKING COMMENTS (`2d7790c`, CI Run `51709571812`)**
-   - **PHASE 2.3**：历史行情下载与增量补齐（不可变批次、时间区间分页、共享请求权重限频、断点续传、缺失检测、禁止静默填补）—— **已完成第三次审查最终限定整改（待最终增量验收）**
+   - **PHASE 2.3**：历史行情下载与增量补齐（不可变批次、时间区间分页、共享请求权重限频、断点续传、缺失检测、禁止静默填补）—— **已完成最终验收门槛（待确认及 PHASE 2.4 激活授权）**
      - **前置验收要求（P1-C / TD-P2-03 — 整改中，待复审通过）**：增量指纹索引状态机、同分区并发协调、三阶段批次原子发布、中断恢复。
      - **前置验收要求（TD-P2-04 — 整改中，待复审通过）**：四重身份分离、所有有效观察身份持久化（`A05→A30→B30` 与 `A30→A05→B30`）、底层存储跨版本观察冲突拦截。
      - **前置验收要求（R3-P1-01）**：正式 `live` 入口不得随意关闭时钟保护，历史下载临近收盘边界采用保守截止时间（已实现）。

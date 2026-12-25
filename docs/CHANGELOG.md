@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-final-gates] - 2026-12-25 (PHASE 2.3 最终验收门槛关闭)
+- `FINAL-GATE-01`：`normal_recovery` 强制预校验 `commit_journal` 全部批次并基于稳定 `event_id` 执行 at-least-once 幂等消费，严禁半恢复误标 `READY` 或在 `REBUILDING` 中断后误信部分索引；`verify_archive_integrity()` 对已提交正式文件真实损坏持久化锁定 `RECOVERY_REQUIRED` 阻断正式读写（与孤儿/临时文件区分）。
+- `FINAL-GATE-02`：新增 `FormalSchedulerLock` 与统一正式入口 `run_formal_backfill_job`，第二调度进程在发出首个 HTTP 请求前被 OS 级非阻塞 `flock` 拒绝。
+- `FINAL-P1`：`backfill_jobs` 持久化 `attempt_inserted_rows`/`duplicate_hit_rows`/`pre_existing_events`/`job_committed_rows`/`archive_unique_events`（缺基线显式返回 `"UNKNOWN"`），新增 `tests/test_phase2_3_final_gates.py`（全量 `137 passed`，90% 覆盖率）。
+
 ## [0.2.3-patch3] - 2026-12-25 (PHASE 2.3 第三次独立审查最终限定整改)
 - `R3-P0-01`：SQLite 正式元数据为权威，新增同事务 `journal_outbox` 与跨进程 `_journal.lock` 幂等导出 `commit_journal.jsonl`；生产 `normal_recovery` 禁止调用 `reset_partition_state_for_test()` 清空完好索引。
 - `R3-P0-02`：修复底层 `append_market_data_batch` 在 `received_time >= first_rx` 提前 `continue` 丢失观察证据的缺陷；旧库 `last_rx` 迁移改为聚合 `observation_index` 的 `MIN`/`MAX`。
