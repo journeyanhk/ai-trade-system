@@ -306,6 +306,22 @@ def test_mtf_r2_05_aba_replay_and_fresh_subprocess_restart(tmp_path: Path) -> No
         )
         assert rows[0].record["data_version"] == exp_v
 
+    pre_audit = svc.query_derived_revision_audit(
+        exchange="binance", market_type="spot", symbol="BTCUSDT",
+        source_timeframe="1h", target_timeframe="4h",
+        availability_basis="OBSERVED_LIVE", actor_role=ActorRole.SYSTEM_CORE,
+    )
+    expected_snaps = [
+        (
+            a.record["data_version"],
+            a.business_hash,
+            a.lineage.source_digest,
+            list(a.lineage.source_revision_ids),
+            list(a.lineage.source_content_hashes),
+            str(a.record["high"]),
+        )
+        for a in pre_audit
+    ]
     script = f"""
 from pathlib import Path
 from core.config_schema import load_and_validate_config_dir
@@ -321,8 +337,18 @@ aud = svc2.query_derived_revision_audit(
     source_timeframe="1h", target_timeframe="4h",
     availability_basis="OBSERVED_LIVE", actor_role=ActorRole.SYSTEM_CORE,
 )
-assert [a.record["data_version"] for a in aud] == ["v1", "v2", "v3"]
-assert all(a.business_hash and a.lineage and a.lineage.source_digest and a.lineage.source_revision_ids for a in aud)
+actual = [
+    (
+        a.record["data_version"],
+        a.business_hash,
+        a.lineage.source_digest,
+        list(a.lineage.source_revision_ids),
+        list(a.lineage.source_content_hashes),
+        str(a.record["high"]),
+    )
+    for a in aud
+]
+assert actual == {expected_snaps!r}
 """
     proc = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHONPATH=os.getcwd()), capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
@@ -350,6 +376,11 @@ def test_mtf_r2_06_publish_permission_separated_from_research_read(tmp_path: Pat
                 record_derived=True,
             )
     assert svc.query_derived_revision_audit(
+        exchange="binance", market_type="spot", symbol="BTCUSDT",
+        source_timeframe="1h", target_timeframe="4h",
+        availability_basis="OBSERVED_LIVE", actor_role=ActorRole.SYSTEM_CORE,
+    ) == []
+    assert svc.query_derived_lineage_audit(
         exchange="binance", market_type="spot", symbol="BTCUSDT",
         source_timeframe="1h", target_timeframe="4h",
         availability_basis="OBSERVED_LIVE", actor_role=ActorRole.SYSTEM_CORE,
