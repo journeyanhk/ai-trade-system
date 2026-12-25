@@ -52,21 +52,26 @@ class FundingIntervalEvidence:
     interval_effective_to: datetime | None = None
     interval_inference_method: str | None = None
     schedule_version_id: str | None = None
+    exchange: str | None = None
+    symbol: str | None = None
 
     @property
     def interval_evidence_id(self) -> str:
         raw = "|".join(
             [
+                (self.exchange or "").strip().lower(),
+                (self.symbol or "").strip().upper(),
                 self.interval_status,
                 str(self.interval_hours),
                 self.interval_evidence_type,
                 self.interval_source,
                 self.interval_effective_from.isoformat() if self.interval_effective_from else "",
                 self.interval_effective_to.isoformat() if self.interval_effective_to else "",
+                self.interval_verified_at.isoformat() if self.interval_verified_at else "",
                 self.schedule_version_id or "",
             ]
         )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def __post_init__(self) -> None:
         st = self.interval_status.strip().upper()
@@ -122,6 +127,63 @@ class FundingScheduleResolver:
     def add_schedule(self, record: FundingScheduleRecord) -> None:
         self._schedules.append(record)
 
+    def persist_to_index_store(self, index_store: Any) -> list[str]:
+        """R3-P0-01: 将全部官方周期规则持久化为不可变证明，重开 Store 后仍可验证反查。"""
+        ids: list[str] = []
+        for s in self._schedules:
+            ev = FundingIntervalEvidence(
+                interval_status="CONFIRMED",
+                interval_hours=s.interval_hours,
+                interval_evidence_type="EXCHANGE_OFFICIAL_SCHEDULE",
+                interval_source=s.source,
+                interval_verified_at=s.verified_at,
+                interval_effective_from=s.effective_from,
+                interval_effective_to=s.effective_to,
+                schedule_version_id=s.schedule_version_id,
+                exchange=s.exchange,
+                symbol=s.symbol,
+            )
+            index_store.record_funding_schedule_proof(
+                interval_evidence_id=ev.interval_evidence_id,
+                exchange=s.exchange,
+                symbol=s.symbol,
+                interval_hours=s.interval_hours,
+                source=s.source,
+                evidence_type="EXCHANGE_OFFICIAL_SCHEDULE",
+                effective_from=s.effective_from,
+                effective_to=s.effective_to,
+                verified_at=s.verified_at,
+                schedule_version_id=s.schedule_version_id,
+            )
+            ids.append(ev.interval_evidence_id)
+        return ids
+
+    @classmethod
+    def from_index_store(
+        cls,
+        index_store: Any,
+        *,
+        exchange: str | None = None,
+        symbol: str | None = None,
+    ) -> "FundingScheduleResolver":
+        """R3-P0-01: 从持久化 SQLite 证明表重建只读 FundingScheduleResolver。"""
+        rows = index_store.list_funding_schedule_proofs(exchange=exchange, symbol=symbol)
+        schedules = [
+            FundingScheduleRecord(
+                exchange=r["exchange"],
+                symbol=r["symbol"],
+                interval_hours=r["interval_hours"],
+                effective_from=r["effective_from"],
+                effective_to=r["effective_to"],
+                source=r["source"],
+                verified_at=r["verified_at"],
+                schedule_version_id=r["schedule_version_id"],
+            )
+            for r in rows
+            if r["evidence_type"] == "EXCHANGE_OFFICIAL_SCHEDULE"
+        ]
+        return cls(schedules)
+
     def resolve_as_of(
         self,
         *,
@@ -168,6 +230,8 @@ class FundingScheduleResolver:
             interval_effective_from=s.effective_from,
             interval_effective_to=s.effective_to,
             schedule_version_id=s.schedule_version_id,
+            exchange=s.exchange,
+            symbol=s.symbol,
         )
 
     def resolve_for_reconstruction(
@@ -218,6 +282,8 @@ class FundingScheduleResolver:
             interval_effective_from=s.effective_from,
             interval_effective_to=s.effective_to,
             schedule_version_id=s.schedule_version_id,
+            exchange=s.exchange,
+            symbol=s.symbol,
         )
 
     @staticmethod

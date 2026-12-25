@@ -154,6 +154,22 @@ class PartitionIndexStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_exported
                     ON journal_outbox(exported, outbox_id);
+
+                CREATE TABLE IF NOT EXISTS funding_schedule_proofs (
+                    interval_evidence_id TEXT PRIMARY KEY,
+                    exchange TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    interval_hours INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    evidence_type TEXT NOT NULL,
+                    effective_from TEXT NOT NULL,
+                    effective_to TEXT,
+                    verified_at TEXT NOT NULL,
+                    schedule_version_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_fsp_instrument
+                    ON funding_schedule_proofs(exchange, symbol, schedule_version_id);
                 """
             )
             cols = {r[1] for r in con.execute("PRAGMA table_info(revision_index)").fetchall()}
@@ -266,6 +282,141 @@ class PartitionIndexStore:
         except Exception:
             con.rollback()
             raise
+        finally:
+            con.close()
+
+    def record_funding_schedule_proof(
+        self,
+        *,
+        interval_evidence_id: str,
+        exchange: str,
+        symbol: str,
+        interval_hours: int,
+        source: str,
+        evidence_type: str,
+        effective_from: datetime,
+        effective_to: datetime | None,
+        verified_at: datetime,
+        schedule_version_id: str,
+    ) -> None:
+        """R3-P0-01: 持久化不可变 Funding 周期证明记录（重新打开 Store 后仍可反查）。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ef_iso = effective_from.astimezone(timezone.utc).isoformat()
+        et_iso = effective_to.astimezone(timezone.utc).isoformat() if effective_to is not None else None
+        va_iso = verified_at.astimezone(timezone.utc).isoformat()
+        con = self._connect()
+        try:
+            existing = con.execute(
+                """
+                SELECT exchange, symbol, interval_hours, source, evidence_type,
+                       effective_from, effective_to, verified_at, schedule_version_id
+                FROM funding_schedule_proofs WHERE interval_evidence_id = ?
+                """,
+                [interval_evidence_id],
+            ).fetchone()
+            new_tuple = (
+                exchange.strip().lower(),
+                symbol.strip().upper(),
+                int(interval_hours),
+                source.strip(),
+                evidence_type.strip().upper(),
+                ef_iso,
+                et_iso,
+                va_iso,
+                schedule_version_id.strip(),
+            )
+            if existing is not None:
+                if tuple(existing) != new_tuple:
+                    raise DataConflictError(
+                        f"R3-P0-01: Funding 证明 ID {interval_evidence_id!r} 已存在但内容冲突"
+                    )
+                return
+            con.execute(
+                """
+                INSERT INTO funding_schedule_proofs
+                (interval_evidence_id, exchange, symbol, interval_hours, source, evidence_type,
+                 effective_from, effective_to, verified_at, schedule_version_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [interval_evidence_id, *new_tuple, now_iso],
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def get_funding_schedule_proof(self, interval_evidence_id: str) -> dict[str, Any] | None:
+        con = self._connect()
+        try:
+            r = con.execute(
+                """
+                SELECT interval_evidence_id, exchange, symbol, interval_hours, source,
+                       evidence_type, effective_from, effective_to, verified_at,
+                       schedule_version_id, created_at
+                FROM funding_schedule_proofs WHERE interval_evidence_id = ?
+                """,
+                [interval_evidence_id],
+            ).fetchone()
+            if r is None:
+                return None
+            return {
+                "interval_evidence_id": r[0],
+                "exchange": r[1],
+                "symbol": r[2],
+                "interval_hours": int(r[3]),
+                "source": r[4],
+                "evidence_type": r[5],
+                "effective_from": datetime.fromisoformat(r[6]).astimezone(timezone.utc),
+                "effective_to": datetime.fromisoformat(r[7]).astimezone(timezone.utc) if r[7] else None,
+                "verified_at": datetime.fromisoformat(r[8]).astimezone(timezone.utc),
+                "schedule_version_id": r[9],
+                "created_at": datetime.fromisoformat(r[10]).astimezone(timezone.utc),
+            }
+        finally:
+            con.close()
+
+    def list_funding_schedule_proofs(
+        self,
+        *,
+        exchange: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if exchange is not None:
+            clauses.append("exchange = ?")
+            params.append(exchange.strip().lower())
+        if symbol is not None:
+            clauses.append("symbol = ?")
+            params.append(symbol.strip().upper())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        con = self._connect()
+        try:
+            rows = con.execute(
+                f"""
+                SELECT interval_evidence_id, exchange, symbol, interval_hours, source,
+                       evidence_type, effective_from, effective_to, verified_at,
+                       schedule_version_id, created_at
+                FROM funding_schedule_proofs {where}
+                ORDER BY verified_at ASC, interval_evidence_id ASC
+                """,
+                params,
+            ).fetchall()
+            return [
+                {
+                    "interval_evidence_id": r[0],
+                    "exchange": r[1],
+                    "symbol": r[2],
+                    "interval_hours": int(r[3]),
+                    "source": r[4],
+                    "evidence_type": r[5],
+                    "effective_from": datetime.fromisoformat(r[6]).astimezone(timezone.utc),
+                    "effective_to": datetime.fromisoformat(r[7]).astimezone(timezone.utc) if r[7] else None,
+                    "verified_at": datetime.fromisoformat(r[8]).astimezone(timezone.utc),
+                    "schedule_version_id": r[9],
+                    "created_at": datetime.fromisoformat(r[10]).astimezone(timezone.utc),
+                }
+                for r in rows
+            ]
         finally:
             con.close()
 
