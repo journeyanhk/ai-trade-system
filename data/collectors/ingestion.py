@@ -175,6 +175,40 @@ class MarketIngestionService:
         base_dir = self.store.parquet_root / exchange / norm_mtype / norm_sym / data_type / timeframe
         with self.store.index_store.partition_lock(partition_key):
             self.store.index_store.ensure_partition_ready_or_fail(partition_key, base_dir=base_dir)
+            # FINAL-P0-02: 正式 CONFIRMED Funding 记录写入前强制校验 SQLite 权威证明表
+            if data_type == "funding_rate":
+                for rec in ordered_candidates:
+                    if rec.get("funding_interval_status") == "CONFIRMED":
+                        ev_id = rec.get("interval_evidence_id")
+                        proof = self.store.index_store.get_funding_schedule_proof(str(ev_id or ""))
+                        if proof is None:
+                            raise DataContractError(
+                                f"FINAL-P0-02: CONFIRMED Funding 证明 {ev_id!r} 不存在于权威证明表 funding_schedule_proofs"
+                            )
+                        if (
+                            proof["exchange"] != rec["exchange"].strip().lower()
+                            or proof["symbol"] != rec["symbol"].strip().upper()
+                            or proof["interval_hours"] != int(rec["funding_interval_hours"])
+                            or proof["source"] != str(rec["interval_source"]).strip()
+                            or proof["evidence_type"] != "EXCHANGE_OFFICIAL_SCHEDULE"
+                            or proof["schedule_version_id"] != str(rec["schedule_version_id"]).strip()
+                            or proof["verified_at"] != rec["interval_verified_at"]
+                        ):
+                            raise DataContractError(
+                                f"FINAL-P0-02: CONFIRMED Funding 证明 {ev_id!r} 内容与行情记录不匹配"
+                            )
+                        ev_t = rec["event_time"]
+                        if ev_t < proof["effective_from"] or (
+                            proof["effective_to"] is not None and ev_t >= proof["effective_to"]
+                        ):
+                            raise DataContractError(
+                                f"FINAL-P0-02: Funding 事件时间 {ev_t.isoformat()} 不在证明有效范围"
+                            )
+                        if rec["availability_basis"] == AvailabilityBasis.OBSERVED_LIVE.value and proof["verified_at"] > rec["available_time"]:
+                            raise DataContractError(
+                                "FINAL-P0-02: 观察模式禁止使用晚于 available_time 才验证的未来周期证明"
+                            )
+
             obs_checks: list[tuple[str, str, str, datetime, str]] = []
             me_keys: list[str] = []
             for rec in ordered_candidates:
@@ -190,9 +224,19 @@ class MarketIngestionService:
                     received_time=rec["received_time"],
                 )
                 obs_checks.append((oid, mk, rec["availability_basis"], rec["received_time"], compute_business_hash(data_type, rec)))
+
+            # FINAL-P1-02-A: 旧版 3 字段 Funding 签名检查必须先于观察 Hash 冲突及精确重放快捷返回
+            idx_versions = self.store.index_store.load_versions_for_events(me_keys)
+            if data_type == "funding_rate":
+                for mk, v_rows in idx_versions.items():
+                    if any(is_legacy_funding_signature(item[1]) for item in v_rows):
+                        raise DataContractError(
+                            f"MIGRATION_REQUIRED: 事件 {mk} 存在旧版 3 字段 Funding 业务签名，"
+                            "禁止静默升级、精确重放旁路或覆盖不可变历史归档"
+                        )
+
             idempotent_oids = self.store.index_store.validate_observations_no_conflict(obs_checks)
 
-            idx_versions = self.store.index_store.load_versions_for_events(me_keys)
             existing_map: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime, datetime]]] = {}
             for rec, mk in zip(ordered_candidates, me_keys):
                 sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
