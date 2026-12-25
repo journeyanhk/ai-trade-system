@@ -19,3 +19,7 @@
   4. **资源区域绑定与封存关闭**：由 `DuckDBParquetStore._resource_zones` 受信任注册表决定真实 `DataZone`（正式启动由 `PlatformDataService.initialize_from_runtime` 显式授权角色后从数据库 `ACTIVE` 配置注册并冻结，含 `1h`/`4h`/`8h` Funding）；未注册资源默认拒绝；`query_latest` 仅限运维/风控角色且仅允许白名单 `OBSERVED_LIVE` 与 `EXCHANGE_HISTORY_RECONSTRUCTED`；`Sealed Holdout` 原始数据在 PHASE 2.7 前默认关闭。
   5. **连续采集与 Funding 语义（PHASE 2.2）**：`MarketIngestionService` 基于当前最新有效状态处理 `A → B → A` 真实修订、支持受控访问未完成缓存（返回副本）；Funding Rate 严格区分 `CONFIRMED`/`ESTIMATED`/`UNKNOWN` 周期（无确认时标为 `unknown`，绝不默认回退 `8h`），不编造 `next_funding_time`。
   6. **数据集版本限制**：调用方传入非空 `dataset_version_id` 时明确抛出 `NotImplementedError`，完整冻结快照留待 PHASE 2.7 实现。
+- **增量索引与三阶段发布契约（PHASE 2.3）**：
+  1. **分区索引状态机**：`UNINITIALIZED` / `REBUILDING` / `READY` / `INCONSISTENT` / `RECOVERY_REQUIRED`；`READY` 分区严禁全历史 Parquet 扫描；存在未建索引历史文件时必须先执行受控 `rebuild_partition_index`。
+  2. **三阶段原子发布**：`PREPARING` → `FILES_READY` → `COMMITTED`；正式查询（`query_latest`、`query_point_in_time`、`query_unfinalized_monitor`、`detect_gaps`）仅允许读取 `COMMITTED` 文件，绝不暴露 `.tmp_part_*` 或未提交文件。
+  3. **原始观察身份持久化**：所有有效观察（含不产生新版本的重复观察）均写入 `observation_index`，底层与上层统一拦截 `observation_id` 相同但业务内容不同的冲突。

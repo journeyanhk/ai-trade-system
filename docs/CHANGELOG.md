@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-patch1] - 2026-12-25 (PHASE 2.3 独立审查整改)
+- `P0-01`：新增分区索引状态机 (`UNINITIALIZED`/`REBUILDING`/`READY`/`INCONSISTENT`/`RECOVERY_REQUIRED`) 与 `rebuild_partition_index`，`READY` 分区严禁全历史 Parquet 扫描。
+- `P0-02`：实现两级三阶段原子发布 (`PREPARING` → `FILES_READY` → `COMMITTED`)，正式查询与缺失检测仅读取 `COMMITTED` 文件，`verify_archive_integrity` 检出损坏/缺失/孤儿/临时文件。
+- `P0-03`：统一 `compute_business_signature`/`compute_business_hash` 封装，在 `A05→A30` 等无新版本观察时持久化 `observation_id`，底层存储同步拦截跨版本观察冲突。
+- `P0-04`：按 Spot/Perp 官方端点与 `limit` 计算真实权重，将 `X-MBX-USED-WEIGHT-1M` 纳入准入判定，短 429/长 429/418 同步共享冷却。
+- `P1-01/02/03`：持久化任务语义参数与并发恢复锁，新增 `evaluate_partition_coverage` 分离完成/覆盖/完整性/研究资格，新增 `BF-01`~`BF-18`（全量 `122 passed`，90% 覆盖率）及 10k 基准实测。
+
 ## [0.2.3-dev] - 2026-12-25 (PHASE 2.3 历史行情下载与增量补齐)
 - 新增 `data/storage/index_store.py` (`PartitionIndexStore`)：建立四重身份（`market_event_key`、`observation_id`、`revision_index`、`batch_manifest`）增量索引与可重入单分区并发互斥锁（`RLock` + `fcntl.flock`），正式关闭 `TD-P2-03` 与 `TD-P2-04`。
 - 新增 `data/collectors/rate_limiter.py` (`SharedWeightRateLimiter`)：多任务共享请求权重滑动窗口、响应头权重对齐与冷却同步。
