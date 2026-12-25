@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-dev] - 2026-12-25 (PHASE 2.5 永续合约行情与资金费用基础)
+- **关闭 `R3-P1-02`**：`FundingRateRecord` 移除 `timeframe` 隐式 `CONFIRMED` 逻辑，缺省保守标为 `UNKNOWN`，强制校验 `timeframe`/`funding_interval_hours`/`funding_interval_status` 一致性。
+- 扩展 `compute_business_signature("funding_rate", ...)` 纳入 `next_funding_time`（UTC ISO）、`funding_interval_hours`、`funding_interval_status`、`timeframe`。
+- 新增 `data/derivatives/`（`funding.py`、`contracts.py`、`oi.py`、`cashflow.py`、`pagination.py`）：周期证据历史有效区间解析、Mark/Index/Premium/Spread/OI 契约、OI 状态重采样、真实结算事件分页与线性 USDT 永续纯 `Decimal` 资金费用现金流计算器。
+- 新增 `tests/test_phase2_5_derivatives.py`（`DERIV-01`~`36`），全量 **`172 passed, 0 failed, 0 skipped`（`TOTAL 5281 513 90%`）**；新建 `docs/PHASE2_5_DERIVATIVES.md`。
+
 ## [0.2.4-accepted] - 2026-12-25 (PHASE 2.4 正式验收通过 & PHASE 2.5 授权)
 - PHASE 2.4 独立复核结论：`APPROVED WITH NON-BLOCKING COMMENTS`（`336faa5c79a321e0523d8d37983f039e05bab998`，CI Run `51757251514`），`FINAL-GATE-01-A`/`01-B`/`02` 正式关闭。
 - 登记延期技术债务：`TD-P2-05`、`TD-P2-06-A`/`B`/`C`/`D`（保留 `TD-P2-03`/`04`）。
