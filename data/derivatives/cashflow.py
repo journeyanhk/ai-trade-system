@@ -6,10 +6,26 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from core.types import to_decimal
 from data.contracts import DataConflictError, DataContractError
+from data.derivatives.funding import compute_funding_economic_event_id
+
+VALID_CALCULATION_MODES = frozenset({"OBSERVED_SETTLEMENT", "POST_HOC_RECONSTRUCTION"})
+ALLOWED_BASES_BY_MODE: dict[str, frozenset[str]] = {
+    "OBSERVED_SETTLEMENT": frozenset({"OBSERVED_LIVE"}),
+    "POST_HOC_RECONSTRUCTION": frozenset({"OBSERVED_LIVE", "UNVERIFIED_FINAL_ONLY"}),
+}
+TRUSTED_SETTLEMENT_PRICE_SOURCES = frozenset(
+    {
+        "mark_price",
+        "mark_price_exact",
+        "mark_price_settlement",
+        "exchange_settlement_mark_price",
+        "mark_price_1m_close",
+    }
+)
 
 
 def _require_utc(dt: datetime, field_name: str) -> datetime:
@@ -29,6 +45,8 @@ class FundingCostEligibility(str, Enum):
     INVALID_TIMING = "INVALID_TIMING"
     AMBIGUOUS = "AMBIGUOUS"
     FUTURE_REFERENCE_PRICE = "FUTURE_REFERENCE_PRICE"
+    INELIGIBLE_SOURCE = "INELIGIBLE_SOURCE"
+    UNTRUSTED_REFERENCE_PRICE_SOURCE = "UNTRUSTED_REFERENCE_PRICE_SOURCE"
 
 
 @dataclass(frozen=True)
@@ -79,6 +97,7 @@ class FundingPositionSnapshot:
     position_side: str | None = None  # LONG | SHORT | FLAT
     leverage: Decimal = Decimal("1")
     is_boundary_ambiguous: bool = False  # 结算瞬间同时存在开平仓且缺少顺序证据
+    boundary_order_verified: bool = False  # snapshot_time == settlement_time 时必须显式证明先后顺序
     exchange: str | None = None
     market_type: str | None = None
     symbol: str | None = None
@@ -123,14 +142,98 @@ class FundingCostResult:
     calculation_mode: str = "OBSERVED_SETTLEMENT"
 
 
+class FundingSettlementEventFactory:
+    """R2-P0-02: 唯一正式 FundingSettlementEvent 构造工厂，强制重算经济事件身份。"""
+
+    @staticmethod
+    def from_settled_record(
+        record: Mapping[str, Any],
+        *,
+        settlement_reference_price: Decimal | str | None = None,
+        settlement_price_source: str | None = None,
+        settlement_price_time: datetime | None = None,
+        contract_type: str = "LINEAR_USDT_PERP",
+        funding_revision_num: int | None = None,
+    ) -> FundingSettlementEvent:
+        rate_kind = str(record.get("rate_kind") or "").strip().upper()
+        if rate_kind != "SETTLED":
+            raise DataContractError(f"R2-P0-02: 仅允许从 SETTLED 资金费率记录构建结算事件，收到 {rate_kind!r}")
+        exchange = str(record["exchange"]).strip().lower()
+        market_type = str(record["market_type"]).strip().lower()
+        symbol = str(record["symbol"]).strip().upper()
+        settle_time = record.get("funding_time") or record.get("event_time")
+        if not isinstance(settle_time, datetime):
+            raise DataContractError("R2-P0-02: 缺少有效的 funding_time / event_time")
+        settle_time = _require_utc(settle_time, "funding_time")
+        info_avail = record.get("available_time") or record.get("received_time")
+        if not isinstance(info_avail, datetime):
+            raise DataContractError("R2-P0-02: 缺少有效的 available_time / received_time")
+        info_avail = _require_utc(info_avail, "available_time")
+        rx_time = record.get("received_time")
+        if isinstance(rx_time, datetime):
+            rx_utc = _require_utc(rx_time, "received_time")
+            if rx_utc > info_avail:
+                info_avail = rx_utc
+
+        # 严禁信任外部传入的 funding_event_identity，必须由确定性规则重算
+        recomputed_id = compute_funding_economic_event_id(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            settlement_time=settle_time,
+            economic_event_kind=rate_kind,
+        )
+        ver_str = str(record.get("data_version") or "v1").strip().lower()
+        if funding_revision_num is None:
+            if ver_str.startswith("v") and ver_str[1:].isdigit():
+                funding_revision_num = int(ver_str[1:])
+            else:
+                funding_revision_num = 1
+
+        ref_px = (
+            to_decimal(settlement_reference_price, field_name="settlement_reference_price")
+            if settlement_reference_price is not None
+            else (
+                to_decimal(record["mark_price"], field_name="mark_price")
+                if record.get("mark_price") is not None
+                else None
+            )
+        )
+        px_src = settlement_price_source
+        px_time = settlement_price_time
+        if px_src is None and ref_px is not None and record.get("mark_price") is not None:
+            px_src = "mark_price"
+            px_time = px_time or settle_time
+
+        return FundingSettlementEvent(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            contract_type=contract_type,
+            settlement_time=settle_time,
+            information_available_time=info_avail,
+            rate_kind=rate_kind,
+            settled_funding_rate=to_decimal(record["funding_rate"], field_name="funding_rate"),
+            settlement_reference_price=ref_px,
+            settlement_price_source=px_src,
+            settlement_price_time=px_time,
+            funding_event_identity=recomputed_id,
+            funding_revision_id=str(record.get("revision_id") or f"{recomputed_id}:{ver_str}"),
+            availability_basis=str(record.get("availability_basis") or "UNVERIFIED_FINAL_ONLY"),
+            funding_revision_num=funding_revision_num,
+            funding_interval_status=str(record.get("funding_interval_status") or "UNKNOWN"),
+            data_quality=str(record.get("data_quality") or "OK"),
+        )
+
+
 class FundingCashflowCalculator:
     """线性 USDT 永续确定性资金费用计算器（不重复乘杠杆/周期，支持去重、修订顺序保护与差额重算）。"""
 
     MODEL_VERSION = "linear_usdt_perp_v1"
 
     def __init__(self) -> None:
-        # 仅进程内上下文生命周期；跨进程持久化需由上层账本负责
-        self._applied: dict[str, FundingCostResult] = {}
+        # 仅进程内上下文生命周期；按 (calculation_mode, context_id, funding_event_identity) 隔离
+        self._applied: dict[tuple[str, str, str], FundingCostResult] = {}
 
     def calculate_single(
         self,
@@ -140,6 +243,11 @@ class FundingCashflowCalculator:
         accounting_recorded_time: datetime | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
     ) -> FundingCostResult:
+        mode = str(calculation_mode).strip().upper()
+        if mode not in VALID_CALCULATION_MODES:
+            raise DataContractError(
+                f"R2-P0-03: 非法 calculation_mode={calculation_mode!r}，仅允许 {sorted(VALID_CALCULATION_MODES)}"
+            )
         rec_time = _require_utc(accounting_recorded_time, "accounting_recorded_time") if accounting_recorded_time is not None else event.information_available_time
         flags: list[str] = []
         if event.funding_interval_status == "UNKNOWN":
@@ -168,13 +276,16 @@ class FundingCashflowCalculator:
                 position_snapshot_identity=position.position_snapshot_identity,
                 settlement_price_source=event.settlement_price_source,
                 settlement_price_time=event.settlement_price_time,
-                calculation_mode=calculation_mode,
+                calculation_mode=mode,
             )
 
         if event.contract_type != "LINEAR_USDT_PERP" or event.market_type != "perp":
             return _reject(FundingCostEligibility.UNSUPPORTED_CONTRACT_TYPE)
         if event.rate_kind != "SETTLED":
             return _reject(FundingCostEligibility.NOT_SETTLED_RATE)
+        allowed_bases = ALLOWED_BASES_BY_MODE[mode]
+        if event.availability_basis not in allowed_bases:
+            return _reject(FundingCostEligibility.INELIGIBLE_SOURCE)
         if position.exchange is not None and position.exchange.strip().lower() != event.exchange.strip().lower():
             return _reject(FundingCostEligibility.INSTRUMENT_MISMATCH)
         if position.market_type is not None and position.market_type.strip().lower() != event.market_type.strip().lower():
@@ -184,6 +295,8 @@ class FundingCashflowCalculator:
         if position.snapshot_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_POSITION)
         if position.is_boundary_ambiguous:
+            return _reject(FundingCostEligibility.AMBIGUOUS)
+        if position.snapshot_time == event.settlement_time and not position.boundary_order_verified:
             return _reject(FundingCostEligibility.AMBIGUOUS)
         if event.information_available_time < event.settlement_time or rec_time < event.information_available_time:
             return _reject(FundingCostEligibility.INVALID_TIMING)
@@ -195,6 +308,8 @@ class FundingCashflowCalculator:
             or event.settlement_price_time is None
         ):
             return _reject(FundingCostEligibility.MISSING_REFERENCE_PRICE)
+        if event.settlement_price_source.strip().lower() not in TRUSTED_SETTLEMENT_PRICE_SOURCES:
+            return _reject(FundingCostEligibility.UNTRUSTED_REFERENCE_PRICE_SOURCE)
         if event.settlement_price_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_REFERENCE_PRICE)
 
@@ -221,7 +336,7 @@ class FundingCashflowCalculator:
             position_snapshot_identity=position.position_snapshot_identity,
             settlement_price_source=event.settlement_price_source,
             settlement_price_time=event.settlement_price_time,
-            calculation_mode=calculation_mode,
+            calculation_mode=mode,
         )
 
     def apply_or_adjust(
@@ -231,19 +346,22 @@ class FundingCashflowCalculator:
         position: FundingPositionSnapshot,
         accounting_recorded_time: datetime | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
+        context_id: str = "default",
     ) -> tuple[FundingCostResult, Decimal]:
-        """P0-04: 按数值型 funding_revision_num 保护修订顺序，禁止旧修订回退与同版本异值覆盖。"""
+        """P0-04 / R2-P0-03: 按 (calculation_mode, context_id, event_id) 隔离并保护数值型修订顺序。"""
+        mode = str(calculation_mode).strip().upper()
         res = self.calculate_single(
             event=event,
             position=position,
             accounting_recorded_time=accounting_recorded_time,
-            calculation_mode=calculation_mode,
+            calculation_mode=mode,
         )
         if res.calculation_status != FundingCostEligibility.COMPUTABLE or res.funding_cashflow is None:
             return res, Decimal("0")
-        prev = self._applied.get(event.funding_event_identity)
+        key = (mode, str(context_id), event.funding_event_identity)
+        prev = self._applied.get(key)
         if prev is None:
-            self._applied[event.funding_event_identity] = res
+            self._applied[key] = res
             return res, res.funding_cashflow
 
         # 数值比较修订号（禁止字符串 'v2' vs 'v10' 错序）
@@ -263,12 +381,24 @@ class FundingCashflowCalculator:
                 f"P0-04: 相同资金费用事件 ({event.funding_event_identity}) 同修订 v{res.funding_revision_num} 经济内容冲突"
             )
         delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
-        self._applied[event.funding_event_identity] = res
+        self._applied[key] = res
         return res, delta
 
-    def total_applied_cashflow(self) -> Decimal:
+    def total_applied_cashflow(
+        self,
+        *,
+        calculation_mode: str | None = None,
+        context_id: str | None = None,
+    ) -> Decimal:
+        mode_filter = str(calculation_mode).strip().upper() if calculation_mode is not None else None
         return sum(
-            (r.funding_cashflow for r in self._applied.values() if r.funding_cashflow is not None),
+            (
+                r.funding_cashflow
+                for (m, c, _), r in self._applied.items()
+                if r.funding_cashflow is not None
+                and (mode_filter is None or m == mode_filter)
+                and (context_id is None or c == context_id)
+            ),
             Decimal("0"),
         )
 
@@ -278,8 +408,11 @@ class FundingCashflowCalculator:
         events: Sequence[FundingSettlementEvent],
         position_snapshots: Sequence[FundingPositionSnapshot],
         opening_position_flat: bool = False,
+        calculation_mode: str = "OBSERVED_SETTLEMENT",
+        context_id: str = "default",
     ) -> list[tuple[FundingCostResult, Decimal]]:
-        """按 (settlement_time, funding_event_identity, funding_revision_num) 确定性排序，结果与输入排列无关。"""
+        """按 (settlement_time, funding_event_identity, funding_revision_num) 确定性排序，隔离标的并拒绝同刻冲突快照。"""
+        mode = str(calculation_mode).strip().upper()
         sorted_events = sorted(
             events,
             key=lambda e: (e.settlement_time, e.funding_event_identity, e.funding_revision_num),
@@ -287,15 +420,17 @@ class FundingCashflowCalculator:
         sorted_pos = sorted(position_snapshots, key=lambda p: p.snapshot_time)
         out: list[tuple[FundingCostResult, Decimal]] = []
         for ev in sorted_events:
-            candidates = [p for p in sorted_pos if p.snapshot_time <= ev.settlement_time]
+            # 仅匹配同标的持仓快照（若快照携带标的身份字段）
+            candidates = [
+                p
+                for p in sorted_pos
+                if p.snapshot_time <= ev.settlement_time
+                and (p.exchange is None or p.exchange.strip().lower() == ev.exchange.strip().lower())
+                and (p.market_type is None or p.market_type.strip().lower() == ev.market_type.strip().lower())
+                and (p.symbol is None or p.symbol.strip().upper() == ev.symbol.strip().upper())
+            ]
             if not candidates:
                 if not opening_position_flat:
-                    pos = FundingPositionSnapshot(
-                        position_snapshot_identity="missing_position_evidence",
-                        snapshot_time=ev.settlement_time,
-                        signed_quantity=Decimal("0"),
-                        position_side="FLAT",
-                    )
                     missing_res = FundingCostResult(
                         calculation_status=FundingCostEligibility.MISSING_POSITION_EVIDENCE,
                         funding_cashflow=None,
@@ -315,6 +450,7 @@ class FundingCashflowCalculator:
                         position_snapshot_identity="missing_position_evidence",
                         settlement_price_source=ev.settlement_price_source,
                         settlement_price_time=ev.settlement_price_time,
+                        calculation_mode=mode,
                     )
                     out.append((missing_res, Decimal("0")))
                     continue
@@ -323,8 +459,24 @@ class FundingCashflowCalculator:
                     snapshot_time=ev.settlement_time,
                     signed_quantity=Decimal("0"),
                     position_side="FLAT",
+                    boundary_order_verified=True,
                 )
             else:
-                pos = candidates[-1]
-            out.append(self.apply_or_adjust(event=ev, position=pos))
+                latest_ts = candidates[-1].snapshot_time
+                same_ts = [p for p in candidates if p.snapshot_time == latest_ts]
+                if len(same_ts) > 1:
+                    distinct_states = {(p.signed_quantity, p.position_side) for p in same_ts}
+                    if len(distinct_states) > 1:
+                        raise DataConflictError(
+                            f"R2-P0-03: 同一结算事件 {ev.funding_event_identity} 在 {latest_ts.isoformat()} 存在冲突的同刻持仓快照"
+                        )
+                pos = same_ts[-1]
+            out.append(
+                self.apply_or_adjust(
+                    event=ev,
+                    position=pos,
+                    calculation_mode=mode,
+                    context_id=context_id,
+                )
+            )
         return out

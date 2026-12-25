@@ -1,11 +1,16 @@
 """PHASE 2.5 永续合约行情、资金费用周期证据、OI 状态与确定性资金费用现金流模块。"""
 
+from data.derivatives.backfill import DerivativesBackfillService
 from data.derivatives.cashflow import (
+    ALLOWED_BASES_BY_MODE,
     FundingCashflowCalculator,
     FundingCostEligibility,
     FundingCostResult,
     FundingPositionSnapshot,
     FundingSettlementEvent,
+    FundingSettlementEventFactory,
+    TRUSTED_SETTLEMENT_PRICE_SOURCES,
+    VALID_CALCULATION_MODES,
 )
 from data.derivatives.contracts import (
     IndexPriceSnapshotRecord,
@@ -25,6 +30,8 @@ from data.derivatives.oi import OIGapStatus, resample_oi_state
 from data.derivatives.pagination import FundingHistoryPaginator
 
 __all__ = [
+    "ALLOWED_BASES_BY_MODE",
+    "DerivativesBackfillService",
     "FundingCashflowCalculator",
     "FundingCostEligibility",
     "FundingCostResult",
@@ -34,12 +41,15 @@ __all__ = [
     "FundingScheduleRecord",
     "FundingScheduleResolver",
     "FundingSettlementEvent",
+    "FundingSettlementEventFactory",
     "IndexPriceSnapshotRecord",
     "MarkPriceSnapshotRecord",
     "OIGapStatus",
     "OpenInterestRecord",
     "PremiumIndexRecord",
     "PriceReferenceBarRecord",
+    "TRUSTED_SETTLEMENT_PRICE_SOURCES",
+    "VALID_CALCULATION_MODES",
     "compute_mark_index_basis",
     "compute_spread_metrics",
     "resample_oi_state",
