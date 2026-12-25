@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import multiprocessing
 import os
+import subprocess
+import sys
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
@@ -214,15 +215,42 @@ def test_bf_07_08_multithread_idempotent_and_multiprocess_partition_lock(tmp_pat
     )
     assert len(pit7) == 1
 
-    # BF-08: 至少两个独立进程争夺同一分区
+    # BF-08: 至少两个独立 OS 进程争夺同一分区（显式注入 PYTHONPATH=cwd，兼容无 editable 安装的 CI 环境）
     store8 = _setup_store(tmp_path, "bf08")
-    ctx = multiprocessing.get_context("spawn")
-    with ctx.Pool(processes=2) as mpool:
-        mp_res = mpool.starmap(
-            _mp_worker,
-            [(str(store8.duckdb_path), str(store8.parquet_root), i) for i in range(6)],
-        )
-    assert mp_res == ["v1"] * 6
+    worker_code = (
+        "import sys\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "from pathlib import Path\n"
+        "from core.config_schema import load_and_validate_config_dir\n"
+        "from core.security import ActorRole\n"
+        "from data.collectors.base import initialize_trusted_data_store\n"
+        "from data.collectors.ingestion import MarketIngestionService\n"
+        "from data.contracts import validate_market_row\n"
+        "from data.storage.duckdb_store import DuckDBParquetStore\n"
+        "db_p, pq_p, start_i, end_i = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])\n"
+        "store = DuckDBParquetStore(Path(db_p), Path(pq_p))\n"
+        "initialize_trusted_data_store(store, config=load_and_validate_config_dir(Path('./config')), actor_role=ActorRole.SYSTEM_CORE, freeze=True)\n"
+        "ing = MarketIngestionService(store)\n"
+        "t_base = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)\n"
+        "for idx in range(start_i, end_i):\n"
+        "    t0 = t_base + timedelta(hours=idx); t1 = t0 + timedelta(hours=1)\n"
+        "    rec = validate_market_row('ohlcv', {'source':'binance_spot_rest','exchange':'binance','market_type':'spot','symbol':'BTCUSDT','data_type':'ohlcv','timeframe':'1h','event_time':t0,'open_time':t0,'close_time':t1,'available_time':t1,'received_time':t1+timedelta(seconds=5),'data_version':'v1','is_final':True,'open':'90000.0','high':'99999.0','low':'80000.0','close':str(90000+idx),'volume':'10.0','quote_volume':'1000000.0','trade_count':100,'availability_basis':'OBSERVED_LIVE'})\n"
+        "    res = ing.ingest_records(exchange='binance',market_type='spot',symbol='BTCUSDT',data_type='ohlcv',timeframe='1h',records=[rec])\n"
+        "    assert res['assigned_versions'] == ['v1']\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path.cwd())}
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(store8.duckdb_path), str(store8.parquet_root), "0", "3"],
+        cwd=str(Path.cwd()), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_code, str(store8.duckdb_path), str(store8.parquet_root), "3", "6"],
+        cwd=str(Path.cwd()), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    out1, err1 = p1.communicate(timeout=30)
+    out2, err2 = p2.communicate(timeout=30)
+    assert p1.returncode == 0, f"p1 failed: {err1}"
+    assert p2.returncode == 0, f"p2 failed: {err2}"
     pit8 = store8.query_point_in_time(
         exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
         decision_time=t0 + timedelta(hours=10), actor_role=ActorRole.HUNTER_AGENT,
@@ -265,8 +293,9 @@ def test_bf_09_10_11_12_13_atomic_publish_crash_recovery_and_orphan_detection(tm
     assert integrity_orphan["integrity_status"] == "RECOVERY_REQUIRED"
     assert str(orphan_file) in integrity_orphan["orphan_files"]
 
-    # 隔离孤儿文件后写入正式数据，再验证文件缺失/损坏检测
+    # 隔离孤儿文件与临时残留后写入正式数据，再验证文件缺失/损坏检测
     orphan_file.unlink()
+    (part_dir / ".tmp_part_crash.parquet").unlink()
     rec_ok = _mk_ohlcv_row(t0, "90300", t0 + timedelta(hours=1, seconds=5))
     written = store.append_market_data_batch(
         exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
