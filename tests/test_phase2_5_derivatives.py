@@ -124,7 +124,7 @@ def test_deriv_01_to_06_funding_contract_and_interval_evidence() -> None:
             interval_source="binance_funding_info",
             interval_verified_at=t0,
         )
-        assert ev.interval_hours == h and len(ev.interval_evidence_id) == 16
+        assert ev.interval_hours == h and len(ev.interval_evidence_id) == 24
     with pytest.raises(ValueError):
         FundingIntervalEvidence(
             interval_status="CONFIRMED",
@@ -298,9 +298,9 @@ def test_deriv_31_to_36_deterministic_funding_cashflow() -> None:
             availability_basis="OBSERVED_LIVE",
         )
 
-    long_pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=5), Decimal("1"), "LONG", leverage=Decimal("1"))
-    short_pos = FundingPositionSnapshot("p2", t0 - timedelta(minutes=5), Decimal("-1"), "SHORT", leverage=Decimal("1"))
-    long_5x = FundingPositionSnapshot("p3", t0 - timedelta(minutes=5), Decimal("1"), "LONG", leverage=Decimal("5"))
+    long_pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=5), Decimal("1"), "LONG", leverage=Decimal("1"), exchange="binance", market_type="perp", symbol="BTCUSDT")
+    short_pos = FundingPositionSnapshot("p2", t0 - timedelta(minutes=5), Decimal("-1"), "SHORT", leverage=Decimal("1"), exchange="binance", market_type="perp", symbol="BTCUSDT")
+    long_5x = FundingPositionSnapshot("p3", t0 - timedelta(minutes=5), Decimal("1"), "LONG", leverage=Decimal("5"), exchange="binance", market_type="perp", symbol="BTCUSDT")
 
     # DERIV-31: +0.0001 long=-1, short=+1; -0.0001 long=+1, short=-1
     assert calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=long_pos).funding_cashflow == Decimal("-1")
@@ -310,12 +310,12 @@ def test_deriv_31_to_36_deterministic_funding_cashflow() -> None:
 
     # DERIV-32: zero rate, zero pos, same notional different leverage -> identical cashflow
     assert calc.calculate_single(event=_ev("e0", "v1", "0"), position=long_pos).funding_cashflow == Decimal("0")
-    flat_pos = FundingPositionSnapshot("pf", t0, Decimal("0"), "FLAT", boundary_order_verified=True)
+    flat_pos = FundingPositionSnapshot("pf", t0, Decimal("0"), "FLAT", boundary_order_verified=True, exchange="binance", market_type="perp", symbol="BTCUSDT")
     assert calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=flat_pos).funding_cashflow == Decimal("0")
     assert calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=long_pos).funding_cashflow == calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=long_5x).funding_cashflow
 
     # DERIV-33: ambiguous settlement boundary -> AMBIGUOUS
-    amb_pos = FundingPositionSnapshot("pa", t0, Decimal("1"), is_boundary_ambiguous=True)
+    amb_pos = FundingPositionSnapshot("pa", t0, Decimal("1"), is_boundary_ambiguous=True, exchange="binance", market_type="perp", symbol="BTCUSDT")
     assert calc.calculate_single(event=_ev("ea", "v1", "0.0001"), position=amb_pos).calculation_status == FundingCostEligibility.AMBIGUOUS
 
     # DERIV-34 / DERIV-21: INDICATIVE, missing price, future reference price rejected
@@ -337,8 +337,8 @@ def test_deriv_31_to_36_deterministic_funding_cashflow() -> None:
     ev_m1 = _ev("m1", "v1", "0.0001", st=datetime(2026, 11, 30, 16, 0, tzinfo=timezone.utc))
     ev_m2 = _ev("m2", "v1", "0.0002", st=datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
     pos_snaps = [
-        FundingPositionSnapshot("s1", datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc), Decimal("1"), "LONG"),
-        FundingPositionSnapshot("s2", datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc), Decimal("0.5"), "LONG"),
+        FundingPositionSnapshot("s1", datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc), Decimal("1"), "LONG", exchange="binance", market_type="perp", symbol="BTCUSDT"),
+        FundingPositionSnapshot("s2", datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc), Decimal("0.5"), "LONG", exchange="binance", market_type="perp", symbol="BTCUSDT"),
     ]
     calc2.calculate_series(events=[ev_m1, ev_m2], position_snapshots=pos_snaps)
     # m1: -1 * 10000 * 0.0001 = -1.0; m2: -0.5 * 10000 * 0.0002 = -1.0; total = -2.0

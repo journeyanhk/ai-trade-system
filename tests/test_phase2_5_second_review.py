@@ -295,7 +295,7 @@ def test_deriv_r2_05_legacy_funding_signature_equivalence() -> None:
 def test_deriv_r2_06_cashflow_calculation_mode_allowlist() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     calc = FundingCashflowCalculator()
-    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG")
+    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG", exchange="binance", market_type="perp", symbol="BTCUSDT")
     unv_ev = _ev("eu", 1, "0.0001", st=t0, basis="UNVERIFIED_FINAL_ONLY")
 
     r_obs = calc.calculate_single(event=unv_ev, position=pos, calculation_mode="OBSERVED_SETTLEMENT")
@@ -312,7 +312,7 @@ def test_deriv_r2_06_cashflow_calculation_mode_allowlist() -> None:
 def test_deriv_r2_07_cashflow_untrusted_reference_price_source() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     calc = FundingCashflowCalculator()
-    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG")
+    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG", exchange="binance", market_type="perp", symbol="BTCUSDT")
     ev = _ev("eu_src", 1, "0.0001", st=t0, px_src="arbitrary_spot_guess")
     res = calc.calculate_single(event=ev, position=pos)
     assert res.calculation_status == FundingCostEligibility.UNTRUSTED_REFERENCE_PRICE_SOURCE
@@ -322,10 +322,10 @@ def test_deriv_r2_08_cashflow_exact_boundary_defaults_ambiguous() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     calc = FundingCashflowCalculator()
     ev = _ev("eb", 1, "0.0001", st=t0)
-    pos_unverified = FundingPositionSnapshot("pb1", t0, Decimal("1"), "LONG", boundary_order_verified=False)
+    pos_unverified = FundingPositionSnapshot("pb1", t0, Decimal("1"), "LONG", boundary_order_verified=False, exchange="binance", market_type="perp", symbol="BTCUSDT")
     assert calc.calculate_single(event=ev, position=pos_unverified).calculation_status == FundingCostEligibility.AMBIGUOUS
 
-    pos_verified = FundingPositionSnapshot("pb2", t0, Decimal("1"), "LONG", boundary_order_verified=True)
+    pos_verified = FundingPositionSnapshot("pb2", t0, Decimal("1"), "LONG", boundary_order_verified=True, exchange="binance", market_type="perp", symbol="BTCUSDT")
     res_ok = calc.calculate_single(event=ev, position=pos_verified)
     assert res_ok.calculation_status == FundingCostEligibility.COMPUTABLE
     assert res_ok.funding_cashflow == Decimal("-1")
@@ -335,7 +335,7 @@ def test_deriv_r2_09_cashflow_composite_context_isolation() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     calc = FundingCashflowCalculator()
     ev = _ev("ec", 1, "0.0001", st=t0, basis="OBSERVED_LIVE")
-    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG")
+    pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=1), Decimal("1"), "LONG", exchange="binance", market_type="perp", symbol="BTCUSDT")
 
     _, d_a = calc.apply_or_adjust(event=ev, position=pos, calculation_mode="OBSERVED_SETTLEMENT", context_id="acct_a")
     _, d_b = calc.apply_or_adjust(event=ev, position=pos, calculation_mode="OBSERVED_SETTLEMENT", context_id="acct_b")
@@ -524,6 +524,7 @@ res = svc.run_funding_backfill(
     symbol="BTCUSDT",
     start_time=datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
     end_time=datetime(2026, 12, 1, 8, 1, tzinfo=timezone.utc),
+    page_limit=10,
     job_id={job["job_id"]!r},
 )
 assert res["status"] == "COMPLETED"
