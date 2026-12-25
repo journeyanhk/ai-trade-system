@@ -75,7 +75,7 @@ def test_p1_02_multi_batch_append_preserves_history_and_deduplicates(tmp_path: P
         data_type="ohlcv",
         timeframe="1h",
         rows=[
-            _make_row(t2, close="91500", data_version="v2"),
+            _make_row(t2, close="91500", data_version="v2", received_time=t2 + timedelta(hours=1, seconds=10)),
             _make_row(t1, close="90000", data_version="v1"),
         ],
     )

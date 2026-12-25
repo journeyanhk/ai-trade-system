@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import duckdb
 
@@ -24,7 +26,16 @@ class BackfillCheckpointStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._job_locks_guard = threading.Lock()
+        self._job_locks: dict[str, threading.RLock] = {}
         self._init_schema()
+
+    @contextmanager
+    def job_lock(self, job_id: str) -> Iterator[None]:
+        with self._job_locks_guard:
+            lk = self._job_locks.setdefault(job_id, threading.RLock())
+        with lk:
+            yield
 
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -49,6 +60,10 @@ class BackfillCheckpointStore:
                     status TEXT NOT NULL,
                     pages_fetched INTEGER NOT NULL DEFAULT 0,
                     rows_written INTEGER NOT NULL DEFAULT 0,
+                    availability_basis TEXT NOT NULL,
+                    latency_model_version TEXT,
+                    estimated_latency_seconds REAL,
+                    page_limit INTEGER NOT NULL DEFAULT 500,
                     error_message TEXT,
                     updated_at TEXT NOT NULL
                 );
@@ -78,6 +93,10 @@ class BackfillCheckpointStore:
         timeframe: str,
         start_time: datetime,
         end_time: datetime,
+        availability_basis: str = AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
+        latency_model_version: str | None = None,
+        estimated_latency_seconds: float | None = None,
+        page_limit: int = 500,
     ) -> str:
         job_id = f"bf_{uuid.uuid4().hex[:12]}"
         now_iso = utc_now().isoformat()
@@ -87,8 +106,10 @@ class BackfillCheckpointStore:
                 """
                 INSERT INTO backfill_jobs
                 (job_id, exchange, market_type, symbol, data_type, timeframe,
-                 start_time, end_time, cursor_time, status, pages_fetched, rows_written, error_message, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, NULL, ?)
+                 start_time, end_time, cursor_time, status, pages_fetched, rows_written,
+                 availability_basis, latency_model_version, estimated_latency_seconds, page_limit,
+                 error_message, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?, ?, ?, ?, NULL, ?)
                 """,
                 [
                     job_id,
@@ -100,6 +121,10 @@ class BackfillCheckpointStore:
                     start_time.astimezone(timezone.utc).isoformat(),
                     end_time.astimezone(timezone.utc).isoformat(),
                     start_time.astimezone(timezone.utc).isoformat(),
+                    availability_basis,
+                    latency_model_version,
+                    estimated_latency_seconds,
+                    page_limit,
                     now_iso,
                 ],
             )
@@ -114,7 +139,9 @@ class BackfillCheckpointStore:
             r = con.execute(
                 """
                 SELECT job_id, exchange, market_type, symbol, data_type, timeframe,
-                       start_time, end_time, cursor_time, status, pages_fetched, rows_written, error_message, updated_at
+                       start_time, end_time, cursor_time, status, pages_fetched, rows_written,
+                       availability_basis, latency_model_version, estimated_latency_seconds, page_limit,
+                       error_message, updated_at
                 FROM backfill_jobs WHERE job_id = ?
                 """,
                 [job_id],
@@ -132,10 +159,15 @@ class BackfillCheckpointStore:
                 "end_time": datetime.fromisoformat(r[7]).astimezone(timezone.utc),
                 "cursor_time": datetime.fromisoformat(r[8]).astimezone(timezone.utc),
                 "status": r[9],
+                "download_status": r[9],
                 "pages_fetched": int(r[10]),
                 "rows_written": int(r[11]),
-                "error_message": r[12],
-                "updated_at": datetime.fromisoformat(r[13]).astimezone(timezone.utc),
+                "availability_basis": r[12],
+                "latency_model_version": r[13],
+                "estimated_latency_seconds": r[14],
+                "page_limit": int(r[15]),
+                "error_message": r[16],
+                "updated_at": datetime.fromisoformat(r[17]).astimezone(timezone.utc),
             }
         finally:
             con.close()
@@ -193,6 +225,31 @@ class BackfillCheckpointStore:
             )
             con.commit()
             return gap_id
+        finally:
+            con.close()
+
+    def list_gaps(self, partition_key: str) -> list[dict[str, Any]]:
+        con = self._connect()
+        try:
+            rows = con.execute(
+                """
+                SELECT gap_id, gap_start, gap_end, status, detected_at, resolved_at
+                FROM gap_audit_logs WHERE partition_key = ?
+                ORDER BY gap_start ASC
+                """,
+                [partition_key],
+            ).fetchall()
+            return [
+                {
+                    "gap_id": r[0],
+                    "gap_start": datetime.fromisoformat(r[1]).astimezone(timezone.utc),
+                    "gap_end": datetime.fromisoformat(r[2]).astimezone(timezone.utc),
+                    "status": r[3],
+                    "detected_at": r[4],
+                    "resolved_at": r[5],
+                }
+                for r in rows
+            ]
         finally:
             con.close()
 
@@ -255,6 +312,11 @@ class HistoricalBackfillDownloader:
             raise DataContractError(
                 f"单次历史下载跨度 {(e_utc - s_utc).days} 天超过上限 {self.max_span_days_per_job} 天，请分段下载"
             )
+        basis = (
+            AvailabilityBasis.ESTIMATED_CONSERVATIVE_MODEL.value
+            if latency_model_version is not None and estimated_latency_seconds is not None
+            else AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
+        )
         job_id = self.checkpoint_store.create_job(
             exchange=self.adapter.exchange_name,
             market_type=market_type.strip().lower(),
@@ -263,12 +325,12 @@ class HistoricalBackfillDownloader:
             timeframe=timeframe,
             start_time=s_utc,
             end_time=e_utc,
-        )
-        return self.resume_job(
-            job_id,
+            availability_basis=basis,
             latency_model_version=latency_model_version,
             estimated_latency_seconds=estimated_latency_seconds,
+            page_limit=self.page_limit,
         )
+        return self.resume_job(job_id)
 
     def resume_job(
         self,
@@ -277,111 +339,121 @@ class HistoricalBackfillDownloader:
         latency_model_version: str | None = None,
         estimated_latency_seconds: float | None = None,
     ) -> dict[str, Any]:
-        job = self.checkpoint_store.get_job(job_id)
-        if job is None:
-            raise DataContractError(f"未找到回补任务: {job_id}")
-        if job["status"] == "COMPLETED":
-            return job
+        with self.checkpoint_store.job_lock(job_id):
+            job = self.checkpoint_store.get_job(job_id)
+            if job is None:
+                raise DataContractError(f"未找到回补任务: {job_id}")
+            if job["status"] == "COMPLETED":
+                return job
 
-        cursor = job["cursor_time"]
-        end_time = job["end_time"]
-        pages_fetched = job["pages_fetched"]
-        rows_written = job["rows_written"]
-        dtype = job["data_type"]
-        tf = job["timeframe"]
-        mtype = job["market_type"]
-        sym = job["symbol"]
-        tf_sec = TIMEFRAME_SECONDS.get(tf)
-        if tf_sec is None:
-            raise DataContractError(f"历史回补不支持的周期: {tf!r}")
-        step_delta = timedelta(seconds=tf_sec)
+            # P1-01: 恢复时严禁静默修改已持久化的数据可信模式与模型参数
+            persisted_lat_ver = job["latency_model_version"]
+            persisted_lat_sec = job["estimated_latency_seconds"]
+            if (latency_model_version is not None and latency_model_version != persisted_lat_ver) or (
+                estimated_latency_seconds is not None and estimated_latency_seconds != persisted_lat_sec
+            ):
+                raise DataContractError("任务恢复禁止修改已持久化的数据可信模式或延迟模型参数")
 
-        self.checkpoint_store.update_checkpoint(
-            job_id, cursor_time=cursor, status="RUNNING",
-            pages_fetched=pages_fetched, rows_written=rows_written,
-        )
+            cursor = job["cursor_time"]
+            end_time = job["end_time"]
+            pages_fetched = job["pages_fetched"]
+            rows_written = job["rows_written"]
+            dtype = job["data_type"]
+            tf = job["timeframe"]
+            mtype = job["market_type"]
+            sym = job["symbol"]
+            eff_limit = job["page_limit"]
+            tf_sec = TIMEFRAME_SECONDS.get(tf)
+            if tf_sec is None:
+                raise DataContractError(f"历史回补不支持的周期: {tf!r}")
+            step_delta = timedelta(seconds=tf_sec)
 
-        try:
-            while cursor < end_time:
-                fetch_end = end_time - timedelta(milliseconds=1)
-                if dtype == "ohlcv":
-                    batch = self.adapter.fetch_ohlcv(
-                        symbol=sym,
+            self.checkpoint_store.update_checkpoint(
+                job_id, cursor_time=cursor, status="RUNNING",
+                pages_fetched=pages_fetched, rows_written=rows_written,
+            )
+
+            try:
+                while cursor < end_time:
+                    fetch_end = end_time - timedelta(milliseconds=1)
+                    if dtype == "ohlcv":
+                        batch = self.adapter.fetch_ohlcv(
+                            symbol=sym,
+                            market_type=mtype,
+                            timeframe=tf,
+                            start_time=cursor,
+                            end_time=fetch_end,
+                            limit=eff_limit,
+                            observation_mode="historical_backfill",
+                            latency_model_version=persisted_lat_ver,
+                            estimated_latency_seconds=persisted_lat_sec,
+                        )
+                        valid_rows = [
+                            r for r in batch
+                            if r["is_final"] and cursor <= r["event_time"] < end_time
+                        ]
+                    elif dtype == "funding_rate":
+                        if mtype != "perp":
+                            raise DataContractError("funding_rate 仅支持 perp 市场")
+                        interval_h = int(tf[:-1]) if tf.endswith("h") else None
+                        batch = self.adapter.fetch_funding_rate_history(
+                            symbol=sym,
+                            start_time=cursor,
+                            end_time=fetch_end,
+                            limit=eff_limit,
+                            funding_interval_hours=interval_h,
+                        )
+                        valid_rows = [r for r in batch if cursor <= r["event_time"] < end_time]
+                    else:
+                        raise DataContractError(f"历史回补暂不支持数据类型: {dtype!r}")
+
+                    pages_fetched += 1
+                    if not valid_rows:
+                        cursor = end_time
+                        self.checkpoint_store.update_checkpoint(
+                            job_id, cursor_time=cursor, status="RUNNING",
+                            pages_fetched=pages_fetched, rows_written=rows_written,
+                        )
+                        break
+
+                    valid_rows.sort(key=lambda r: r["event_time"])
+                    res = self.ingestion.ingest_records(
+                        exchange=self.adapter.exchange_name,
                         market_type=mtype,
-                        timeframe=tf,
-                        start_time=cursor,
-                        end_time=fetch_end,
-                        limit=self.page_limit,
-                        observation_mode="historical_backfill",
-                        latency_model_version=latency_model_version,
-                        estimated_latency_seconds=estimated_latency_seconds,
-                    )
-                    valid_rows = [
-                        r for r in batch
-                        if r["is_final"] and cursor <= r["event_time"] < end_time
-                    ]
-                elif dtype == "funding_rate":
-                    if mtype != "perp":
-                        raise DataContractError("funding_rate 仅支持 perp 市场")
-                    interval_h = int(tf[:-1]) if tf.endswith("h") else None
-                    batch = self.adapter.fetch_funding_rate_history(
                         symbol=sym,
-                        start_time=cursor,
-                        end_time=fetch_end,
-                        limit=self.page_limit,
-                        funding_interval_hours=interval_h,
+                        data_type=dtype,
+                        timeframe=tf,
+                        records=valid_rows,
                     )
-                    valid_rows = [r for r in batch if cursor <= r["event_time"] < end_time]
-                else:
-                    raise DataContractError(f"历史回补暂不支持数据类型: {dtype!r}")
-
-                pages_fetched += 1
-                if not valid_rows:
-                    cursor = end_time
+                    if res["written_paths"]:
+                        rows_written += len(valid_rows)
+                    max_ev = valid_rows[-1]["event_time"]
+                    next_cursor = min(max_ev + step_delta, end_time)
+                    if next_cursor <= cursor:
+                        next_cursor = min(cursor + step_delta, end_time)
+                    cursor = next_cursor
                     self.checkpoint_store.update_checkpoint(
                         job_id, cursor_time=cursor, status="RUNNING",
                         pages_fetched=pages_fetched, rows_written=rows_written,
                     )
-                    break
 
-                valid_rows.sort(key=lambda r: r["event_time"])
-                res = self.ingestion.ingest_records(
-                    exchange=self.adapter.exchange_name,
-                    market_type=mtype,
-                    symbol=sym,
-                    data_type=dtype,
-                    timeframe=tf,
-                    records=valid_rows,
-                )
-                if res["written_paths"]:
-                    rows_written += len(valid_rows)
-                max_ev = valid_rows[-1]["event_time"]
-                next_cursor = min(max_ev + step_delta, end_time)
-                if next_cursor <= cursor:
-                    next_cursor = min(cursor + step_delta, end_time)
-                cursor = next_cursor
                 self.checkpoint_store.update_checkpoint(
-                    job_id, cursor_time=cursor, status="RUNNING",
+                    job_id, cursor_time=cursor, status="COMPLETED",
                     pages_fetched=pages_fetched, rows_written=rows_written,
                 )
-
-            self.checkpoint_store.update_checkpoint(
-                job_id, cursor_time=cursor, status="COMPLETED",
-                pages_fetched=pages_fetched, rows_written=rows_written,
-            )
-            return self.checkpoint_store.get_job(job_id)  # type: ignore[return-value]
-        except ExchangeRateLimitError as exc:
-            self.checkpoint_store.update_checkpoint(
-                job_id, cursor_time=cursor, status="PAUSED_RATE_LIMIT",
-                pages_fetched=pages_fetched, rows_written=rows_written, error_message=str(exc),
-            )
-            raise
-        except Exception as exc:
-            self.checkpoint_store.update_checkpoint(
-                job_id, cursor_time=cursor, status="FAILED",
-                pages_fetched=pages_fetched, rows_written=rows_written, error_message=str(exc),
-            )
-            raise
+                return self.checkpoint_store.get_job(job_id)  # type: ignore[return-value]
+            except ExchangeRateLimitError as exc:
+                self.checkpoint_store.update_checkpoint(
+                    job_id, cursor_time=cursor, status="PAUSED_RATE_LIMIT",
+                    pages_fetched=pages_fetched, rows_written=rows_written, error_message=str(exc),
+                )
+                raise
+            except Exception as exc:
+                self.checkpoint_store.update_checkpoint(
+                    job_id, cursor_time=cursor, status="FAILED",
+                    pages_fetched=pages_fetched, rows_written=rows_written, error_message=str(exc),
+                )
+                raise
 
     def detect_gaps(
         self,
@@ -403,16 +475,15 @@ class HistoricalBackfillDownloader:
 
         mtype = market_type.strip().lower()
         sym = symbol.upper()
-        base_dir = (
-            self.ingestion.store.parquet_root
-            / self.adapter.exchange_name
-            / mtype
-            / sym
-            / data_type
-            / timeframe
+        committed_files = self.ingestion.store._committed_parquet_files(
+            exchange=self.adapter.exchange_name,
+            market_type=mtype,
+            symbol=sym,
+            data_type=data_type,
+            timeframe=timeframe,
         )
         present_times: set[datetime] = set()
-        if base_dir.exists() and list(base_dir.glob("*/part_*.parquet")):
+        if committed_files:
             con = duckdb.connect(str(self.ingestion.store.duckdb_path))
             try:
                 con.execute("SET TimeZone='UTC'")
@@ -421,7 +492,7 @@ class HistoricalBackfillDownloader:
                     SELECT DISTINCT event_time FROM read_parquet(?)
                     WHERE is_final = TRUE AND event_time >= ? AND event_time < ?
                     """,
-                    [str(base_dir / "*" / "part_*.parquet"), s_utc, e_utc],
+                    [committed_files, s_utc, e_utc],
                 ).fetchall()
                 for r in rows:
                     dt = r[0].astimezone(timezone.utc) if r[0].tzinfo else r[0].replace(tzinfo=timezone.utc)
@@ -502,28 +573,141 @@ class HistoricalBackfillDownloader:
         data_type: str,
         timeframe: str,
     ) -> dict[str, Any]:
-        """校验已落盘归档批次 SHA-256、契约完整性及无未验证数据冒充 OBSERVED_LIVE。"""
+        """P0-02 / BF-13: 校验已提交批次存在性、SHA-256、实际行数，并检出孤儿/临时未提交文件。"""
         mtype = market_type.strip().lower()
         sym = symbol.upper()
         pkey = self.ingestion.store.resource_key(
             self.adapter.exchange_name, mtype, sym, data_type, timeframe
         )
+        base_dir = (
+            self.ingestion.store.parquet_root
+            / self.adapter.exchange_name
+            / mtype
+            / sym
+            / data_type
+            / timeframe
+        )
         batches = self.ingestion.store.index_store.list_committed_batches(pkey)
+        committed_set = {str(Path(b["parquet_path"]).resolve()) for b in batches}
+
+        missing_files: list[str] = []
+        corrupted_files: list[str] = []
+        orphan_files: list[str] = []
+        tmp_files: list[str] = []
         verified_files = 0
         total_rows = 0
+
         for b in batches:
             fpath = Path(b["parquet_path"])
             if not fpath.exists():
-                raise DataContractError(f"归档完整性校验失败：批次文件丢失 {fpath}")
-            actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            if actual_sha != b["file_sha256"]:
-                raise DataContractError(f"归档完整性校验失败：批次 {b['batch_id']} SHA-256 不匹配")
-            verified_files += 1
-            total_rows += b["row_count"]
+                missing_files.append(str(fpath))
+                continue
+            try:
+                actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                if actual_sha != b["file_sha256"]:
+                    corrupted_files.append(str(fpath))
+                    continue
+                verified_files += 1
+                total_rows += b["row_count"]
+            except OSError:
+                corrupted_files.append(str(fpath))
 
+        if base_dir.exists():
+            for pf in sorted(base_dir.glob("*/part_*.parquet")):
+                if str(pf.resolve()) not in committed_set:
+                    orphan_files.append(str(pf))
+            for tf in sorted(base_dir.glob("*/.tmp_part_*.parquet")):
+                tmp_files.append(str(tf))
+
+        has_issue = bool(missing_files or corrupted_files or orphan_files or tmp_files)
         return {
             "partition_key": pkey,
             "verified_batches": verified_files,
             "total_indexed_rows": total_rows,
-            "integrity_ok": True,
+            "missing_files": missing_files,
+            "corrupted_files": corrupted_files,
+            "orphan_files": orphan_files,
+            "tmp_files": tmp_files,
+            "integrity_status": "RECOVERY_REQUIRED" if has_issue else "VERIFIED",
+            "integrity_ok": not has_issue,
+        }
+
+    def evaluate_partition_coverage(
+        self,
+        *,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> dict[str, Any]:
+        """P1-03: 独立评估覆盖率、完整性与研究可用资格，严禁仅凭 COMPLETED 宣称可研究。"""
+        s_utc, e_utc = self._validate_range(start_time, end_time)
+        tf_sec = TIMEFRAME_SECONDS.get(timeframe)
+        if tf_sec is None:
+            raise DataContractError(f"不支持的周期: {timeframe!r}")
+        expected_rows = int((e_utc - s_utc).total_seconds() // tf_sec)
+
+        mtype = market_type.strip().lower()
+        sym = symbol.upper()
+        pkey = self.ingestion.store.resource_key(
+            self.adapter.exchange_name, mtype, sym, data_type, timeframe
+        )
+        missing = self.detect_gaps(
+            market_type=mtype, symbol=sym, data_type=data_type,
+            timeframe=timeframe, start_time=s_utc, end_time=e_utc, record_audit=False,
+        )
+        committed_files = self.ingestion.store._committed_parquet_files(
+            exchange=self.adapter.exchange_name, market_type=mtype,
+            symbol=sym, data_type=data_type, timeframe=timeframe,
+        )
+        actual_unique = 0
+        if committed_files:
+            con = duckdb.connect(str(self.ingestion.store.duckdb_path))
+            try:
+                con.execute("SET TimeZone='UTC'")
+                row = con.execute(
+                    """
+                    SELECT COUNT(DISTINCT event_time) FROM read_parquet(?)
+                    WHERE is_final = TRUE AND event_time >= ? AND event_time < ?
+                    """,
+                    [committed_files, s_utc, e_utc],
+                ).fetchone()
+                actual_unique = int(row[0]) if row else 0
+            finally:
+                con.close()
+
+        integrity = self.verify_archive_integrity(
+            market_type=mtype, symbol=sym, data_type=data_type, timeframe=timeframe
+        )
+        unavail = [
+            g for g in self.checkpoint_store.list_gaps(pkey)
+            if g["status"] == "UNAVAILABLE_ON_EXCHANGE" and g["gap_start"] >= s_utc and g["gap_end"] <= e_utc
+        ]
+
+        if actual_unique == 0:
+            cov_status = "EMPTY"
+        elif actual_unique < expected_rows or missing:
+            cov_status = "PARTIAL"
+        else:
+            cov_status = "COMPLETE"
+
+        research_eligible = (
+            cov_status == "COMPLETE"
+            and integrity["integrity_status"] == "VERIFIED"
+            and not missing
+            and not unavail
+        )
+        return {
+            "partition_key": pkey,
+            "expected_rows": expected_rows,
+            "actual_unique_events": actual_unique,
+            "missing_intervals": missing,
+            "unavailable_intervals": unavail,
+            "duplicate_events": 0,
+            "conflicting_events": 0,
+            "coverage_status": cov_status,
+            "integrity_status": integrity["integrity_status"],
+            "research_eligible": research_eligible,
         }

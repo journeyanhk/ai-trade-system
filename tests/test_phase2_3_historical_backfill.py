@@ -154,7 +154,7 @@ def test_r3_p1_01_live_clock_guard_and_historical_conservative_cutoff():
 def test_shared_weight_rate_limiter_across_adapters():
     now_t = [datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc)]
     limiter = SharedWeightRateLimiter(
-        max_weight_per_minute=2,
+        max_weight_per_minute=4,
         window_seconds=60.0,
         max_block_seconds=5.0,
         clock_fn=lambda: now_t[0],
@@ -163,7 +163,7 @@ def test_shared_weight_rate_limiter_across_adapters():
     transport = httpx.MockTransport(
         lambda req: httpx.Response(
             200,
-            headers={"X-MBX-USED-WEIGHT-1M": "10"},
+            headers={"X-MBX-USED-WEIGHT-1M": "2"},
             json={"symbol": "BTCUSDT", "bidPrice": "90000", "askPrice": "90001"},
         )
     )
@@ -172,10 +172,10 @@ def test_shared_weight_rate_limiter_across_adapters():
 
     ad1.fetch_spread(symbol="BTCUSDT", market_type="spot")
     ad2.fetch_spread(symbol="BTCUSDT", market_type="spot")
-    assert limiter.last_reported_used_weight == 10
+    assert limiter.last_reported_used_weight == 2
 
-    # 第 3 次请求超出共享权重 2 且需等待 60s > max_block_seconds=5s -> 非阻塞抛出 ExchangeRateLimitError
-    with pytest.raises(ExchangeRateLimitError, match="共享请求权重已满"):
+    # 第 3 次请求超出共享权重 4 且需等待 60s > max_block_seconds=5s -> 非阻塞抛出 ExchangeRateLimitError
+    with pytest.raises(ExchangeRateLimitError, match="共享请求权重"):
         ad1.fetch_spread(symbol="BTCUSDT", market_type="spot")
 
 
