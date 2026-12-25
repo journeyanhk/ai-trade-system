@@ -54,6 +54,7 @@ class FundingCostEligibility(str, Enum):
 
 INVALID_DATA_QUALITIES = frozenset({"CORRUPT", "INCOMPLETE", "FAILED", "INVALID", "BAD"})
 VALID_POSITION_SIDES = frozenset({"LONG", "SHORT", "FLAT"})
+DEFAULT_MAX_PRICE_AGE_SECONDS = 300.0
 
 
 def _require_strict_positive_int(val: Any, field_name: str) -> int:
@@ -218,12 +219,17 @@ class FundingSettlementEventFactory:
             settlement_time=settle_time,
             economic_event_kind=rate_kind,
         )
-        ver_str = str(record.get("data_version") or "v1").strip().lower()
+        ver_str = str(record.get("data_version") or "").strip().lower()
         if funding_revision_num is None:
-            if ver_str.startswith("v") and ver_str[1:].isdigit():
-                funding_revision_num = int(ver_str[1:])
-            else:
-                funding_revision_num = 1
+            if not ver_str or not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
+                raise DataContractError(
+                    f"FINAL-P0-03: 非法或缺失 data_version={record.get('data_version')!r}，禁止回退为 v1"
+                )
+            funding_revision_num = int(ver_str[1:])
+        else:
+            _require_strict_positive_int(funding_revision_num, "funding_revision_num")
+            if not ver_str:
+                ver_str = f"v{funding_revision_num}"
 
         ref_px = (
             to_decimal(settlement_reference_price, field_name="settlement_reference_price")
@@ -277,7 +283,7 @@ class FundingCashflowCalculator:
         position: FundingPositionSnapshot,
         accounting_recorded_time: datetime | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
-        max_price_age_seconds: float | None = None,
+        max_price_age_seconds: float | None = DEFAULT_MAX_PRICE_AGE_SECONDS,
     ) -> FundingCostResult:
         mode = str(calculation_mode).strip().upper()
         if mode not in VALID_CALCULATION_MODES:
@@ -357,7 +363,7 @@ class FundingCashflowCalculator:
             return _reject(FundingCostEligibility.UNTRUSTED_REFERENCE_PRICE_SOURCE)
         if event.settlement_price_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_REFERENCE_PRICE)
-        if max_price_age_seconds is not None:
+        if position.signed_quantity != Decimal("0") and max_price_age_seconds is not None:
             age_sec = (event.settlement_time - event.settlement_price_time).total_seconds()
             if age_sec > max_price_age_seconds:
                 return _reject(FundingCostEligibility.STALE_REFERENCE_PRICE)
@@ -396,14 +402,16 @@ class FundingCashflowCalculator:
         accounting_recorded_time: datetime | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
         context_id: str = "default",
+        max_price_age_seconds: float | None = DEFAULT_MAX_PRICE_AGE_SECONDS,
     ) -> tuple[FundingCostResult, Decimal]:
-        """P0-04 / R2-P0-03: 按 (calculation_mode, context_id, event_id) 隔离并保护数值型修订顺序。"""
+        """P0-04 / R2-P0-03 / FINAL-P0-03: 按 (mode, context, event_id) 隔离，支持跨物理分区证明升级幂等去重。"""
         mode = str(calculation_mode).strip().upper()
         res = self.calculate_single(
             event=event,
             position=position,
             accounting_recorded_time=accounting_recorded_time,
             calculation_mode=mode,
+            max_price_age_seconds=max_price_age_seconds,
         )
         if res.calculation_status != FundingCostEligibility.COMPUTABLE or res.funding_cashflow is None:
             return res, Decimal("0")
@@ -418,13 +426,13 @@ class FundingCashflowCalculator:
             # 反序重放旧修订 -> 不得回退权威费用，返回当前权威结果及 delta=0
             return prev, Decimal("0")
         if res.funding_revision_num == prev.funding_revision_num:
-            same_content = (
-                prev.funding_revision_id == res.funding_revision_id
-                and prev.funding_rate == res.funding_rate
+            # FINAL-P0-03-B: 经济内容相同（含跨物理分区 unknown:v1 -> 8h:v1 证明升级）不得误报冲突或重复扣费
+            same_economic_content = (
+                prev.funding_rate == res.funding_rate
                 and prev.settlement_reference_price == res.settlement_reference_price
                 and prev.signed_quantity == res.signed_quantity
             )
-            if same_content:
+            if same_economic_content:
                 return prev, Decimal("0")
             raise DataConflictError(
                 f"P0-04: 相同资金费用事件 ({event.funding_event_identity}) 同修订 v{res.funding_revision_num} 经济内容冲突"
@@ -460,6 +468,7 @@ class FundingCashflowCalculator:
         opening_flat_proof: OpeningFlatProof | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
         context_id: str = "default",
+        max_price_age_seconds: float | None = DEFAULT_MAX_PRICE_AGE_SECONDS,
     ) -> list[tuple[FundingCostResult, Decimal]]:
         """按 (settlement_time, funding_event_identity, funding_revision_num) 确定性排序，隔离标的并拒绝同刻冲突快照。"""
         mode = str(calculation_mode).strip().upper()
@@ -542,13 +551,15 @@ class FundingCashflowCalculator:
                         raise DataConflictError(
                             f"R3-P0-03: 同一结算事件 {ev.funding_event_identity} 在 {latest_ts.isoformat()} 存在冲突的同刻持仓快照"
                         )
-                pos = same_ts[-1]
+                # FINAL-P0-03-G: 同刻等价快照按 position_snapshot_identity 确定性排序，消除输入顺序依赖
+                pos = sorted(same_ts, key=lambda p: p.position_snapshot_identity)[-1]
             out.append(
                 self.apply_or_adjust(
                     event=ev,
                     position=pos,
                     calculation_mode=mode,
                     context_id=context_id,
+                    max_price_age_seconds=max_price_age_seconds,
                 )
             )
         return out
