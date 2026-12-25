@@ -181,32 +181,78 @@ class DerivedBarStore:
         )
 
     @staticmethod
+    def _validate_source_component_state(
+        *,
+        source_component_state: dict[str, dict[str, Any]] | None,
+        lineage_dict: dict[str, Any],
+        source_digest: str,
+    ) -> None:
+        """FINAL-GATE-01-A: 发布前严格校验来源组件状态完整性、修订/哈希一致性及摘要匹配。"""
+        if not source_component_state or not isinstance(source_component_state, dict):
+            raise DataContractError("FINAL-GATE-01-A: source_component_state 缺失或为空，拒绝正式发布")
+        expected_count = int(lineage_dict.get("expected_component_count", 0))
+        event_count = int(lineage_dict.get("source_event_count", 0))
+        if len(source_component_state) != event_count or len(source_component_state) != expected_count:
+            raise DataContractError(
+                f"FINAL-GATE-01-A: source_component_state 槽位数 ({len(source_component_state)}) "
+                f"与血缘计数 ({event_count}/{expected_count}) 不一致"
+            )
+        ordered_keys = sorted(source_component_state)
+        state_revs = [str(source_component_state[k]["revision_id"]) for k in ordered_keys]
+        state_hashes = [str(source_component_state[k]["content_hash"]) for k in ordered_keys]
+        lin_revs = [str(r) for r in lineage_dict.get("source_revision_ids", ())]
+        lin_hashes = [str(h) for h in lineage_dict.get("source_content_hashes", ())]
+        if state_revs != lin_revs:
+            raise DataContractError("FINAL-GATE-01-A: source_component_state revision_id 列表与血缘不一致")
+        if state_hashes != lin_hashes:
+            raise DataContractError("FINAL-GATE-01-A: source_component_state content_hash 列表与血缘不一致")
+        digest_payload = json.dumps(
+            {
+                "src_tf": lineage_dict["source_timeframe"],
+                "tgt_tf": lineage_dict["target_timeframe"],
+                "alg": lineage_dict["aggregation_algorithm_version"],
+                "hashes": state_hashes,
+                "revs": state_revs,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        expected_digest = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
+        if source_digest != expected_digest or lineage_dict.get("source_digest") != expected_digest:
+            raise DataContractError("FINAL-GATE-01-A: source_digest 与实际参与组件证据不一致")
+
+    @staticmethod
     def _assert_not_regressing_source_state(
         candidate_state: dict[str, dict[str, Any]] | None,
         authoritative_state: dict[str, dict[str, Any]] | None,
         availability_basis: str,
     ) -> None:
-        """R2-P0-02: 逐个组成事件比对顺序证据，禁止反序物化回退当前权威来源状态。"""
-        if not candidate_state or not authoritative_state:
-            return
+        """R2-P0-02 / FINAL-GATE-01-B: 逐组件严格比对顺序证据；缺证据保守拒绝；同版本异值无论早晚均拒绝。"""
+        if not candidate_state:
+            raise DataContractError("FINAL-GATE-01-B: 候选来源顺序证据缺失，拒绝正式发布")
+        if not authoritative_state:
+            raise DataConflictError(
+                "MIGRATION_REQUIRED: 已有正式版本缺少可信 source_state_json 顺序证据，保守拒绝未经证明的新增修订"
+            )
+        if set(candidate_state.keys()) != set(authoritative_state.keys()):
+            raise DataConflictError(
+                f"FINAL-GATE-01-B: 候选与权威来源时间槽集合不一致 ({sorted(candidate_state)} vs {sorted(authoritative_state)})"
+            )
         for slot_key, auth in authoritative_state.items():
-            cand = candidate_state.get(slot_key)
-            if cand is None:
-                continue
+            cand = candidate_state[slot_key]
             c_vnum = int(cand.get("data_version_num", 0))
             a_vnum = int(auth.get("data_version_num", 0))
             if c_vnum < a_vnum:
                 raise DataConflictError(
                     f"R2-P0-02: 拒绝反序物化回退来源状态 (slot={slot_key}, cand=v{c_vnum} < auth=v{a_vnum})"
                 )
-            if c_vnum == a_vnum and cand.get("content_hash") != auth.get("content_hash"):
-                t_field = "source_publish_time" if availability_basis == AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value else "received_time"
-                c_ts = _parse_utc(cand.get(t_field))
-                a_ts = _parse_utc(auth.get(t_field))
-                if c_ts is not None and a_ts is not None and c_ts < a_ts:
-                    raise DataConflictError(
-                        f"R2-P0-02: 拒绝反序物化回退来源时间 (slot={slot_key}, cand={c_ts.isoformat()} < auth={a_ts.isoformat()})"
-                    )
+            if c_vnum == a_vnum and (
+                cand.get("content_hash") != auth.get("content_hash")
+                or cand.get("revision_id") != auth.get("revision_id")
+            ):
+                raise DataConflictError(
+                    f"FINAL-GATE-01-B: 相同来源事件与版本号 (slot={slot_key}, v{c_vnum}) 内容或 revision_id 冲突"
+                )
 
     def publish_revision(
         self,
@@ -223,34 +269,19 @@ class DerivedBarStore:
         clock_fn: Callable[[], datetime] | None = None,
         source_component_state: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
-        """原子发布派生修订与血缘；返回 (record, lineage_dict, content_changed, lineage_changed)。"""
+        """原子发布派生修订与血缘；published_at 为文件锁 + SQLite BEGIN IMMEDIATE 取得后的事务内最终发布准备时刻。"""
+        # FINAL-GATE-01-A: 在任何数据库操作前严格校验组件状态证据与血缘摘要一致
+        self._validate_source_component_state(
+            source_component_state=source_component_state,
+            lineage_dict=lineage_dict,
+            source_digest=source_digest,
+        )
         t_open_iso = _utc_iso(target_open)
         t_close_iso = _utc_iso(target_close)
-        source_state_json = (
-            json.dumps(source_component_state, sort_keys=True, separators=(",", ":"))
-            if source_component_state is not None
-            else None
-        )
+        source_state_json = json.dumps(source_component_state, sort_keys=True, separators=(",", ":"))
+        basis = str(record["availability_basis"])
 
         with self._publish_lock():
-            # R2-P0-01: 在获取发布锁之后读取最终发布时间，禁止锁等待期间倒填可用时间
-            published_at = clock_fn().astimezone(timezone.utc) if clock_fn is not None else materialized_at.astimezone(timezone.utc)
-            published_at = max(published_at, materialized_at.astimezone(timezone.utc))
-            basis = str(record["availability_basis"])
-
-            # 若为 OBSERVED_LIVE，确保目标 available_time/received_time 不早于锁后实际发布时间
-            working_record = copy.deepcopy(record)
-            working_lin_avail = lineage_available_time.astimezone(timezone.utc)
-            if basis == AvailabilityBasis.OBSERVED_LIVE.value:
-                eff_avail = max(working_record["available_time"].astimezone(timezone.utc), published_at)
-                eff_rx = max(working_record["received_time"].astimezone(timezone.utc), eff_avail, published_at)
-                working_record["available_time"] = eff_avail
-                working_record["received_time"] = eff_rx
-                working_lin_avail = max(working_lin_avail, eff_avail, eff_rx)
-            mat_iso = _utc_iso(published_at)
-            lin_avail_iso = _utc_iso(working_lin_avail)
-            now_iso = _utc_iso(published_at)
-
             con = self._connect()
             try:
                 con.execute("BEGIN IMMEDIATE")
@@ -277,7 +308,7 @@ class DerivedBarStore:
                     lin_out["aggregation_time"] = _parse_utc(lin_out["aggregation_time"])
                     return rec_out, copy.deepcopy(lin_out), False, False
 
-                # 2) 读取当前最高业务版本及权威来源状态
+                # 2) 读取当前最高业务版本及权威来源状态（旧库缺失 source_state_json 保守拒绝）
                 latest_row = con.execute(
                     """
                     SELECT data_version_num, business_hash, record_json, source_state_json
@@ -290,7 +321,6 @@ class DerivedBarStore:
 
                 if latest_row is not None:
                     latest_state = json.loads(latest_row[3]) if latest_row[3] else None
-                    # 若仅血缘变化，也需对照最新血缘的 source_state_json 防止回退
                     latest_lin_state_row = con.execute(
                         """
                         SELECT source_state_json FROM derived_lineage_events
@@ -305,6 +335,22 @@ class DerivedBarStore:
                         else latest_state
                     )
                     self._assert_not_regressing_source_state(source_component_state, auth_state, basis)
+
+                # FINAL-GATE-02: 仅在文件锁 + BEGIN IMMEDIATE + 冲突预检查全部完成后，读取最终事务内发布准备时刻
+                published_at = clock_fn().astimezone(timezone.utc) if clock_fn is not None else materialized_at.astimezone(timezone.utc)
+                published_at = max(published_at, materialized_at.astimezone(timezone.utc))
+
+                working_record = copy.deepcopy(record)
+                working_lin_avail = lineage_available_time.astimezone(timezone.utc)
+                if basis == AvailabilityBasis.OBSERVED_LIVE.value:
+                    eff_avail = max(working_record["available_time"].astimezone(timezone.utc), published_at)
+                    eff_rx = max(working_record["received_time"].astimezone(timezone.utc), eff_avail, published_at)
+                    working_record["available_time"] = eff_avail
+                    working_record["received_time"] = eff_rx
+                    working_lin_avail = max(working_lin_avail, eff_avail, eff_rx)
+                mat_iso = _utc_iso(published_at)
+                lin_avail_iso = _utc_iso(working_lin_avail)
+                now_iso = _utc_iso(published_at)
 
                 if latest_row is not None and latest_row[1] == business_hash:
                     # P1-02 / MTF-R1-16 / MTF-R2-07: 业务内容未变但血缘发生变化 -> 保持原业务版本号，仅追加独立血缘事件
