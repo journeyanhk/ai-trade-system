@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-final-closure] - 2026-12-25 (PHASE 2.5 第四次独立增量审查 FINAL CLOSURE PATCH)
+- `FINAL-P0-01`：`_fetch_reference_klines()` 默认执行 `_get_valid_clock_state(market_type="perp")` 并使用真实 `self.close_safety_window_seconds`。
+- `FINAL-P0-02`：`MarketIngestionService` 写入 `CONFIRMED` Funding 前强制校验 `funding_schedule_proofs` 权威表及未来证明拒绝。
+- `FINAL-P0-03`：工厂拒绝非法/缺失 `data_version`；费用默认强制 `DEFAULT_MAX_PRICE_AGE_SECONDS=300.0`；`unknown:v1 -> 8h:v1` 同经济内容幂等去重；同刻等价持仓按 `position_snapshot_identity` 确定性排序。
+- `FINAL-P0-04`：未完成参考 K 线暂停 `PARTIAL_PENDING_FINAL`；全部区间外短页拒绝 `COMPLETED`；`update_checkpoint()` 新增 `mark_job_committed_unknown` 持久化 SQL `NULL`（两页崩溃重开后保持 `"UNKNOWN"`）；`resume_job()` 校验任务语义本身。
+- `FINAL-P1-01/02`：`DerivativesBackfillService` 自动绑定共享限频器；`MIGRATION_REQUIRED` 前置到精确重放之前；OI 按 `(event_time, data_version_num, received_time)` 排序防晚到旧 `v2` 覆盖 `v10`；全量 **`225 passed, 0 failed, 0 skipped`（`TOTAL 5986 612 90%`）**。
+
 ## [0.2.5-patch3] - 2026-12-25 (PHASE 2.5 第三次独立增量审查生产贯通整改)
 - `R3-P0-01`：`PartitionIndexStore` 新增不可变 `funding_schedule_proofs` 表及 `persist_to_index_store()` / `from_index_store()`；`interval_evidence_id` 哈希绑定 `exchange` + `symbol` + `verified_at`（24 位），重开 Store 可反查。
 - `R3-P0-02`：`MarketIngestionService` 生产接入 `is_legacy_funding_signature()`，遇到旧版 3 字段 Funding 签名抛出 `MIGRATION_REQUIRED` 保守拒绝；`funding_revision_num` 严格正整数校验。

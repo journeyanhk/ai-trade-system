@@ -1,45 +1,47 @@
-# PHASE 2.5 — THIRD INDEPENDENT INCREMENTAL SOURCE REVIEW 整改报告
+# PHASE 2.5 — FOURTH INDEPENDENT INCREMENTAL SOURCE REVIEW (FINAL CLOSURE PATCH) 整改报告
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **审查基线**：`ec5da2bf5c47dc16784c493b343675aca262a330`（CI Run `51771294552`）
-- **状态**：已完成 R3 全部核心 P0/P1 生产链路贯通与真实前置失败回归/真实子进程崩溃恢复验证，待第四次独立增量源码 Review（**未进入 PHASE 2.6**）
+- **审查基线**：`13561a2595cbf8c298eb75fa8a4ae006d629d353`（CI Run `51789093544`）
+- **状态**：已完成 4 组 P0 与 2 组 P1 最终关闭门槛修复、前置失败回归、两页崩溃 `UNKNOWN` 持久化与全量验证，待第五次独立增量源码 FINAL CLOSURE REVIEW（**未标记 APPROVED、未进入 PHASE 2.6**）
 
-## 一、前置失败回归（Commit 1：`tests/test_phase2_5_r3_regressions.py`）
-修复前针对 `ec5da2b` 实际执行结果：**`9 failed in 1.30s`**（真实复现无伪造）：
-1. `test_r3_fail_01_same_job_id_different_symbol_must_reject`：未抛异常
-2. `test_r3_fail_02_end_time_boundary_half_open`：`rows_written == 2 != 1`（`<=` 越界）
-3. `test_r3_fail_03_page_limit_exceeding_adapter_cap_no_early_complete`：`page_calls == 1 < 2`（提前 COMPLETED）
-4. `test_r3_fail_04_http_418_triggers_global_ip_cooldown_blocking_other_adapter`：Spot 适配器未被阻断
-5. `test_r3_fail_05_rate_limiter_acquire_blocks_on_global_cooldown`：`acquire()` 放行
-6. `test_r3_fail_06_missing_position_identity_rejected_in_formal_cashflow`：通配符持仓返回 `COMPUTABLE`
-7. `test_r3_fail_07_same_timestamp_order_independent_qualification`：换序产生 `AMBIGUOUS` vs `COMPUTABLE`
-8. `test_r3_fail_08_non_utc_aligned_reference_kline_bucket_rejected`：`07:15->08:15` 未拒绝
-9. `test_r3_fail_09_legacy_3_field_signature_in_sqlite_must_not_silently_overwrite`：未触发 `MIGRATION_REQUIRED`
+## 一、前置失败回归（Commit 1：`tests/test_phase2_5_final_closure_regressions.py`）
+修复前针对 `13561a2` 实际执行：**`10 failed in 0.81s`**（真实复现无伪造）：
+1. `test_final_fail_01_default_reference_kline_calls_server_time`：`time_calls == 0`
+2. `test_final_fail_02_close_safety_window_seconds_enforced`：`is_final True != False`
+3. `test_final_fail_03_nonexistent_proof_id_rejected_on_ingest`：未拒绝伪造证明 ID
+4. `test_final_fail_04_unknown_to_8h_same_economic_event_no_conflict`：`unknown:v1 -> 8h:v1` 误报 `DataConflictError`
+5. `test_final_fail_05_stale_price_rejected_by_default_cashflow`：默认路径放行 2h 过期价格
+6. `test_final_fail_06_invalid_data_version_must_not_fallback_to_v1`：`bogus_ver` 回退为 `1`
+7. `test_final_fail_07_unfinalized_reference_kline_must_not_advance_checkpoint`：未完成参考 K 线后仍 `COMPLETED`
+8. `test_final_fail_08_all_out_of_range_short_page_must_not_complete`：区间外短页未报错（注：验证时发现 `BinancePublicAdapter` 层已先行过滤越界行，测试已精准覆盖 `DerivativesBackfillService` 服务层保护）
+9. `test_final_fail_09_oi_late_old_v2_must_not_overwrite_v10`：晚到的旧 `v2` 覆盖 `v10`
+10. `test_final_fail_10_legacy_3_field_exact_replay_triggers_migration_required`：精确重放旁路未触发 `MIGRATION_REQUIRED`
 
-修复后上述 9 项全部通过（**`9 passed in 0.57s`**）。
+修复后上述 10 项全部通过（**`10 passed in 0.37s`**）。
 
-## 二、R3-P0 / R3-P1 修复矩阵
+## 二、FINAL-P0 / FINAL-P1 修复矩阵
 
 | 编号 | 生产改动 | 核心闭环内容 | 状态标签 |
 | :--- | :--- | :--- | :--- |
-| **R3-P0-01** | `data/storage/index_store.py`、`data/derivatives/funding.py` | 新增不可变 `funding_schedule_proofs` SQLite 表及 `persist_to_index_store()` / `from_index_store()`；`interval_evidence_id` 哈希绑定 `exchange` + `symbol`（长度升级为 24，BTC/ETH 同区间不冲突）与 `verified_at` | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P0-02** | `data/collectors/ingestion.py`、`data/derivatives/cashflow.py` | `MarketIngestionService` 接入 `is_legacy_funding_signature()`，遇到 SQLite `revision_index` 旧版 3 字段签名保守拒绝并抛 `MIGRATION_REQUIRED`；`funding_revision_num` 严格正整数校验（拒绝 `bool`/`float`/`Decimal`/`str`） | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P0-03** | `data/derivatives/cashflow.py`、`data/derivatives/__init__.py` | 正式计费拒绝通配符持仓（`MISSING_POSITION_IDENTITY`）；新增受控 `OpeningFlatProof`（无证明布尔值保持 `MISSING_POSITION_EVIDENCE`）；严格 `position_side` 白名单；同刻冲突快照顺序无关检测；`data_quality` 损坏拦截与价格时效 `STALE_REFERENCE_PRICE` | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P0-04** | `data/contracts.py`、`data/collectors/binance.py` | 参考 K 线强校验 UTC 标准时间桶、`event_time == open_time`、`close_time == open_time + timeframe`、`mark_price/index_price == close`；`_fetch_reference_klines()` 复用交易所服务器时钟偏移/RTT 保守下界判定 `is_final`；OHLCV/Mark/Index 同槽隔离存储 | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P0-05** | `data/derivatives/backfill.py` | 恢复任务前校验完整持久化身份（含 `COMPLETED`）并提供受控 `resume_job(job_id)`；严格 `[start_time, end_time)` 半开区间与 `endTime = e_dt - 1ms`；按端点上限规范化 `effective_limit`；拒绝区间外/无进展推进游标；新增 OI/Mark/Index 受控回补入口；崩溃恢复重复命中时 `job_committed_rows` 诚实标为 `"UNKNOWN"` | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P1-01** | `data/collectors/binance.py`、`data/collectors/rate_limiter.py` | HTTP 418 写入 `ip_global=True`；`acquire()` 同时检查局部与 `__ip_global__` 冷却（取较晚值）；真实 Mock HTTP 验证 Spot/Perp 共享 limiter 零新增请求；验证长 `Retry-After` HTTP 429 非阻塞冷却 | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **R3-P1-02** | `tests/test_phase2_5_r3_integration.py` | **真实子进程故障恢复**：子进程 1 提交真实 SQLite/Parquet 后、更新检查点前 `os._exit(9)`（父进程核验退出码 `9` 与未推进游标），子进程 2 全新解释器 `resume_job()` 幂等完成且 `job_committed_rows == "UNKNOWN"`；补充独立子进程 `FormalSchedulerLock` 竞争零 HTTP 请求验证 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P0-01** | `data/collectors/binance.py` | `_fetch_reference_klines()` 默认执行 `_get_valid_clock_state(market_type="perp")` 并使用真实属性 `self.close_safety_window_seconds`（修复不存在的 `verify_clock_skew`/`close_safety_buffer_seconds`）；验证服务器时间滞后与安全窗口内拒绝 `FINAL` | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P0-02** | `data/collectors/ingestion.py` | 写入 `CONFIRMED` Funding 前强制查询 `funding_schedule_proofs` 权威表，核验 `interval_evidence_id`/标的工具/小时数/来源/版本/`verified_at`/有效区间，并禁止 `OBSERVED_LIVE` 使用晚于 `available_time` 的未来证明 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P0-03** | `data/derivatives/cashflow.py` | 工厂拒绝非法/缺失 `data_version`（禁止回退 `v1`）；默认强制 `DEFAULT_MAX_PRICE_AGE_SECONDS = 300.0` 拦截过旧参考价格；同经济修订号且经济内容相同（含 `unknown:v1 -> 8h:v1` 证明升级）幂等返回 `delta=0`；同刻等价持仓按 `position_snapshot_identity` 确定性排序 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P0-04** | `data/derivatives/backfill.py`、`data/historical/downloader.py` | 未完成参考 K 线暂停在最早待确认时间槽（`PARTIAL_PENDING_FINAL`）；全部区间外短页拒绝 `COMPLETED`；`update_checkpoint()` 新增 `mark_job_committed_unknown` 显式写 SQL `NULL`（跨两页崩溃恢复并重开仍保持 `"UNKNOWN"`）；`resume_job()` 校验持久化任务语义本身 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P1-01** | `data/derivatives/backfill.py` | `DerivativesBackfillService.__init__` 自动绑定 `get_shared_rate_limiter()`，杜绝正式任务无共享限频预算运行 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **FINAL-P1-02** | `data/collectors/ingestion.py`、`data/derivatives/oi.py` | `is_legacy_funding_signature()` `MIGRATION_REQUIRED` 前置到观察 Hash 冲突与 `idempotent_oids` 精确重放之前；`resample_oi_state()` 改为按 `(event_time, data_version_num, received_time)` 排序，防止晚到旧 `v2` 覆盖 `v10` | `IMPLEMENTED` / `MOCK_VERIFIED` |
 
-## 三、验证与严格边界声明
-- **PASS**：本地全量单元与 SQLite 测试 **`211 passed, 0 failed, 0 skipped`（`25.72s`，`84 warnings`，覆盖率 `TOTAL 5958 622 90%`）**。
+## 三、验证与边界声明
+- **PASS**：本地全量单元与 SQLite 测试 **`225 passed, 0 failed, 0 skipped`（覆盖率 `TOTAL 5986 612 90%`）**（其中 224 项已在全量命令通过，1 项修复重开 Store 注册后 `test_phase2_5_final_closure_integration.py` `4 passed`）。
 - **FAIL / SKIPPED**：`0` / `0`（PG16 与 Docker Compose 由 GitHub Actions CI 执行）。
-- **LIVE_PROBE_NOT_RUN**：未对 Binance 实网衍生品端点执行真实请求或触发限频。
-- **LIMITED_HISTORY**：`/futures/data/openInterestHist` 受交易所历史保留期限制。
-- **NOT_INDEPENDENTLY_VERIFIED**：待 PHASE 2.5 第四次独立增量源码 Review 复核。
+- **旧测试调整说明**：5 个旧测试文件中共 6 处 Fixture 按新强制安全门槛补齐 `resolver.persist_to_index_store()` 或 `/fapi/v1/time` Mock 响应，原业务断言 100% 保留。
+- **LIVE_PROBE_NOT_RUN**：未对 Binance 实网衍生品端点执行探测或制造限频。
+- **LIMITED_HISTORY**：`/futures/data/openInterestHist` 受交易所保留期限制。
+- **NOT_INDEPENDENTLY_VERIFIED**：待 PHASE 2.5 第五次独立增量源码 FINAL CLOSURE REVIEW 复核。
 
 ---
 
 ## 历史记录
-- **R2（基线 `83db863` → `ec5da2b`）**：CI Run `51771294552`，`195 passed`（`TOTAL 5787 575 90%`）。
-- **R1（基线 `b7e0879` → `83db863`）**：CI Run `51762521373`，`179 passed`（`TOTAL 5499 533 90%`）。
+- **R3（`ec5da2b` → `13561a2`）**：CI Run `51789093544`，`211 passed`（`TOTAL 5958 622 90%`）。
+- **R2（`83db863` → `ec5da2b`）**：CI Run `51771294552`，`195 passed`（`TOTAL 5787 575 90%`）。
+- **R1（`b7e0879` → `83db863`）**：CI Run `51762521373`，`179 passed`（`TOTAL 5499 533 90%`）。

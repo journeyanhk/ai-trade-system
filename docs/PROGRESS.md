@@ -9,6 +9,6 @@
 | **PHASE 2.2**：交易所公开行情适配器 | **APPROVED WITH NON-BLOCKING COMMENTS** (`2d7790c`) | 2026-12-25 | CI Run `51709571812` 全绿，`110 passed`（92%） |
 | **PHASE 2.3**：历史行情下载与增量补齐 | **APPROVED WITH NON-BLOCKING COMMENTS (`2f695ce`)** | 2026-12-25 | CI Run `51736996837` 全绿，`140 passed`（90%） |
 | **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **APPROVED WITH NON-BLOCKING COMMENTS (`336faa5`)** | 2026-12-25 | CI Run `51757251514` 全绿，`167 passed`（90%） |
-| **PHASE 2.5**：永续行情与资金费用基础 | **已完成第三次独立增量审查整改（待第四次独立 Review）** | 2026-12-25 | R3-P0-01~05 / R3-P1-01~02 生产贯通，全量 `211 passed`（90%） |
+| **PHASE 2.5**：永续行情与资金费用基础 | **已完成第四次审查 FINAL CLOSURE PATCH（待第五次独立 Review）** | 2026-12-25 | FINAL-P0-01~04 / FINAL-P1-01~02 闭环，全量 `225 passed`（90%） |
 | **PHASE 2.6–2.7**：数据中心后续子阶段 | 未开始 | — | 等待阶段审批 |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |
