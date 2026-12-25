@@ -31,4 +31,4 @@
 - **永续合约与资金费用契约（PHASE 2.5）**：
   1. **关闭 `R3-P1-02`**：`FundingRateRecord` 缺省 `funding_interval_status` 一律保守标为 `UNKNOWN`，严禁仅根据 `timeframe` 隐式推导 `CONFIRMED`；`CONFIRMED` 必须提供正整数 `funding_interval_hours` 且源自 `EXCHANGE_OFFICIAL_SCHEDULE`；`timeframe` 与 `funding_interval_hours` 冲突立即拒绝。
   2. **业务签名完整性**：`compute_business_signature("funding_rate", ...)` 纳入 `next_funding_time`（UTC ISO）、`funding_interval_hours`、`funding_interval_status`、`timeframe`，防止费率相同但重要经济元数据变更被静默丢弃。
-  3. **Mark/Index/Spread/OI 与现金流**：新增 `MarkPriceSnapshotRecord`、`IndexPriceSnapshotRecord`、`PremiumIndexRecord`、`PriceReferenceBarRecord`、`OpenInterestRecord`；OI 为状态数据严禁求和或未来回填；`FundingCashflowCalculator` 仅允许 `SETTLED` 与 `LINEAR_USDT_PERP` 进行纯 `Decimal` 计算，严格去重并支持修订差额重算。
+  3. **Mark/Index/Spread/OI 与现金流**：正式 `IMPLEMENTED_DATA_TYPES` 与 `ARROW_SCHEMAS` 已接入 `mark_price`、`index_price`、`open_interest`（继承 `BaseMarketRecord` 完整身份与 `snapshot` 周期白名单）；OI 为状态数据严禁求和、混合来源/标的或未来回填；`FundingCashflowCalculator` 拒绝 naive 时间、持仓错配、未来持仓与缺价来源，按数值型 `funding_revision_num` 防旧修订回退并仅允许 `SETTLED` 与 `LINEAR_USDT_PERP` 进行纯 `Decimal` 计算。

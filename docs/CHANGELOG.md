@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-patch1] - 2026-12-25 (PHASE 2.5 首次独立审查整改)
+- `P0-01`：`IMPLEMENTED_DATA_TYPES` 与 `ARROW_SCHEMAS` 正式接入 `mark_price`、`index_price`、`open_interest`；`BinancePublicAdapter` 新增 `fetch_funding_info`、`fetch_premium_index_bundle`、`fetch_open_interest`、`fetch_open_interest_hist`、`fetch_mark_price_klines`、`fetch_index_price_klines` 并完成 Mock HTTP→SQLite/Parquet→PIT 闭环。
+- `P0-02`：彻底移除 `binance.py` 中仅凭调用参数 `funding_interval_hours` 生成 `CONFIRMED` 与 `round()` 推断，接入 `FundingScheduleResolver` 官方证据；严格拒绝 `1d`/`8h`、`1m`/`1h`、`4h`/`8h` 矛盾。
+- `P0-03/04/05`：新增稳定 `compute_funding_economic_event_id`；`FundingCashflowCalculator` 增加整型 `funding_revision_num` 防回退（`v1→v2→v1` 保 `-2.5`，`v10` 优于 `v2`）、拒绝 naive 时间/错配 symbol/未来持仓/缺价来源/非法入账序，缺持仓默认 `MISSING_POSITION_EVIDENCE`。
+- `P1-01/02/03`：OI 重采样拒绝混标/混周期/`UNVERIFIED`；分页器超 `max_pages` 返回 `MAX_PAGES_REACHED` 与 `next_cursor`；新增 `tests/test_phase2_5_review_fixes.py`，4 处依赖隐式 `CONFIRMED` 的旧测试升级为显式证据 Fixture；全量 **`179 passed`（90% 覆盖率）**。
+
 ## [0.2.5-dev] - 2026-12-25 (PHASE 2.5 永续合约行情与资金费用基础)
 - **关闭 `R3-P1-02`**：`FundingRateRecord` 移除 `timeframe` 隐式 `CONFIRMED` 逻辑，缺省保守标为 `UNKNOWN`，强制校验 `timeframe`/`funding_interval_hours`/`funding_interval_status` 一致性。
 - 扩展 `compute_business_signature("funding_rate", ...)` 纳入 `next_funding_time`（UTC ISO）、`funding_interval_hours`、`funding_interval_status`、`timeframe`。
