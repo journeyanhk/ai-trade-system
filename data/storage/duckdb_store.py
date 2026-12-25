@@ -472,21 +472,30 @@ class DuckDBParquetStore:
         partition_key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         with self.index_store.partition_lock(partition_key):
+            prev_state = self.index_store.get_partition_state(partition_key)
             self.index_store.set_partition_state(partition_key, "REBUILDING")
             try:
                 journal_events = self.index_store.read_commit_journal(partition_key)
                 has_disk_files = base_dir.exists() and any(base_dir.glob("*/part_*.parquet"))
 
                 if mode == "normal_recovery":
-                    # R3-P0-01: 先尝试幂等刷新 SQLite journal_outbox，严禁调用 reset_partition_state_for_test 清空完好 SQLite 索引
+                    # R3-P0-01 / FINAL-GATE-01: 先尝试幂等刷新 SQLite journal_outbox，严禁调用 reset_partition_state_for_test 清空完好 SQLite 索引
                     try:
-                        self.index_store.flush_journal_outbox()
+                        flushed = self.index_store.flush_journal_outbox()
+                        if flushed > 0:
+                            journal_events = self.index_store.read_commit_journal(partition_key)
                     except OSError:
                         pass
 
                     has_sqlite_committed = self.index_store.has_committed_batches(partition_key)
-                    if has_sqlite_committed:
-                        # SQLite 权威元数据仍完好：仅校验已提交文件存在/Hash/行数，绝不清空既有索引
+                    # FINAL-GATE-01 Case 1 & 2:
+                    # 仅当 commit_journal 为空且并非从 REBUILDING 中断恢复时，才允许仅基于 SQLite 完好权威清单校验后进入 READY；
+                    # 若存在 commit_journal，必须对 journal 中全部批次执行预校验与幂等重放，严禁仅因 SQLite 已有 Batch A 就误标 READY。
+                    if has_sqlite_committed and not journal_events:
+                        if prev_state == "REBUILDING":
+                            raise DataContractError(
+                                f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILDING) 且缺少 commit_journal，拒绝将部分索引标记为 READY"
+                            )
                         batches = self.index_store.list_committed_batches(partition_key)
                         total_rows = 0
                         for b in batches:
@@ -515,11 +524,58 @@ class DuckDBParquetStore:
                         raise DataContractError(
                             f"RECOVERY_REQUIRED: 分区 {partition_key} 存在历史文件但缺少可信 commit_journal，禁止自动将磁盘文件重注册为 COMMITTED"
                         )
+                    if not journal_events and prev_state == "REBUILDING":
+                        raise DataContractError(
+                            f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILDING) 且缺少可信 commit_journal"
+                        )
+
+                    # FINAL-GATE-01 Case 1: 在写入 SQLite 前预校验全部 journal BATCH_COMMITTED 文件（存在/SHA-256/行数），
+                    # 防止 Batch B 损坏时提前提交 Batch A 后在二次恢复中形成半恢复 READY。
+                    # Case 5: 基于稳定 event_id（缺省则基于 event_type+batch_id）去重，支持 at-least-once 幂等消费。
+                    seen_event_ids: set[str] = set()
+                    dedup_events: list[dict[str, Any]] = []
+                    for ev in journal_events:
+                        eid = ev.get("event_id")
+                        if eid:
+                            if eid in seen_event_ids:
+                                continue
+                            seen_event_ids.add(eid)
+                        dedup_events.append(ev)
+
+                    seen_batches_pre: set[str] = set()
+                    for ev in dedup_events:
+                        if ev["event_type"] != "BATCH_COMMITTED":
+                            continue
+                        bid = ev["payload"]["batch_id"]
+                        if bid in seen_batches_pre:
+                            continue
+                        seen_batches_pre.add(bid)
+                        for fm in ev["payload"]["files_meta"]:
+                            pf = Path(fm["parquet_path"])
+                            if not pf.exists():
+                                raise DataContractError(f"RECOVERY_REQUIRED: 日志指向的已提交文件缺失 {pf}")
+                            actual_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
+                            if actual_sha != fm["file_sha256"]:
+                                raise DataContractError(f"RECOVERY_REQUIRED: 文件 SHA-256 校验失败 {pf}")
+                            actual_rows = pq.read_metadata(pf).num_rows
+                            if actual_rows != int(fm["row_count"]):
+                                raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
+
+                    # 同步预校验 SQLite 中已有 COMMITTED 批次（防止 SQLite 独有批次文件缺失/损坏）
+                    for b in self.index_store.list_committed_batches(partition_key):
+                        pf = Path(b["parquet_path"])
+                        if not pf.exists():
+                            raise DataContractError(f"RECOVERY_REQUIRED: 已提交文件缺失 {pf}")
+                        if hashlib.sha256(pf.read_bytes()).hexdigest() != b["file_sha256"]:
+                            raise DataContractError(f"RECOVERY_REQUIRED: 文件 SHA-256 校验失败 {pf}")
+                        if pq.read_metadata(pf).num_rows != int(b["row_count"]):
+                            raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
+
                     # 仅从可信 commit_journal 幂等重放恢复（不清空已有完好索引）
                     total_batches = 0
                     total_rows = 0
                     seen_batches: set[str] = set()
-                    for ev in journal_events:
+                    for ev in dedup_events:
                         etype = ev["event_type"]
                         payload = ev["payload"]
                         if etype == "BATCH_COMMITTED":
@@ -528,16 +584,6 @@ class DuckDBParquetStore:
                                 continue
                             seen_batches.add(bid)
                             fmeta = payload["files_meta"]
-                            for fm in fmeta:
-                                pf = Path(fm["parquet_path"])
-                                if not pf.exists():
-                                    raise DataContractError(f"RECOVERY_REQUIRED: 日志指向的已提交文件缺失 {pf}")
-                                actual_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
-                                if actual_sha != fm["file_sha256"]:
-                                    raise DataContractError(f"RECOVERY_REQUIRED: 文件 SHA-256 校验失败 {pf}")
-                                actual_rows = pq.read_metadata(pf).num_rows
-                                if actual_rows != int(fm["row_count"]):
-                                    raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
                             self.index_store.begin_logical_batch(
                                 batch_id=bid, logical_key=payload.get("logical_key", ""),
                                 partition_key=partition_key, expected_files=len(fmeta),

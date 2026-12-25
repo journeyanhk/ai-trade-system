@@ -384,8 +384,13 @@ class PartitionIndexStore:
         finally:
             con.close()
 
-    def _append_journal(self, event_type: str, payload: dict[str, Any]) -> None:
+    def _append_journal(self, event_type: str, payload: dict[str, Any], *, event_id: str | None = None) -> None:
+        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        stable_eid = event_id or hashlib.sha256(
+            f"{event_type}|{canonical_payload}".encode("utf-8")
+        ).hexdigest()
         record = {
+            "event_id": stable_eid,
             "event_type": event_type,
             "ts": datetime.now(timezone.utc).isoformat(),
             "payload": payload,
@@ -407,7 +412,11 @@ class PartitionIndexStore:
 
     def _enqueue_outbox(self, con: sqlite3.Connection, event_type: str, partition_key: str, payload: dict[str, Any]) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
-        record = {"event_type": event_type, "ts": now_iso, "payload": payload}
+        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        stable_eid = hashlib.sha256(
+            f"{event_type}|{partition_key}|{canonical_payload}".encode("utf-8")
+        ).hexdigest()
+        record = {"event_id": stable_eid, "event_type": event_type, "ts": now_iso, "payload": payload}
         raw_body = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
         digest = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
         con.execute(
@@ -419,7 +428,7 @@ class PartitionIndexStore:
         )
 
     def flush_journal_outbox(self) -> int:
-        """幂等导出 SQLite 同事务持久化的待导出恢复事件至 commit_journal.jsonl。"""
+        """幂等（at-least-once + 稳定 event_id）导出 SQLite 同事务持久化的待导出恢复事件至 commit_journal.jsonl。"""
         exported = 0
         con = self._connect()
         try:
@@ -430,7 +439,7 @@ class PartitionIndexStore:
             con.close()
         for oid, etype, pjson in rows:
             body = json.loads(pjson)
-            self._append_journal(etype, body["payload"])
+            self._append_journal(etype, body["payload"], event_id=body.get("event_id"))
             con2 = self._connect()
             try:
                 con2.execute("UPDATE journal_outbox SET exported = 1 WHERE outbox_id = ?", [oid])
