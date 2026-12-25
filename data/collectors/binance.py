@@ -169,14 +169,17 @@ class BinancePublicAdapter(ExchangeAdapter):
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
+                req_seq: int | None = None
                 if self._rate_limiter is not None:
                     try:
-                        self._rate_limiter.acquire(weight, scope=scope)
+                        req_seq = self._rate_limiter.acquire(weight, scope=scope)
                     except SharedRateLimitExceededError as exc:
                         raise ExchangeRateLimitError(str(exc)) from exc
                 resp = self._client.get(url, params=params)
                 if self._rate_limiter is not None:
-                    self._rate_limiter.update_from_headers(resp.headers, scope=scope, now=self._clock_fn())
+                    self._rate_limiter.update_from_headers(
+                        resp.headers, scope=scope, request_seq=req_seq, now=self._clock_fn()
+                    )
                 if resp.status_code == 418:
                     cooldown_sec = self._parse_retry_after(
                         resp.headers.get("Retry-After"), self.default_418_cooldown_seconds
