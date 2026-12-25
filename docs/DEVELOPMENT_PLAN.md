@@ -8,7 +8,7 @@
      - **`TD-P2-03`（当前阶段要求已关闭，保留延期）**：增量指纹索引状态机、同分区并发协调、三阶段批次原子发布、中断恢复及 `CLOSE-01` 连续恢复保护已关闭；剩余延期：正式全量归档前执行 `100k`/`1M` 压测（统计 Outbox/WAL/Journal/Parquet/RSS）。
      - **`TD-P2-04`（当前阶段要求已关闭，保留延期）**：四重身份分离、所有有效观察身份持久化及底层跨版本冲突拦截已关闭；剩余延期：实时与回补并发写入时通过 `job_id` 与正式批次建立精确任务归属（缺基线任务继续返回 `"UNKNOWN"`）。
      - **`R3-P1-01`**：正式 `live` 入口禁止关闭时钟保护，历史下载临近收盘采用保守截止时间（已关闭）。
-   - **PHASE 2.4**：多周期 K 线生成（`data/aggregation/`，确定性 `Decimal` 聚合、独立 `DerivedBarStore` 持久化、严格来源+目标 PIT、血缘时间裁剪、`MTF-01`~`22` & `MTF-R1-01`~`20`）—— **已完成首次审查整改（待第二次独立增量 Review）**
+   - **PHASE 2.4**：多周期 K 线生成（`data/aggregation/`，确定性 `Decimal` 聚合、独立 `DerivedBarStore` 持久化、锁后完成时间、反序防回退、独立发布授权、`MARKET_AS_OF` 血缘裁剪、`query_derived_lineage_audit`）—— **已完成二次审查限定整改（待第三次独立增量 Review）**
    - **PHASE 2.5**：永续合约及资金费用数据（Funding Rate 事前/事后区分、OI、Mark Price、Spread）
      - **前置验收要求（R3-P1-02）**：`FundingRateRecord` 不得仅根据 `timeframe` 隐式生成 `CONFIRMED`，必须校验 `timeframe`、`funding_interval_hours`、`funding_interval_status` 三者一致性（PHASE 2.5 正式资金费用成本建模前完成）。
    - **PHASE 2.6**：数据质量及异常监控（缺失、重复、迟到、修订、5 倍异常价差、`TD-05` 同步）

@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.4-patch2] - 2026-12-25 (PHASE 2.4 二次独立审查限定整改)
+- `R2-P0-01`：纠正 `materialize_derived_bars()` 取时顺序（先计算后取 `actual_completed_at`，获取发布锁后再取 `published_at`），禁止锁等待期间倒填可用时间。
+- `R2-P0-02`：持久化逐组成 `source_state_json`，拦截反序物化回退权威来源状态（同时兼容 `A1→B→A2` 及精确重放幂等）。
+- `R2-P0-03`：分离独立正式发布权限（`_PUBLISH_ALLOWED_ROLES = {SYSTEM_CORE}`），普通 AI 研究角色禁止直接发布正式派生行情。
+- `R2-P0-04`：`MARKET_AS_OF` 血缘可见时间使用完整目标 `available_time`，删除无截止时间未来血缘兜底逻辑（fail-closed）。
+- `R2-P1-01/02`：`OHLCVAggregator` 强制 `validate_market_row` 重算校验防伪造 `content_hash`/`revision_id`；严格 `query_mode`/`availability_basis` 白名单；新增受控 `query_derived_lineage_audit()`；新增 `MTF-R2-01`~`12`（全量 `161 passed`，90% 覆盖率）。
+
 ## [0.2.4-patch1] - 2026-12-25 (PHASE 2.4 首次独立审查 P0-01~04 & P1-01~04 整改)
 - `P0-01`：引入受控实际完成时钟 `clock_fn`（默认 `utc_now()`），`OBSERVED_AS_OF` 校验目标 `available_time`/`received_time <= cutoff`。
 - `P0-02`：分离 `compute_as_of`（只读）、`materialize_derived_bars`（发布）、`query_derived_point_in_time`（PIT 查询）、`query_derived_revision_audit`（受控审计）；`aggregate_point_in_time` 默认 `record_derived=False`。

@@ -25,3 +25,23 @@
 - **SKIPPED**：`0`（本地按既有规范 `--ignore=tests/test_postgres_integration.py`，PG16 由 GitHub Actions CI 执行）。
 - **NOT RUN**：`100,000` / `1,000,000` 规模离线压测（含 Outbox/WAL/Journal/Parquet/RSS）；多年实盘历史全量下载；跨进程共享 HTTP 权重预算（由单一正式调度进程锁替代）。
 - **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.4 第二次独立增量源码 Review 复核。
+
+## 三、SECOND INDEPENDENT SOURCE REVIEW (R2 限定整改)
+
+- **二次审查基线**：`5fe39914a491df0c0545f3556a07fb8065fb04cf`
+- **复现测试提交**：`tests/test_phase2_4_second_review.py`（修复前 `MTF-R2-01`~`12`：**11 failed, 1 passed**）
+
+| 编号 | 核心整改内容 | 对应测试断言 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R2-P0-01** | `materialize_derived_bars()` 改为先记录 `aggregation_started_at` → 执行 `compute_as_of()` → 计算完成后取 `actual_completed_at` → `DerivedBarStore.publish_revision()` 获取发布锁后再取 `published_at`；禁止锁等待期间倒填可用时间 | `MTF-R2-01`（动态推进时钟 05:00:00→05:00:12→05:00:15，05:00:05 不可见）, `MTF-R2-02`（锁等待推进至 05:00:30，05:00:10 不可见） | PASS |
+| **R2-P0-02** | `derived_revisions` 与 `derived_lineage_events` 新增 `source_state_json`（逐组成事件记录 `data_version_num`/`received_time`/`source_publish_time`/`revision_id`/`content_hash`）；非精确 `(business_hash, source_digest)` 重放时若任意组成事件早于当前权威状态则抛 `DataConflictError` | `MTF-R2-03`（先物化 B 后物化旧 A 被拒，重物化 B 保持 150）, `MTF-R2-04`（`threading.Event` 同步控制旧任务先算后发布被拒）, `MTF-R2-05`（A1→B→A2 保持 v1/v2/v3 且子进程重启一致） | PASS |
+| **R2-P0-03** | 新增独立正式发布白名单 `_PUBLISH_ALLOWED_ROLES = {ActorRole.SYSTEM_CORE}`；`materialize_derived_bars()` 与 `aggregate_point_in_time(record_derived=True)` 在任何写入前强制鉴权 | `MTF-R2-06`（4 类 AI 研究角色直接发布与 `record_derived=True` 均抛 `SecurityViolationError`，表无新增；`SYSTEM_CORE` 成功）, `MTF-R2-12`（封存与未注册资源读写/发布均拒） | PASS |
+| **R2-P0-04** | `MARKET_AS_OF` 与 `OBSERVED_AS_OF` 的 `lineage_available_time` 均取完整目标 `available_time`；**删除** `DerivedBarStore.query_point_in_time()` 中不含 `lineage_available_time <= cutoff` 的未来血缘兜底查询（无合法可见血缘立即 fail-closed 抛 `DataContractError`） | `MTF-R2-07`（pub=07:30, avail=08:00：07:45 仅见旧血缘，08:00 见新血缘）, `MTF-R2-08`（全部血缘推至未来后查询抛 `DataContractError`） | PASS |
+| **R2-P1-01** | `OHLCVAggregator.aggregate_bucket()` 分离 `query_mode`/`dataset_version_id`/`data_zone` 附加元数据，对每条来源强制执行 `validate_market_row("ohlcv", ...)` 与 `data_version_num` 一致性校验，并仅使用验证后的 `content_hash`/`revision_id` 构建 `source_digest` | `MTF-R2-09`（负成交量/非法 OHLC/非法 `data_version_num`/伪造 `content_hash`/伪造 `revision_id`/错误 `data_type` 全部拒绝） | PASS |
+| **R2-P1-02** | `query_derived_point_in_time()` 与 `DerivedBarStore.query_point_in_time()` 实施严格模式/来源白名单（拒绝 `None`/未知模式，禁止默认落入 `MARKET_AS_OF`）；新增受控 `query_derived_lineage_audit()` 返回同一业务版本的全部独立血缘事件 | `MTF-R2-10`（`None`/`"INVALID_MODE"`/`"UNKNOWN"` 均抛 `DataContractError`）, `MTF-R2-11`（业务审计仅 `v1`，血缘审计返回 3 条独立事件，研究角色被拒） | PASS |
+
+### R2 严格测试状态分类
+- **PASS**：本地全量单元与 SQLite 测试 **`161 passed, 0 failed, 0 skipped`（`24.02s`，`101 warnings`，覆盖率 `TOTAL 4709 465 90%`）**；`MTF-01`~`22`、`MTF-R1-01`~`20` 与 `MTF-R2-01`~`12` 全部通过。
+- **FAIL / SKIPPED**：`0` / `0`（PG16 由 GitHub Actions CI 零跳过执行）。
+- **NOT RUN**：`100,000` / `1,000,000` 根规模离线压测（正式全量归档前门槛）；多年实盘历史全量下载；跨进程共享 HTTP 权重预算。
+- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.4 第三次独立增量源码 Review 复核。
