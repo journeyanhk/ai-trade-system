@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from data.contracts import AvailabilityBasis, compute_business_hash, validate_market_row
+from data.contracts import AvailabilityBasis, DataConflictError, DataContractError, compute_business_hash, validate_market_row
 
 
 def _utc_iso(dt: datetime) -> str:
@@ -137,6 +137,12 @@ class DerivedBarStore:
                     ON derived_lineage_events (series_key, target_open, data_version_num, lineage_available_time);
                 """
             )
+            rcols = {r[1] for r in con.execute("PRAGMA table_info(derived_revisions)").fetchall()}
+            if "source_state_json" not in rcols:
+                con.execute("ALTER TABLE derived_revisions ADD COLUMN source_state_json TEXT")
+            lcols = {r[1] for r in con.execute("PRAGMA table_info(derived_lineage_events)").fetchall()}
+            if "source_state_json" not in lcols:
+                con.execute("ALTER TABLE derived_lineage_events ADD COLUMN source_state_json TEXT")
             con.commit()
         finally:
             con.close()
@@ -153,12 +159,13 @@ class DerivedBarStore:
         lineage_json: str,
         lineage_available_iso: str,
         lineage_recorded_iso: str,
+        source_state_json: str | None = None,
     ) -> None:
         con.execute(
             """
             INSERT OR IGNORE INTO derived_lineage_events
-            (lineage_version_id, series_key, target_open, data_version_num, source_digest, lineage_json, lineage_available_time, lineage_recorded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (lineage_version_id, series_key, target_open, data_version_num, source_digest, lineage_json, lineage_available_time, lineage_recorded_at, source_state_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 lineage_version_id,
@@ -169,8 +176,37 @@ class DerivedBarStore:
                 lineage_json,
                 lineage_available_iso,
                 lineage_recorded_iso,
+                source_state_json,
             ],
         )
+
+    @staticmethod
+    def _assert_not_regressing_source_state(
+        candidate_state: dict[str, dict[str, Any]] | None,
+        authoritative_state: dict[str, dict[str, Any]] | None,
+        availability_basis: str,
+    ) -> None:
+        """R2-P0-02: 逐个组成事件比对顺序证据，禁止反序物化回退当前权威来源状态。"""
+        if not candidate_state or not authoritative_state:
+            return
+        for slot_key, auth in authoritative_state.items():
+            cand = candidate_state.get(slot_key)
+            if cand is None:
+                continue
+            c_vnum = int(cand.get("data_version_num", 0))
+            a_vnum = int(auth.get("data_version_num", 0))
+            if c_vnum < a_vnum:
+                raise DataConflictError(
+                    f"R2-P0-02: 拒绝反序物化回退来源状态 (slot={slot_key}, cand=v{c_vnum} < auth=v{a_vnum})"
+                )
+            if c_vnum == a_vnum and cand.get("content_hash") != auth.get("content_hash"):
+                t_field = "source_publish_time" if availability_basis == AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value else "received_time"
+                c_ts = _parse_utc(cand.get(t_field))
+                a_ts = _parse_utc(auth.get(t_field))
+                if c_ts is not None and a_ts is not None and c_ts < a_ts:
+                    raise DataConflictError(
+                        f"R2-P0-02: 拒绝反序物化回退来源时间 (slot={slot_key}, cand={c_ts.isoformat()} < auth={a_ts.isoformat()})"
+                    )
 
     def publish_revision(
         self,
@@ -184,15 +220,37 @@ class DerivedBarStore:
         source_digest: str,
         materialized_at: datetime,
         lineage_available_time: datetime,
+        clock_fn: Callable[[], datetime] | None = None,
+        source_component_state: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
         """原子发布派生修订与血缘；返回 (record, lineage_dict, content_changed, lineage_changed)。"""
         t_open_iso = _utc_iso(target_open)
         t_close_iso = _utc_iso(target_close)
-        mat_iso = _utc_iso(materialized_at)
-        lin_avail_iso = _utc_iso(lineage_available_time)
-        now_iso = _utc_iso(datetime.now(timezone.utc))
+        source_state_json = (
+            json.dumps(source_component_state, sort_keys=True, separators=(",", ":"))
+            if source_component_state is not None
+            else None
+        )
 
         with self._publish_lock():
+            # R2-P0-01: 在获取发布锁之后读取最终发布时间，禁止锁等待期间倒填可用时间
+            published_at = clock_fn().astimezone(timezone.utc) if clock_fn is not None else materialized_at.astimezone(timezone.utc)
+            published_at = max(published_at, materialized_at.astimezone(timezone.utc))
+            basis = str(record["availability_basis"])
+
+            # 若为 OBSERVED_LIVE，确保目标 available_time/received_time 不早于锁后实际发布时间
+            working_record = copy.deepcopy(record)
+            working_lin_avail = lineage_available_time.astimezone(timezone.utc)
+            if basis == AvailabilityBasis.OBSERVED_LIVE.value:
+                eff_avail = max(working_record["available_time"].astimezone(timezone.utc), published_at)
+                eff_rx = max(working_record["received_time"].astimezone(timezone.utc), eff_avail, published_at)
+                working_record["available_time"] = eff_avail
+                working_record["received_time"] = eff_rx
+                working_lin_avail = max(working_lin_avail, eff_avail, eff_rx)
+            mat_iso = _utc_iso(published_at)
+            lin_avail_iso = _utc_iso(working_lin_avail)
+            now_iso = _utc_iso(published_at)
+
             con = self._connect()
             try:
                 con.execute("BEGIN IMMEDIATE")
@@ -219,10 +277,10 @@ class DerivedBarStore:
                     lin_out["aggregation_time"] = _parse_utc(lin_out["aggregation_time"])
                     return rec_out, copy.deepcopy(lin_out), False, False
 
-                # 2) 读取当前最高业务版本
+                # 2) 读取当前最高业务版本及权威来源状态
                 latest_row = con.execute(
                     """
-                    SELECT data_version_num, business_hash, record_json
+                    SELECT data_version_num, business_hash, record_json, source_state_json
                     FROM derived_revisions
                     WHERE series_key = ? AND target_open = ?
                     ORDER BY data_version_num DESC LIMIT 1
@@ -230,8 +288,26 @@ class DerivedBarStore:
                     [series_key, t_open_iso],
                 ).fetchone()
 
+                if latest_row is not None:
+                    latest_state = json.loads(latest_row[3]) if latest_row[3] else None
+                    # 若仅血缘变化，也需对照最新血缘的 source_state_json 防止回退
+                    latest_lin_state_row = con.execute(
+                        """
+                        SELECT source_state_json FROM derived_lineage_events
+                        WHERE series_key = ? AND target_open = ? AND data_version_num = ?
+                        ORDER BY lineage_available_time DESC, lineage_recorded_at DESC LIMIT 1
+                        """,
+                        [series_key, t_open_iso, int(latest_row[0])],
+                    ).fetchone()
+                    auth_state = (
+                        json.loads(latest_lin_state_row[0])
+                        if latest_lin_state_row and latest_lin_state_row[0]
+                        else latest_state
+                    )
+                    self._assert_not_regressing_source_state(source_component_state, auth_state, basis)
+
                 if latest_row is not None and latest_row[1] == business_hash:
-                    # P1-02 / MTF-R1-16: 业务内容未变但血缘发生变化 -> 保持原业务版本号，仅追加独立血缘事件
+                    # P1-02 / MTF-R1-16 / MTF-R2-07: 业务内容未变但血缘发生变化 -> 保持原业务版本号，仅追加独立血缘事件
                     vnum = int(latest_row[0])
                     lin_vid = hashlib.sha256(
                         f"{series_key}|{t_open_iso}|v{vnum}|{source_digest}".encode("utf-8")
@@ -240,6 +316,7 @@ class DerivedBarStore:
                     lin_payload["lineage_version_id"] = lin_vid
                     lin_payload["lineage_available_time"] = lin_avail_iso
                     lin_payload["lineage_recorded_at"] = now_iso
+                    lin_payload["materialized_at"] = mat_iso
                     self._insert_lineage_in_tx(
                         con,
                         lineage_version_id=lin_vid,
@@ -250,6 +327,7 @@ class DerivedBarStore:
                         lineage_json=_serialize_record(lin_payload),
                         lineage_available_iso=lin_avail_iso,
                         lineage_recorded_iso=now_iso,
+                        source_state_json=source_state_json,
                     )
                     con.commit()
                     rec_out = _deserialize_record(latest_row[2])
@@ -260,7 +338,7 @@ class DerivedBarStore:
                 next_vnum = (int(latest_row[0]) + 1) if latest_row is not None else 1
                 new_raw = {
                     k: v
-                    for k, v in record.items()
+                    for k, v in working_record.items()
                     if k not in {"content_hash", "revision_id", "data_version_num"}
                 }
                 new_raw["data_version"] = f"v{next_vnum}"
@@ -273,14 +351,15 @@ class DerivedBarStore:
                 lin_payload["lineage_version_id"] = lin_vid
                 lin_payload["lineage_available_time"] = lin_avail_iso
                 lin_payload["lineage_recorded_at"] = now_iso
+                lin_payload["materialized_at"] = mat_iso
 
                 con.execute(
                     """
                     INSERT INTO derived_revisions
                     (series_key, target_open, target_close, data_version_num, business_hash, record_json,
                      available_time, received_time, source_publish_time, materialized_at,
-                     initial_lineage_version_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     initial_lineage_version_id, created_at, source_state_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         series_key,
@@ -295,6 +374,7 @@ class DerivedBarStore:
                         mat_iso,
                         lin_vid,
                         now_iso,
+                        source_state_json,
                     ],
                 )
                 self._insert_lineage_in_tx(
@@ -307,6 +387,7 @@ class DerivedBarStore:
                     lineage_json=_serialize_record(lin_payload),
                     lineage_available_iso=lin_avail_iso,
                     lineage_recorded_iso=now_iso,
+                    source_state_json=source_state_json,
                 )
                 con.commit()
                 lin_payload["aggregation_time"] = _parse_utc(_utc_iso(lineage_dict["aggregation_time"]))
@@ -326,7 +407,7 @@ class DerivedBarStore:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
-        """先按 target PIT 过滤再选最高可见业务版本，并独立按 lineage_available_time 选最新可见血缘。"""
+        """先按 target PIT 过滤再选最高可见业务版本，并独立按 lineage_available_time 选最新可见血缘（严禁未来兜底）。"""
         cutoff_iso = _utc_iso(effective_cutoff)
         where_parts = ["series_key = ?", "available_time <= ?"]
         params: list[Any] = [series_key, cutoff_iso]
@@ -336,6 +417,8 @@ class DerivedBarStore:
         elif availability_basis == AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value:
             where_parts.append("source_publish_time IS NOT NULL AND source_publish_time <= ?")
             params.append(cutoff_iso)
+        else:
+            raise DataContractError(f"R2-P1-02: 拒绝未知 availability_basis: {availability_basis!r}")
         if start_time is not None:
             where_parts.append("target_open >= ?")
             params.append(_utc_iso(start_time))
@@ -360,7 +443,7 @@ class DerivedBarStore:
             out: list[tuple[dict[str, Any], dict[str, Any], str]] = []
             for t_open_iso in sorted(chosen):
                 vnum, bhash, rjson = chosen[t_open_iso]
-                # P1-02: 独立血缘可见性选择（07:00 不得提前看到 07:30 才产生的血缘）
+                # R2-P0-04 / MTF-R2-08: 严格 fail-closed，严禁无截止时间回退查询未来血缘
                 lin_row = con.execute(
                     """
                     SELECT lineage_json FROM derived_lineage_events
@@ -372,19 +455,66 @@ class DerivedBarStore:
                     [series_key, t_open_iso, vnum, cutoff_iso],
                 ).fetchone()
                 if lin_row is None:
-                    lin_row = con.execute(
-                        """
-                        SELECT lineage_json FROM derived_lineage_events
-                        WHERE series_key = ? AND target_open = ? AND data_version_num = ?
-                        ORDER BY lineage_available_time ASC LIMIT 1
-                        """,
-                        [series_key, t_open_iso, vnum],
-                    ).fetchone()
+                    raise DataContractError(
+                        f"R2-P0-04: 业务记录 {t_open_iso}/v{vnum} 在 cutoff={cutoff_iso} 下无合法可见血缘，拒绝回退未来血缘"
+                    )
                 rec_out = _deserialize_record(rjson)
-                lin_out = json.loads(lin_row[0]) if lin_row else {}
+                lin_out = json.loads(lin_row[0])
                 if lin_out.get("aggregation_time"):
                     lin_out["aggregation_time"] = _parse_utc(lin_out["aggregation_time"])
                 out.append((rec_out, copy.deepcopy(lin_out), bhash))
+            return out
+        finally:
+            con.close()
+
+    def query_lineage_audit(
+        self,
+        *,
+        series_key: str,
+        target_open: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """R2-P1-02 / MTF-R2-11: 受控完整血缘事件审计（返回同一业务版本的全部独立血缘事件）。"""
+        con = self._connect()
+        try:
+            if target_open is not None:
+                rows = con.execute(
+                    """
+                    SELECT lineage_version_id, target_open, data_version_num, source_digest,
+                           lineage_json, lineage_available_time, lineage_recorded_at
+                    FROM derived_lineage_events
+                    WHERE series_key = ? AND target_open = ?
+                    ORDER BY lineage_available_time ASC, lineage_recorded_at ASC
+                    """,
+                    [series_key, _utc_iso(target_open)],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT lineage_version_id, target_open, data_version_num, source_digest,
+                           lineage_json, lineage_available_time, lineage_recorded_at
+                    FROM derived_lineage_events
+                    WHERE series_key = ?
+                    ORDER BY target_open ASC, lineage_available_time ASC, lineage_recorded_at ASC
+                    """,
+                    [series_key],
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for lid, to_iso, vnum, sdig, ljson, lavail, lrec in rows:
+                payload = json.loads(ljson)
+                out.append(
+                    {
+                        "lineage_version_id": lid,
+                        "target_open": _parse_utc(to_iso),
+                        "data_version_num": int(vnum),
+                        "source_digest": sdig,
+                        "lineage_available_time": _parse_utc(lavail),
+                        "lineage_recorded_at": _parse_utc(lrec),
+                        "source_revision_ids": tuple(payload.get("source_revision_ids", ())),
+                        "source_content_hashes": tuple(payload.get("source_content_hashes", ())),
+                        "aggregation_run_id": payload.get("aggregation_run_id"),
+                        "aggregation_algorithm_version": payload.get("aggregation_algorithm_version"),
+                    }
+                )
             return out
         finally:
             con.close()
