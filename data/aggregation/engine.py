@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import uuid
@@ -9,10 +10,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from core.security import ActorRole, DataAccessScope, DataZone, PermissionGuard, SecurityViolationError
+from core.time_utils import utc_now
 from core.types import quantize_money, quantize_price, quantize_qty, to_decimal
+from data.aggregation.store import DerivedBarStore, make_derived_series_key
 from data.contracts import (
     AvailabilityBasis,
     DataContractError,
@@ -21,6 +24,8 @@ from data.contracts import (
     validate_market_row,
 )
 from data.storage.duckdb_store import DuckDBParquetStore, PITQueryMode
+
+_AUDIT_ALLOWED_ROLES = {ActorRole.SYSTEM_CORE, ActorRole.RISK_ENGINE, ActorRole.VALIDATION_RUNNER}
 
 AGGREGATION_ALGORITHM_VERSION = "1.0.0"
 SERIES_EXCHANGE_NATIVE = "EXCHANGE_NATIVE"
@@ -219,9 +224,9 @@ class OHLCVAggregator:
                     raise SecurityViolationError(
                         f"禁止跨数据区域聚合: {data_zone.value} vs {raw_zone}"
                     )
-            if not raw.get("is_final", False):
+            if not isinstance(raw.get("is_final"), bool) or not raw.get("is_final", False):
                 raise DataContractError(
-                    f"MTF-11: 来源 K 线未完成 (is_final=False) ({ev_t.isoformat()})，禁止正式聚合"
+                    f"MTF-11: 来源 K 线未完成 (is_final={raw.get('is_final')!r}) ({ev_t.isoformat()})，禁止正式聚合"
                 )
             if ev_t != open_t or close_t != open_t + timedelta(seconds=self.spec.source_seconds):
                 raise DataContractError(
@@ -234,17 +239,15 @@ class OHLCVAggregator:
             if ev_t not in expected_set:
                 continue
 
-            # MTF-08 / MTF-10: 对同一时间槽的完全重复记录去重（不重复累计成交量）；
-            # 若同一时间槽出现不同业务内容，明确拒绝或取最高版本（需调用方已先做 PIT 版本选择）
+            # P1-03 / MTF-R1-18: 禁止信任外部传入 content_hash，强制基于实际业务字段重算哈希
+            cur_biz_hash = compute_business_hash("ohlcv", raw)
             if ev_t in by_slot:
                 prev = by_slot[ev_t]
-                prev_hash = str(prev.get("content_hash") or compute_business_hash("ohlcv", prev))
-                cur_hash = str(raw.get("content_hash") or compute_business_hash("ohlcv", raw))
-                if prev_hash != cur_hash:
+                prev_biz_hash = compute_business_hash("ohlcv", prev)
+                if prev_biz_hash != cur_biz_hash:
                     raise DataContractError(
                         f"同一来源时间槽 {ev_t.isoformat()} 存在多条冲突修订，必须先执行 PIT 版本选择再聚合"
                     )
-                # 完全重复 -> 保留首次 received_time 较早的证据
                 prev_rx = _ensure_utc(prev["received_time"], "received_time")
                 cur_rx = _ensure_utc(raw["received_time"], "received_time")
                 if cur_rx < prev_rx:
@@ -387,18 +390,388 @@ class OHLCVAggregator:
 
 
 class AggregationService:
-    """受控多周期聚合服务：先做 PIT 来源查询与权限校验，再聚合，支持修订去重与原生/派生隔离存储。"""
+    """受控多周期聚合服务：分离只读计算、正式物化发布、正式派生 PIT 读取与受控审计历史。"""
 
-    def __init__(self, store: DuckDBParquetStore, *, algorithm_version: str = AGGREGATION_ALGORITHM_VERSION) -> None:
+    def __init__(
+        self,
+        store: DuckDBParquetStore,
+        *,
+        algorithm_version: str = AGGREGATION_ALGORITHM_VERSION,
+        clock_fn: Callable[[], datetime] | None = None,
+    ) -> None:
         self.store = store
         self.algorithm_version = algorithm_version
-        # 派生序列内存/磁盘隔离存储：key = (exchange, market_type, symbol, source_tf, target_tf, basis, data_zone)
-        # value = dict[target_open, list[AggregationResult]]（按版本保留历史，绝不覆盖 EXCHANGE_NATIVE）
-        self._derived_history: dict[tuple[str, ...], dict[datetime, list[AggregationResult]]] = {}
+        self._clock_fn = clock_fn or utc_now
+        self.derived_store = DerivedBarStore(self.derived_root)
 
     @property
     def derived_root(self) -> Path:
         return self.store.parquet_root / "_derived_aggregation"
+
+    def _effective_cutoff(
+        self,
+        *,
+        decision_time: datetime,
+        research_as_of: datetime | None,
+        data_cutoff: datetime | None,
+    ) -> datetime:
+        cutoff = _ensure_utc(decision_time, "decision_time")
+        if research_as_of is not None:
+            cutoff = min(cutoff, _ensure_utc(research_as_of, "research_as_of"))
+        if data_cutoff is not None:
+            cutoff = min(cutoff, _ensure_utc(data_cutoff, "data_cutoff"))
+        return cutoff
+
+    def _build_lineage_obj(self, lin: dict[str, Any]) -> AggregationLineage:
+        return AggregationLineage(
+            source_timeframe=lin["source_timeframe"],
+            target_timeframe=lin["target_timeframe"],
+            source_event_count=int(lin["source_event_count"]),
+            expected_component_count=int(lin["expected_component_count"]),
+            source_revision_ids=tuple(lin.get("source_revision_ids", ())),
+            source_content_hashes=tuple(lin.get("source_content_hashes", ())),
+            source_digest=lin["source_digest"],
+            aggregation_algorithm_version=lin["aggregation_algorithm_version"],
+            aggregation_parameters=copy.deepcopy(lin.get("aggregation_parameters", {})),
+            aggregation_time=lin["aggregation_time"],
+            availability_basis=lin["availability_basis"],
+            source_data_zone=lin["source_data_zone"],
+            aggregation_run_id=lin["aggregation_run_id"],
+        )
+
+    def _target_buckets_for_range(
+        self,
+        *,
+        spec: TimeframeSpec,
+        source_rows: list[dict[str, Any]],
+        start_time: datetime | None,
+        end_time: datetime | None,
+    ) -> list[datetime]:
+        if start_time is not None and end_time is not None:
+            s_utc = _ensure_utc(start_time, "start_time")
+            e_utc = _ensure_utc(end_time, "end_time")
+            if s_utc >= e_utc:
+                raise InvalidTimeframeError("start_time 必须严格早于 end_time")
+            for label, dt in (("start_time", s_utc), ("end_time", e_utc)):
+                if int(dt.timestamp()) % spec.target_seconds != 0 or dt.microsecond != 0:
+                    raise InvalidTimeframeError(
+                        f"{label} ({dt.isoformat()}) 未对齐目标周期 {spec.target_timeframe} UTC 边界"
+                    )
+            step = timedelta(seconds=spec.target_seconds)
+            out: list[datetime] = []
+            cur = s_utc
+            while cur < e_utc:
+                out.append(cur)
+                cur += step
+            return out
+        return sorted({spec.target_bucket_for(r["event_time"])[0] for r in source_rows})
+
+    def compute_as_of(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        source_timeframe: str,
+        target_timeframe: str,
+        decision_time: datetime,
+        actor_role: ActorRole,
+        query_mode: PITQueryMode = PITQueryMode.OBSERVED_AS_OF,
+        research_as_of: datetime | None = None,
+        data_cutoff: datetime | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        aggregation_time: datetime | None = None,
+        strict: bool = False,
+    ) -> list[AggregationResult]:
+        """P0-02: 纯只读历史按需计算（零副作用，绝不写入正式派生存储）。"""
+        spec = TimeframeSpec(source_timeframe, target_timeframe)
+        trusted_zone = self.store._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            timeframe=source_timeframe,
+        )
+        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
+
+        # P1-01: 半开区间 [start_time, end_time) 上界减去 1us 避免 04:00 来源记录进入 [00:00, 04:00)
+        q_end = (_ensure_utc(end_time, "end_time") - timedelta(microseconds=1)) if end_time is not None else None
+        source_rows = self.store.query_point_in_time(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            timeframe=source_timeframe,
+            decision_time=decision_time,
+            actor_role=actor_role,
+            query_mode=query_mode,
+            research_as_of=research_as_of,
+            data_cutoff=data_cutoff,
+            start_time=start_time,
+            end_time=q_end,
+        )
+        bucket_opens = self._target_buckets_for_range(
+            spec=spec, source_rows=source_rows, start_time=start_time, end_time=end_time
+        )
+        if not bucket_opens:
+            return []
+
+        buckets: dict[datetime, list[dict[str, Any]]] = {b: [] for b in bucket_opens}
+        for row in source_rows:
+            b_open, _ = spec.target_bucket_for(row["event_time"])
+            if b_open in buckets:
+                buckets[b_open].append(row)
+
+        agg = OHLCVAggregator(spec, algorithm_version=self.algorithm_version)
+        run_id = f"agg_{uuid.uuid4().hex[:12]}"
+        results: list[AggregationResult] = []
+        for b_open in bucket_opens:
+            res = agg.aggregate_bucket(
+                target_open=b_open,
+                components=buckets[b_open],
+                data_zone=trusted_zone,
+                aggregation_time=aggregation_time,
+                run_id=run_id,
+                strict=strict,
+                require_strict_pit_basis=True,
+            )
+            results.append(res)
+        return results
+
+    def materialize_derived_bars(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        source_timeframe: str,
+        target_timeframe: str,
+        decision_time: datetime,
+        actor_role: ActorRole,
+        query_mode: PITQueryMode = PITQueryMode.OBSERVED_AS_OF,
+        research_as_of: datetime | None = None,
+        data_cutoff: datetime | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        strict: bool = False,
+    ) -> list[AggregationResult]:
+        """P0-01/02/03: 正式派生物化发布（强制使用受控实际完成时钟，原子持久化至 DerivedBarStore）。"""
+        spec = TimeframeSpec(source_timeframe, target_timeframe)
+        trusted_zone = self.store._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            timeframe=source_timeframe,
+        )
+        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
+
+        actual_completed_at = _ensure_utc(self._clock_fn(), "actual_aggregation_completed_at")
+        computed = self.compute_as_of(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            source_timeframe=source_timeframe,
+            target_timeframe=target_timeframe,
+            decision_time=decision_time,
+            actor_role=actor_role,
+            query_mode=query_mode,
+            research_as_of=research_as_of,
+            data_cutoff=data_cutoff,
+            start_time=start_time,
+            end_time=end_time,
+            aggregation_time=actual_completed_at,
+            strict=strict,
+        )
+
+        published: list[AggregationResult] = []
+        for res in computed:
+            if res.status != "COMPLETE" or res.record is None or res.lineage is None or res.business_hash is None:
+                published.append(res)
+                continue
+            basis = res.lineage.availability_basis
+            skey = make_derived_series_key(
+                exchange=exchange,
+                market_type=market_type,
+                symbol=symbol,
+                data_type="ohlcv",
+                source_timeframe=source_timeframe,
+                target_timeframe=target_timeframe,
+                availability_basis=basis,
+                trusted_data_zone=trusted_zone.value,
+                algorithm_version=self.algorithm_version,
+            )
+            lin_dict = {
+                "source_timeframe": res.lineage.source_timeframe,
+                "target_timeframe": res.lineage.target_timeframe,
+                "source_event_count": res.lineage.source_event_count,
+                "expected_component_count": res.lineage.expected_component_count,
+                "source_revision_ids": list(res.lineage.source_revision_ids),
+                "source_content_hashes": list(res.lineage.source_content_hashes),
+                "source_digest": res.lineage.source_digest,
+                "aggregation_algorithm_version": res.lineage.aggregation_algorithm_version,
+                "aggregation_parameters": copy.deepcopy(res.lineage.aggregation_parameters),
+                "aggregation_time": actual_completed_at,
+                "availability_basis": basis,
+                "source_data_zone": trusted_zone.value,
+                "aggregation_run_id": res.lineage.aggregation_run_id,
+            }
+            lin_avail = (
+                res.record["source_publish_time"]
+                if basis == AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value and res.record.get("source_publish_time")
+                else res.record["available_time"]
+            )
+            rec_out, lin_out, c_chg, l_chg = self.derived_store.publish_revision(
+                series_key=skey,
+                target_open=res.target_open,
+                target_close=res.target_close,
+                record=res.record,
+                lineage_dict=lin_dict,
+                business_hash=res.business_hash,
+                source_digest=res.lineage.source_digest,
+                materialized_at=actual_completed_at,
+                lineage_available_time=lin_avail,
+            )
+            published.append(
+                AggregationResult(
+                    status="COMPLETE",
+                    target_open=res.target_open,
+                    target_close=res.target_close,
+                    series_kind=SERIES_DERIVED_AGGREGATION,
+                    record=rec_out,
+                    lineage=self._build_lineage_obj(lin_out),
+                    business_hash=compute_business_hash("ohlcv", rec_out),
+                    content_changed=c_chg,
+                    lineage_changed=l_chg,
+                )
+            )
+        return published
+
+    def query_derived_point_in_time(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        source_timeframe: str,
+        target_timeframe: str,
+        decision_time: datetime,
+        actor_role: ActorRole,
+        query_mode: PITQueryMode = PITQueryMode.OBSERVED_AS_OF,
+        research_as_of: datetime | None = None,
+        data_cutoff: datetime | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> list[AggregationResult]:
+        """P0-04 / P1-02: 正式派生 PIT 读取（按可信数据区域鉴权、深拷贝不可变、独立血缘时点可见性）。"""
+        spec = TimeframeSpec(source_timeframe, target_timeframe)
+        trusted_zone = self.store._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            timeframe=source_timeframe,
+        )
+        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
+
+        if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
+            raise NotImplementedError("EXPLORATORY_ESTIMATED 派生查询尚未开放")
+        basis = (
+            AvailabilityBasis.OBSERVED_LIVE.value
+            if query_mode == PITQueryMode.OBSERVED_AS_OF
+            else AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value
+        )
+        eff_cutoff = self._effective_cutoff(
+            decision_time=decision_time, research_as_of=research_as_of, data_cutoff=data_cutoff
+        )
+        skey = make_derived_series_key(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            source_timeframe=source_timeframe,
+            target_timeframe=target_timeframe,
+            availability_basis=basis,
+            trusted_data_zone=trusted_zone.value,
+            algorithm_version=self.algorithm_version,
+        )
+        rows = self.derived_store.query_point_in_time(
+            series_key=skey,
+            availability_basis=basis,
+            effective_cutoff=eff_cutoff,
+            start_time=start_time,
+            end_time=end_time,
+        )
+        return [
+            AggregationResult(
+                status="COMPLETE",
+                target_open=rec["open_time"],
+                target_close=rec["close_time"],
+                series_kind=SERIES_DERIVED_AGGREGATION,
+                record=rec,
+                lineage=self._build_lineage_obj(lin) if lin else None,
+                business_hash=bhash,
+                content_changed=False,
+                lineage_changed=False,
+            )
+            for rec, lin, bhash in rows
+        ]
+
+    def query_derived_revision_audit(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        source_timeframe: str,
+        target_timeframe: str,
+        availability_basis: str,
+        actor_role: ActorRole,
+        target_open: datetime | None = None,
+    ) -> list[AggregationResult]:
+        """P0-04 / MTF-R1-20: 受控完整修订审计接口（拒绝普通研究角色）。"""
+        if actor_role not in _AUDIT_ALLOWED_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 禁止访问派生完整修订审计历史，请使用 query_derived_point_in_time"
+            )
+        trusted_zone = self.store._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            timeframe=source_timeframe,
+        )
+        skey = make_derived_series_key(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type="ohlcv",
+            source_timeframe=source_timeframe,
+            target_timeframe=target_timeframe,
+            availability_basis=availability_basis,
+            trusted_data_zone=trusted_zone.value,
+            algorithm_version=self.algorithm_version,
+        )
+        rows = self.derived_store.query_revision_audit(series_key=skey, target_open=target_open)
+        return [
+            AggregationResult(
+                status="COMPLETE",
+                target_open=rec["open_time"],
+                target_close=rec["close_time"],
+                series_kind=SERIES_DERIVED_AGGREGATION,
+                record=rec,
+                lineage=self._build_lineage_obj(lin) if lin else None,
+                business_hash=bhash,
+                content_changed=False,
+                lineage_changed=False,
+            )
+            for rec, lin, bhash in rows
+        ]
 
     def aggregate_point_in_time(
         self,
@@ -417,26 +790,31 @@ class AggregationService:
         end_time: datetime | None = None,
         aggregation_time: datetime | None = None,
         strict: bool = False,
-        record_derived: bool = True,
+        record_derived: bool = False,
     ) -> list[AggregationResult]:
-        """MTF-12/13/19/22: 先严格按 PIT 与数据区域权限读取来源 K 线，再按目标 UTC 桶聚合。"""
-        spec = TimeframeSpec(source_timeframe, target_timeframe)
-        trusted_zone = self.store._authorize_formal_data_access(
-            actor_role=actor_role,
+        """兼容入口：默认纯只读无副作用（record_derived=False）；需正式发布请调用 materialize_derived_bars。"""
+        if record_derived:
+            return self.materialize_derived_bars(
+                exchange=exchange,
+                market_type=market_type,
+                symbol=symbol,
+                source_timeframe=source_timeframe,
+                target_timeframe=target_timeframe,
+                decision_time=decision_time,
+                actor_role=actor_role,
+                query_mode=query_mode,
+                research_as_of=research_as_of,
+                data_cutoff=data_cutoff,
+                start_time=start_time,
+                end_time=end_time,
+                strict=strict,
+            )
+        return self.compute_as_of(
             exchange=exchange,
             market_type=market_type,
             symbol=symbol,
-            data_type="ohlcv",
-            timeframe=source_timeframe,
-        )
-        PermissionGuard.assert_data_zone_access(actor_role, trusted_zone, DataAccessScope.RAW_DATASET)
-
-        source_rows = self.store.query_point_in_time(
-            exchange=exchange,
-            market_type=market_type,
-            symbol=symbol,
-            data_type="ohlcv",
-            timeframe=source_timeframe,
+            source_timeframe=source_timeframe,
+            target_timeframe=target_timeframe,
             decision_time=decision_time,
             actor_role=actor_role,
             query_mode=query_mode,
@@ -444,119 +822,9 @@ class AggregationService:
             data_cutoff=data_cutoff,
             start_time=start_time,
             end_time=end_time,
+            aggregation_time=aggregation_time,
+            strict=strict,
         )
-        if not source_rows:
-            return []
-
-        buckets: dict[datetime, list[dict[str, Any]]] = {}
-        for row in source_rows:
-            b_open, _ = spec.target_bucket_for(row["event_time"])
-            buckets.setdefault(b_open, []).append(row)
-
-        agg = OHLCVAggregator(spec, algorithm_version=self.algorithm_version)
-        run_id = f"agg_{uuid.uuid4().hex[:12]}"
-        results: list[AggregationResult] = []
-        for b_open in sorted(buckets):
-            res = agg.aggregate_bucket(
-                target_open=b_open,
-                components=buckets[b_open],
-                data_zone=trusted_zone,
-                aggregation_time=aggregation_time,
-                run_id=run_id,
-                strict=strict,
-                require_strict_pit_basis=True,
-            )
-            if record_derived and res.status == "COMPLETE" and res.record is not None and res.lineage is not None:
-                res = self._store_derived_result(
-                    exchange=exchange,
-                    market_type=market_type,
-                    symbol=symbol,
-                    spec=spec,
-                    result=res,
-                )
-            results.append(res)
-        return results
-
-    def _store_derived_result(
-        self,
-        *,
-        exchange: str,
-        market_type: str,
-        symbol: str,
-        spec: TimeframeSpec,
-        result: AggregationResult,
-    ) -> AggregationResult:
-        assert result.record is not None and result.lineage is not None and result.business_hash is not None
-        series_key = (
-            exchange,
-            market_type,
-            symbol,
-            spec.source_timeframe,
-            spec.target_timeframe,
-            result.lineage.availability_basis,
-            result.lineage.source_data_zone,
-        )
-        hist = self._derived_history.setdefault(series_key, {}).setdefault(result.target_open, [])
-        if not hist:
-            hist.append(result)
-            return result
-
-        latest = hist[-1]
-        biz_changed = latest.business_hash != result.business_hash
-        lin_changed = latest.lineage is None or latest.lineage.source_digest != result.lineage.source_digest
-
-        if not biz_changed and not lin_changed:
-            # MTF-14: 完全相同输入重复聚合 -> 不生成重复业务版本
-            return AggregationResult(
-                status=latest.status,
-                target_open=latest.target_open,
-                target_close=latest.target_close,
-                series_kind=SERIES_DERIVED_AGGREGATION,
-                record=latest.record,
-                lineage=latest.lineage,
-                business_hash=latest.business_hash,
-                content_changed=False,
-                lineage_changed=False,
-            )
-        if not biz_changed and lin_changed:
-            # MTF-21: 来源修订未改变最终 OHLCV -> 保持原业务版本号，仅更新血缘变化标记
-            updated = AggregationResult(
-                status=result.status,
-                target_open=result.target_open,
-                target_close=result.target_close,
-                series_kind=SERIES_DERIVED_AGGREGATION,
-                record=latest.record,
-                lineage=result.lineage,
-                business_hash=latest.business_hash,
-                content_changed=False,
-                lineage_changed=True,
-            )
-            hist.append(updated)
-            return updated
-
-        # 业务内容真正变化 -> 分配新修订版本 v(N+1)
-        seen_versions = {int(h.record["data_version_num"]) for h in hist if h.record is not None}
-        next_vnum = max(seen_versions) + 1
-        new_raw = {
-            k: v
-            for k, v in result.record.items()
-            if k not in {"content_hash", "revision_id", "data_version_num"}
-        }
-        new_raw["data_version"] = f"v{next_vnum}"
-        validated = validate_market_row("ohlcv", new_raw)
-        new_res = AggregationResult(
-            status=result.status,
-            target_open=result.target_open,
-            target_close=result.target_close,
-            series_kind=SERIES_DERIVED_AGGREGATION,
-            record=validated,
-            lineage=result.lineage,
-            business_hash=compute_business_hash("ohlcv", validated),
-            content_changed=True,
-            lineage_changed=lin_changed,
-        )
-        hist.append(new_res)
-        return new_res
 
     def query_derived_history(
         self,
@@ -570,24 +838,22 @@ class AggregationService:
         data_zone: DataZone,
         actor_role: ActorRole,
     ) -> list[AggregationResult]:
-        """MTF-18/22: 独立查询派生序列（与 EXCHANGE_NATIVE 隔离，且受数据区域权限约束）。"""
+        """兼容受控审计接口：严禁普通研究角色直接读取未裁剪全部修订。"""
         if data_zone == DataZone.SEALED_HOLDOUT and not self.store._allow_sealed_holdout_raw_for_tests:
             raise SecurityViolationError("正式封存原始数据派生序列默认关闭")
-        PermissionGuard.assert_data_zone_access(actor_role, data_zone, DataAccessScope.RAW_DATASET)
-        series_key = (
-            exchange,
-            market_type,
-            symbol,
-            source_timeframe,
-            target_timeframe,
-            availability_basis,
-            data_zone.value,
+        if actor_role not in _AUDIT_ALLOWED_ROLES:
+            raise SecurityViolationError(
+                f"角色 {actor_role.value} 禁止访问完整派生修订历史，请使用 query_derived_point_in_time"
+            )
+        return self.query_derived_revision_audit(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            source_timeframe=source_timeframe,
+            target_timeframe=target_timeframe,
+            availability_basis=availability_basis,
+            actor_role=actor_role,
         )
-        buckets = self._derived_history.get(series_key, {})
-        out: list[AggregationResult] = []
-        for t_open in sorted(buckets):
-            out.extend(buckets[t_open])
-        return out
 
 
 def reconcile_native_vs_derived(
@@ -596,19 +862,57 @@ def reconcile_native_vs_derived(
     *,
     compare_fields: tuple[str, ...] = ("open", "high", "low", "close", "volume", "quote_volume", "trade_count"),
 ) -> dict[str, Any]:
-    """MTF-18: 原生 K 线与本地派生 K 线字段级对账工具（严禁静默覆盖任一序列）。"""
-    native_map = {_ensure_utc(r["event_time"], "event_time"): r for r in native_rows}
-    derived_map = {_ensure_utc(r["event_time"], "event_time"): r for r in derived_rows}
-    all_times = sorted(set(native_map) | set(derived_map))
+    """MTF-18 / P1-04 / MTF-R1-19: 原生与派生 K 线完整市场身份字段级对账（拒绝歧义与跨标的混拼）。"""
+    if not native_rows and not derived_rows:
+        return {
+            "status": "NO_DATA",
+            "matched_count": 0,
+            "only_native": [],
+            "only_derived": [],
+            "field_diffs": [],
+            "is_reconciled": False,
+        }
 
+    def _index_rows(rows: list[dict[str, Any]], label: str) -> dict[tuple[str, ...], dict[str, Any]]:
+        out: dict[tuple[str, ...], dict[str, Any]] = {}
+        for r in rows:
+            ev_t = _ensure_utc(r["event_time"], "event_time")
+            key = (
+                str(r["exchange"]),
+                str(r["market_type"]),
+                str(r["symbol"]),
+                str(r["data_type"]),
+                str(r["timeframe"]),
+                ev_t.isoformat(),
+            )
+            if key in out:
+                raise DataContractError(
+                    f"P1-04 对账拒绝歧义输入: {label} 存在重复市场事件/多修订 {key}"
+                )
+            out[key] = r
+        return out
+
+    native_map = _index_rows(native_rows, "native")
+    derived_map = _index_rows(derived_rows, "derived")
+
+    # 校验两集合若均非空，其市场系列身份 (exchange, market_type, symbol, data_type, timeframe) 必须一致
+    n_series = {k[:5] for k in native_map}
+    d_series = {k[:5] for k in derived_map}
+    if n_series and d_series and n_series != d_series:
+        raise DataContractError(
+            f"P1-04 对账拒绝跨市场/跨标的身份不匹配: native={n_series} vs derived={d_series}"
+        )
+
+    all_keys = sorted(set(native_map) | set(derived_map))
     diffs: list[dict[str, Any]] = []
     only_native: list[datetime] = []
     only_derived: list[datetime] = []
     matched = 0
 
-    for ts in all_times:
-        n_row = native_map.get(ts)
-        d_row = derived_map.get(ts)
+    for key in all_keys:
+        ts = datetime.fromisoformat(key[5]).astimezone(timezone.utc)
+        n_row = native_map.get(key)
+        d_row = derived_map.get(key)
         if n_row is not None and d_row is None:
             only_native.append(ts)
             continue
@@ -637,6 +941,7 @@ def reconcile_native_vs_derived(
             matched += 1
 
     return {
+        "status": "RECONCILED" if (not diffs and not only_native and not only_derived) else "DIFF_FOUND",
         "matched_count": matched,
         "only_native": only_native,
         "only_derived": only_derived,
