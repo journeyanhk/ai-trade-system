@@ -130,7 +130,7 @@ def initialize_trusted_data_store(
                     zone=DataZone.HISTORICAL_RESEARCH,
                     actor_role=actor_role,
                 )
-            for funding_tf in ("1h", "4h", "8h"):
+            for funding_tf in ("unknown", "1h", "4h", "8h"):
                 store.register_resource_zone(
                     exchange=primary_exchange,
                     market_type="perp",
@@ -138,6 +138,27 @@ def initialize_trusted_data_store(
                     data_type="funding_rate",
                     timeframe=funding_tf,
                     zone=DataZone.HISTORICAL_RESEARCH,
+                    actor_role=actor_role,
+                )
+            for dtype_ref in ("mark_price", "index_price"):
+                for ref_tf in ("snapshot", "1h"):
+                    store.register_resource_zone(
+                        exchange=primary_exchange,
+                        market_type="perp",
+                        symbol=symbol,
+                        data_type=dtype_ref,
+                        timeframe=ref_tf,
+                        zone=DataZone.LIVE_OBSERVATION if ref_tf == "snapshot" else DataZone.HISTORICAL_RESEARCH,
+                        actor_role=actor_role,
+                    )
+            for oi_tf in ("snapshot", "5m", "15m", "1h", "4h", "1d"):
+                store.register_resource_zone(
+                    exchange=primary_exchange,
+                    market_type="perp",
+                    symbol=symbol,
+                    data_type="open_interest",
+                    timeframe=oi_tf,
+                    zone=DataZone.LIVE_OBSERVATION if oi_tf == "snapshot" else DataZone.HISTORICAL_RESEARCH,
                     actor_role=actor_role,
                 )
             for mtype in ("spot", "perp"):

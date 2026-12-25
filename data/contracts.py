@@ -36,8 +36,8 @@ VALID_AVAILABILITY_BASES = {
     "ESTIMATED_CONSERVATIVE_MODEL",
     "UNVERIFIED_FINAL_ONLY",
 }
-IMPLEMENTED_DATA_TYPES = {"ohlcv", "funding_rate", "spread"}
-KNOWN_DATA_TYPES = IMPLEMENTED_DATA_TYPES | {"open_interest", "mark_price", "order_book", "trades"}
+IMPLEMENTED_DATA_TYPES = {"ohlcv", "funding_rate", "spread", "mark_price", "index_price", "open_interest"}
+KNOWN_DATA_TYPES = IMPLEMENTED_DATA_TYPES | {"order_book", "trades", "premium_index"}
 VALID_RATE_KINDS = {"PREDICTED", "INDICATIVE", "SETTLED"}
 
 
@@ -58,6 +58,7 @@ class MarketDataType(str, Enum):
     FUNDING_RATE = "funding_rate"
     OPEN_INTEREST = "open_interest"
     MARK_PRICE = "mark_price"
+    INDEX_PRICE = "index_price"
     SPREAD = "spread"
     ORDER_BOOK = "order_book"
     TRADES = "trades"
@@ -205,6 +206,8 @@ class BaseMarketRecord(BaseModel):
             )
         dtype = str((info.data or {}).get("data_type", "")).strip().lower()
         if raw == "unknown" and dtype == "funding_rate":
+            return raw
+        if raw == "snapshot" and dtype in {"mark_price", "index_price", "open_interest"}:
             return raw
         if raw not in TIMEFRAME_SECONDS:
             raise DataContractError(f"不支持的 timeframe: {v!r}（仅允许 {sorted(TIMEFRAME_SECONDS)}）")
@@ -386,16 +389,12 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("未知周期不得保留非空 funding_interval_hours")
         if self.funding_interval_status == "CONFIRMED" and self.funding_interval_hours is None:
             raise DataContractError("CONFIRMED 周期必须显式提供 funding_interval_hours")
-        if (
-            self.timeframe != "unknown"
-            and self.timeframe.endswith("h")
-            and self.timeframe[:-1].isdigit()
-            and self.funding_interval_hours is not None
-            and f"{self.funding_interval_hours}h" != self.timeframe
-        ):
-            raise DataContractError(
-                f"timeframe ({self.timeframe}) 与 funding_interval_hours ({self.funding_interval_hours}) 冲突"
-            )
+        if self.timeframe != "unknown" and self.funding_interval_hours is not None:
+            expected_tf = f"{self.funding_interval_hours}h"
+            if self.timeframe != expected_tf:
+                raise DataContractError(
+                    f"timeframe ({self.timeframe}) 与 funding_interval_hours ({self.funding_interval_hours}) 冲突"
+                )
         _finalize_derived_identity(self)
         return self
 
@@ -427,6 +426,83 @@ class SpreadSnapshotRecord(BaseMarketRecord):
                 f"spread ({self.spread}) 与 ask - bid ({expected_spread}) 不一致"
             )
         self.spread = expected_spread
+        _finalize_derived_identity(self)
+        return self
+
+
+class MarkPriceRecord(BaseMarketRecord):
+    mark_price: str
+
+    @field_validator("mark_price", mode="before")
+    @classmethod
+    def check_mark_px(cls, v: Any) -> str:
+        d = to_decimal(v, field_name="mark_price")
+        if not d.is_finite() or d <= Decimal("0"):
+            raise DataContractError(f"mark_price 必须为有限正数: {v!r}")
+        return _dec_str(d, "mark_price", quantize_price)
+
+    @model_validator(mode="after")
+    def validate_mark(self) -> "MarkPriceRecord":
+        if self.market_type != "perp":
+            raise DataContractError("MarkPriceRecord 仅适用于 perp 市场")
+        _finalize_derived_identity(self)
+        return self
+
+
+class IndexPriceRecord(BaseMarketRecord):
+    index_price: str
+
+    @field_validator("index_price", mode="before")
+    @classmethod
+    def check_index_px(cls, v: Any) -> str:
+        d = to_decimal(v, field_name="index_price")
+        if not d.is_finite() or d <= Decimal("0"):
+            raise DataContractError(f"index_price 必须为有限正数: {v!r}")
+        return _dec_str(d, "index_price", quantize_price)
+
+    @model_validator(mode="after")
+    def validate_index(self) -> "IndexPriceRecord":
+        if self.market_type != "perp":
+            raise DataContractError("IndexPriceRecord 仅适用于 perp 市场")
+        _finalize_derived_identity(self)
+        return self
+
+
+class OpenInterestMarketRecord(BaseMarketRecord):
+    open_interest: str
+    open_interest_unit: str
+    open_interest_value: str | None = None
+    value_currency: str | None = None
+    period: str | None = None
+
+    @field_validator("open_interest", mode="before")
+    @classmethod
+    def check_oi(cls, v: Any) -> str:
+        d = to_decimal(v, field_name="open_interest")
+        if not d.is_finite() or d < Decimal("0"):
+            raise DataContractError(f"open_interest 必须为有限非负数: {v!r}")
+        return _dec_str(d, "open_interest", quantize_qty)
+
+    @field_validator("open_interest_value", mode="before")
+    @classmethod
+    def check_oi_val(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        d = to_decimal(v, field_name="open_interest_value")
+        if not d.is_finite() or d < Decimal("0"):
+            raise DataContractError(f"open_interest_value 必须为有限非负数: {v!r}")
+        return str(d)
+
+    @model_validator(mode="after")
+    def validate_oi(self) -> "OpenInterestMarketRecord":
+        if self.market_type != "perp":
+            raise DataContractError("OpenInterestMarketRecord 仅适用于 perp 市场")
+        unit = self.open_interest_unit.strip().upper()
+        if unit not in {"BASE", "CONTRACTS", "QUOTE"}:
+            raise DataContractError(f"非法的 open_interest_unit: {self.open_interest_unit!r}")
+        self.open_interest_unit = unit
+        if self.event_time > self.received_time:
+            raise DataContractError("OpenInterest event_time 不得晚于 received_time")
         _finalize_derived_identity(self)
         return self
 
@@ -491,6 +567,22 @@ ARROW_SCHEMAS: dict[str, pa.Schema] = {
             pa.field("spread", pa.string(), nullable=False),
         ]
     ),
+    "mark_price": pa.schema(
+        _BASE_ARROW_FIELDS + [pa.field("mark_price", pa.string(), nullable=False)]
+    ),
+    "index_price": pa.schema(
+        _BASE_ARROW_FIELDS + [pa.field("index_price", pa.string(), nullable=False)]
+    ),
+    "open_interest": pa.schema(
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("open_interest", pa.string(), nullable=False),
+            pa.field("open_interest_unit", pa.string(), nullable=False),
+            pa.field("open_interest_value", pa.string(), nullable=True),
+            pa.field("value_currency", pa.string(), nullable=True),
+            pa.field("period", pa.string(), nullable=True),
+        ]
+    ),
 }
 
 
@@ -506,6 +598,12 @@ def validate_market_row(data_type: str, row: dict[str, Any]) -> dict[str, Any]:
             return OHLCVRecord(**row).model_dump(mode="python")
         if dtype == MarketDataType.FUNDING_RATE.value:
             return FundingRateRecord(**row).model_dump(mode="python")
+        if dtype == MarketDataType.MARK_PRICE.value:
+            return MarkPriceRecord(**row).model_dump(mode="python")
+        if dtype == MarketDataType.INDEX_PRICE.value:
+            return IndexPriceRecord(**row).model_dump(mode="python")
+        if dtype == MarketDataType.OPEN_INTEREST.value:
+            return OpenInterestMarketRecord(**row).model_dump(mode="python")
         return SpreadSnapshotRecord(**row).model_dump(mode="python")
     except ValidationError as exc:
         raise DataContractError(f"行情数据契约校验失败: {exc}") from exc
@@ -552,6 +650,12 @@ def compute_business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any
         )
     if dtype == "spread":
         return (rec["bid_price"], rec["ask_price"], rec["is_final"])
+    if dtype == "mark_price":
+        return (rec["mark_price"], rec["is_final"])
+    if dtype == "index_price":
+        return (rec["index_price"], rec["is_final"])
+    if dtype == "open_interest":
+        return (rec["open_interest"], rec["open_interest_unit"], rec.get("open_interest_value"), rec.get("period"), rec["is_final"])
     return (rec["content_hash"],)
 
 
