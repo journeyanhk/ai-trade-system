@@ -127,6 +127,7 @@ def test_bf_01_02_03_incremental_index_no_full_scan_and_rebuild(tmp_path: Path, 
 
     rebuild_res = store.rebuild_partition_index(
         exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+        mode="normal_recovery",
     )
     assert rebuild_res["state"] == "READY"
     assert rebuild_res["indexed_rows"] == 5
@@ -410,9 +411,8 @@ def test_bf_16_17_pagination_bounds_coverage_status_and_research_eligibility(tmp
     store = _setup_store(tmp_path, "bf16")
     ing = MarketIngestionService(store)
 
-    # BF-16: 交易所返回重复页/越界数据 -> 游标无进展保护，绝不死循环
+    # BF-16: 交易所返回重复页/越界数据 -> R2-P1-03 拒绝无审计跳转，保留异常状态
     def loop_handler(req: httpx.Request) -> httpx.Response:
-        # 故意始终返回同一根超出 [t0, t_end) 的老 K 线
         return httpx.Response(200, json=[_kline(t0 - timedelta(hours=10), "80000")])
 
     ad = BinancePublicAdapter(
@@ -420,7 +420,19 @@ def test_bf_16_17_pagination_bounds_coverage_status_and_research_eligibility(tmp
         clock_fn=lambda: t_end + timedelta(days=1),
     )
     dl = HistoricalBackfillDownloader(adapter=ad, ingestion=ing, page_limit=2)
-    res = dl.run_backfill(
+    with pytest.raises(DataContractError, match="分页异常"):
+        dl.run_backfill(
+            market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+            start_time=t0, end_time=t_end,
+        )
+
+    # 真正空页 [] 结束，且分区覆盖评估为 EMPTY / research_eligible=False
+    ad_empty = BinancePublicAdapter(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[])),
+        clock_fn=lambda: t_end + timedelta(days=1),
+    )
+    dl_empty = HistoricalBackfillDownloader(adapter=ad_empty, ingestion=ing, page_limit=2)
+    res = dl_empty.run_backfill(
         market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
         start_time=t0, end_time=t_end,
     )

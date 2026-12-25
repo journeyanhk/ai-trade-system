@@ -227,8 +227,9 @@ def test_historical_backfill_pagination_resume_checkpoint_and_gaps(tmp_path: Pat
     assert len(jobs) == 1 and jobs[0][1] == "PAUSED_RATE_LIMIT"
     job_id = jobs[0][0]
 
-    # 2. 冷却解除并从断点续传，且模拟检查点回退（写入已成功但游标未提交时重放）
+    # 2. 冷却时间到期并从断点续传，且模拟检查点回退（写入已成功但游标未提交时重放）
     ad.cooldown_until = None
+    now_ref[0] = now_ref[0] + timedelta(minutes=3)
     inject_429_on_second[0] = False
     ckpt.update_checkpoint(job_id, cursor_time=t0, status="PAUSED_RATE_LIMIT", pages_fetched=0, rows_written=0)
     res = dl.resume_job(job_id)
