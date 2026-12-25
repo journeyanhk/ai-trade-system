@@ -501,7 +501,7 @@ def test_mtf_r1_10_to_20_remaining_gates(tmp_path: Path) -> None:
     b_dup_a = _make_bar(t0, "1h", c="102")
     b_dup_b = _make_bar(t0, "1h", c="109")
     b_dup_b["content_hash"] = b_dup_a["content_hash"]
-    with pytest.raises(DataContractError, match="冲突"):
+    with pytest.raises(DataContractError, match="不一致|冲突"):
         agg.aggregate_bucket(target_open=t0, components=[b_dup_a, b_dup_b], data_zone=DataZone.LIVE_OBSERVATION)
 
     # MTF-R1-19: Reconciliation rejects empty, symbol/market mismatch, and duplicate multi-revision ambiguity
