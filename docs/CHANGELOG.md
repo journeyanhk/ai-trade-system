@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.4-patch1] - 2026-12-25 (PHASE 2.4 首次独立审查 P0-01~04 & P1-01~04 整改)
+- `P0-01`：引入受控实际完成时钟 `clock_fn`（默认 `utc_now()`），`OBSERVED_AS_OF` 校验目标 `available_time`/`received_time <= cutoff`。
+- `P0-02`：分离 `compute_as_of`（只读）、`materialize_derived_bars`（发布）、`query_derived_point_in_time`（PIT 查询）、`query_derived_revision_audit`（受控审计）；`aggregate_point_in_time` 默认 `record_derived=False`。
+- `P0-03`：新增独立 `DerivedBarStore`（SQLite WAL + `fcntl.flock` + `RLock`），支持原子发布回滚、并发无重复修订、`A→B→A` 重放幂等与跨进程重启恢复。
+- `P0-04`：受控数据区域绑定、普通研究角色禁用完整审计、全部返回值深拷贝不可变。
+- `P1-01~04`：完整目标 UTC 时间桶与半开区间 `[start_time, end_time)`、独立血缘事件与时点裁剪、强制重算哈希防伪造、6 元身份对账与空输入 `NO_DATA`；新增 `MTF-R1-01`~`20`（全量 `149 passed`，90% 覆盖率）。
+
 ## [0.2.4-dev] - 2026-12-25 (PHASE 2.4 多周期 K 线聚合与 PIT 血缘)
 - 确认关闭 PHASE 2.3（`2f695cefa5637f429710ef28f614de61611d5653`，CI Run `51736996837`）。
 - 新增 `data/aggregation/`（`TimeframeSpec`、`OHLCVAggregator`、`AggregationService`、`AggregationLineage`、`AggregationResult`、`InvalidTimeframeError`、`MissingComponentError`、`reconcile_native_vs_derived`）。
