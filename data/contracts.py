@@ -535,11 +535,17 @@ def compute_business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any
             rec["is_final"],
         )
     if dtype == "funding_rate":
+        nft = rec.get("next_funding_time")
+        nft_iso = (
+            nft.astimezone(timezone.utc).isoformat()
+            if isinstance(nft, datetime)
+            else (str(nft) if nft is not None else None)
+        )
         return (
             rec["funding_rate"],
             rec["rate_kind"],
             rec["is_final"],
-            rec.get("next_funding_time"),
+            nft_iso,
             rec.get("funding_interval_hours"),
             rec.get("funding_interval_status"),
             rec.get("timeframe"),

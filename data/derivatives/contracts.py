@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from core.types import quantize_price, quantize_qty, to_decimal
+from core.types import PrecisionError, quantize_price, quantize_qty, to_decimal
 from data.contracts import DataContractError, VALID_AVAILABILITY_BASES
 
 VALID_OI_UNITS = {"BASE", "CONTRACTS", "QUOTE"}
@@ -37,8 +37,11 @@ def _content_hash(payload: dict[str, Any]) -> str:
 
 def compute_spread_metrics(bid_price: Any, ask_price: Any) -> dict[str, Decimal]:
     """确定性买卖价差指标（分母为 mid_price；比例与 bps 严格分离）。"""
-    bid = to_decimal(bid_price, field_name="bid_price")
-    ask = to_decimal(ask_price, field_name="ask_price")
+    try:
+        bid = to_decimal(bid_price, field_name="bid_price")
+        ask = to_decimal(ask_price, field_name="ask_price")
+    except PrecisionError as exc:
+        raise DataContractError(str(exc)) from exc
     if not bid.is_finite() or not ask.is_finite():
         raise DataContractError("bid_price / ask_price 必须为有限数值")
     if bid <= Decimal("0") or ask < bid:
@@ -57,8 +60,11 @@ def compute_spread_metrics(bid_price: Any, ask_price: Any) -> dict[str, Decimal]
 
 def compute_mark_index_basis(mark_price: Any, index_price: Any) -> dict[str, Decimal]:
     """本地计算的 Mark-Index Basis（不等于交易所官方 Premium Index）。"""
-    mark = to_decimal(mark_price, field_name="mark_price")
-    idx = to_decimal(index_price, field_name="index_price")
+    try:
+        mark = to_decimal(mark_price, field_name="mark_price")
+        idx = to_decimal(index_price, field_name="index_price")
+    except PrecisionError as exc:
+        raise DataContractError(str(exc)) from exc
     if not mark.is_finite() or not idx.is_finite() or mark <= Decimal("0") or idx <= Decimal("0"):
         raise DataContractError(f"非法 mark/index 价格: mark={mark}, index={idx}")
     basis = (mark - idx) / idx
