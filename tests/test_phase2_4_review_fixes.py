@@ -64,7 +64,7 @@ def _make_bar(
             "received_time": rx or (close_dt + timedelta(seconds=5)),
             "source_publish_time": pub,
             "availability_basis": basis,
-            "latency_model_version": None,
+            "latency_model_version": "conservative_v1" if basis == "ESTIMATED_CONSERVATIVE_MODEL" else None,
             "data_version": data_version,
             "is_final": True,
             "open": Decimal(o),

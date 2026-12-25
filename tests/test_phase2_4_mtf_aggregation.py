@@ -233,11 +233,11 @@ def test_mtf_12_13_14_19_21_pit_revision_dedup_and_lineage(tmp_path: Path) -> No
     assert len(r_early) == 1 and r_early[0].status == "INCOMPLETE"
 
     # 05:00 时全部可见 -> COMPLETE v1 (close=102)
-    r_v1 = svc.aggregate_point_in_time(
+    r_v1 = svc.materialize_derived_bars(
         exchange="binance", market_type="spot", symbol="BTCUSDT",
         source_timeframe="1h", target_timeframe="4h",
         decision_time=datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc),
-        actor_role=ActorRole.STRATEGIST_AGENT,
+        actor_role=ActorRole.SYSTEM_CORE,
         query_mode=PITQueryMode.OBSERVED_AS_OF,
     )
     assert r_v1[0].status == "COMPLETE"
@@ -246,11 +246,11 @@ def test_mtf_12_13_14_19_21_pit_revision_dedup_and_lineage(tmp_path: Path) -> No
     assert r_v1[0].record["available_time"] >= datetime(2026, 12, 1, 4, 30, tzinfo=timezone.utc)
 
     # MTF-14: 相同数据重复聚合 -> 不生成重复业务版本
-    r_dup = svc.aggregate_point_in_time(
+    r_dup = svc.materialize_derived_bars(
         exchange="binance", market_type="spot", symbol="BTCUSDT",
         source_timeframe="1h", target_timeframe="4h",
         decision_time=datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc),
-        actor_role=ActorRole.STRATEGIST_AGENT,
+        actor_role=ActorRole.SYSTEM_CORE,
         query_mode=PITQueryMode.OBSERVED_AS_OF,
     )
     assert r_dup[0].record["data_version"] == "v1"
@@ -289,11 +289,11 @@ def test_mtf_12_13_14_19_21_pit_revision_dedup_and_lineage(tmp_path: Path) -> No
     assert Decimal(r_cutoff[0].record["high"]) == Decimal("110")
 
     # 07:00 时修订可见 -> 派生新版本 v2 (high=150)
-    r_v2 = svc.aggregate_point_in_time(
+    r_v2 = svc.materialize_derived_bars(
         exchange="binance", market_type="spot", symbol="BTCUSDT",
         source_timeframe="1h", target_timeframe="4h",
         decision_time=datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc),
-        actor_role=ActorRole.STRATEGIST_AGENT,
+        actor_role=ActorRole.SYSTEM_CORE,
         query_mode=PITQueryMode.OBSERVED_AS_OF,
     )
     assert r_v2[0].record["data_version"] == "v2"
@@ -306,11 +306,11 @@ def test_mtf_12_13_14_19_21_pit_revision_dedup_and_lineage(tmp_path: Path) -> No
         rx=datetime(2026, 12, 1, 7, 30, tzinfo=timezone.utc),
     )
     ing.ingest_records(exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h", records=[rev_noop])
-    r_noop = svc.aggregate_point_in_time(
+    r_noop = svc.materialize_derived_bars(
         exchange="binance", market_type="spot", symbol="BTCUSDT",
         source_timeframe="1h", target_timeframe="4h",
         decision_time=datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc),
-        actor_role=ActorRole.STRATEGIST_AGENT,
+        actor_role=ActorRole.SYSTEM_CORE,
         query_mode=PITQueryMode.OBSERVED_AS_OF,
     )
     assert r_noop[0].record["data_version"] == "v2"  # 不制造重复业务版本
