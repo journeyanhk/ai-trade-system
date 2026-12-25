@@ -24,10 +24,11 @@ def resample_oi_state(
     bucket_start: datetime,
     bucket_end: datetime,
     decision_time: datetime,
+    strict_pit: bool = True,
 ) -> OpenInterestRecord | None:
     """返回指定时间桶 [bucket_start, bucket_end) 内、在 decision_time 已可见的最后一条 OI 状态快照。
 
-    严禁将多条 OI 相加，严禁使用 bucket_end 之后或 decision_time 之后的未来 OI 回填。
+    P1-01: 禁止混合不同交易所/市场/标的/单位/周期，严禁在严格研究模式下使用 UNVERIFIED/ESTIMATED。
     """
     b_start = bucket_start.astimezone(timezone.utc)
     b_end = bucket_end.astimezone(timezone.utc)
@@ -36,9 +37,21 @@ def resample_oi_state(
         raise ValueError("bucket_end 必须严格晚于 bucket_start")
     if not records:
         return None
+    if len({r.exchange for r in records}) > 1:
+        raise ValueError("禁止混合不同交易所 OI 重采样")
+    if len({r.market_type for r in records}) > 1:
+        raise ValueError("禁止混合不同市场类型 OI 重采样")
+    if len({r.symbol for r in records}) > 1:
+        raise ValueError("禁止混合不同标的 OI 重采样")
     units = {r.open_interest_unit for r in records}
     if len(units) > 1:
         raise ValueError(f"禁止混合不同 OI 单位重采样: {sorted(units)}")
+    if len({r.period for r in records}) > 1:
+        raise ValueError("禁止混合不同 OI period 重采样")
+    if strict_pit:
+        for r in records:
+            if r.availability_basis in {"UNVERIFIED_FINAL_ONLY", "ESTIMATED_CONSERVATIVE_MODEL"}:
+                raise ValueError(f"P1-01: 严格研究 OI 重采样禁止使用 {r.availability_basis}")
 
     eligible = [
         r
@@ -49,5 +62,5 @@ def resample_oi_state(
     ]
     if not eligible:
         return None
-    eligible.sort(key=lambda r: (r.event_time, r.received_time))
+    eligible.sort(key=lambda r: (r.event_time, r.received_time, r.data_version))
     return eligible[-1]

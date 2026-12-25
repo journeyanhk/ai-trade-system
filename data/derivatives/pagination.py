@@ -68,8 +68,14 @@ class FundingHistoryPaginator:
                 if ev_t not in seen_events:
                     seen_events[ev_t] = row
                     valid_new += 1
-                elif seen_events[ev_t].get("funding_rate") != row.get("funding_rate"):
-                    raise ValueError(f"相同结算时间 {ev_t.isoformat()} 出现冲突资金费率")
+                else:
+                    prev_row = seen_events[ev_t]
+                    if (
+                        prev_row.get("funding_rate") != row.get("funding_rate")
+                        or prev_row.get("mark_price") != row.get("mark_price")
+                        or prev_row.get("settlement_price") != row.get("settlement_price")
+                    ):
+                        raise ValueError(f"相同结算时间 {ev_t.isoformat()} 出现冲突资金费率或结算价格")
                 if max_ev is None or ev_t > max_ev:
                     max_ev = ev_t
 
@@ -90,11 +96,14 @@ class FundingHistoryPaginator:
             else:
                 cursor = next_cursor
 
+        if pages >= self.max_pages and cursor < e_utc and stop_reason == "REACHED_END":
+            stop_reason = "MAX_PAGES_REACHED"
         records = [seen_events[t] for t in sorted(seen_events)]
         return {
             "symbol": sym_norm,
             "records": records,
             "pages_fetched": pages,
             "stop_reason": stop_reason,
+            "next_cursor": cursor if cursor < e_utc else None,
             "coverage_confirmed": False,  # 空页不能直接证明历史完整
         }

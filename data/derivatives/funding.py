@@ -17,6 +17,28 @@ def _ensure_utc(dt: datetime, name: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def compute_funding_economic_event_id(
+    *,
+    exchange: str,
+    market_type: str,
+    symbol: str,
+    settlement_time: datetime,
+    economic_event_kind: str = "SETTLED",
+) -> str:
+    """P0-03: 稳定经济事件身份（独立于 timeframe、周期证据、来源可信度与修订号）。"""
+    ts = _ensure_utc(settlement_time, "settlement_time")
+    raw = "|".join(
+        [
+            exchange.strip().lower(),
+            market_type.strip().lower(),
+            symbol.strip().upper(),
+            ts.isoformat(),
+            economic_event_kind.strip().upper(),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 @dataclass(frozen=True)
 class FundingIntervalEvidence:
     """单条 Funding 结算周期证据记录。"""
