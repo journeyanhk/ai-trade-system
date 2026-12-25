@@ -64,13 +64,20 @@ class SharedWeightRateLimiter:
 
     def get_cooldown(self, scope: str = "default") -> datetime | None:
         with self._lock:
-            return self._cooldowns.get(scope)
+            sc = self._cooldowns.get(scope)
+            glob = self._cooldowns.get("__ip_global__")
+            if sc is None:
+                return glob
+            if glob is None:
+                return sc
+            return max(sc, glob)
 
-    def set_cooldown(self, until_dt: datetime, scope: str = "default") -> None:
+    def set_cooldown(self, until_dt: datetime, scope: str = "default", *, ip_global: bool = False) -> None:
+        target_scope = "__ip_global__" if ip_global else scope
         with self._lock:
-            cur = self._cooldowns.get(scope)
+            cur = self._cooldowns.get(target_scope)
             if cur is None or until_dt > cur:
-                self._cooldowns[scope] = until_dt
+                self._cooldowns[target_scope] = until_dt
 
     def update_from_headers(
         self,
