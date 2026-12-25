@@ -128,25 +128,55 @@ class BinancePublicAdapter(ExchangeAdapter):
         except (ValueError, TypeError):
             return fallback
 
-    def _get_json(self, base_url: str, path: str, params: dict[str, Any] | None = None, *, weight: int = 1) -> Any:
+    @staticmethod
+    def _endpoint_weight(base_url: str, path: str, params: dict[str, Any] | None = None) -> tuple[str, int]:
+        """依据 Binance 官方公开端点权重表返回 (scope, weight)。"""
+        is_perp = base_url == PERP_BASE_URL
+        scope = "binance_perp" if is_perp else "binance_spot"
+        p = params or {}
+        if path == "/api/v3/klines":
+            return scope, 2
+        if path == "/fapi/v1/klines":
+            lim = int(p.get("limit", 500))
+            if lim < 100:
+                return scope, 1
+            if lim < 500:
+                return scope, 2
+            if lim <= 1000:
+                return scope, 5
+            return scope, 10
+        if path == "/api/v3/exchangeInfo":
+            return scope, 20
+        if path == "/fapi/v1/exchangeInfo":
+            return scope, 1
+        if path in {"/api/v3/ticker/bookTicker", "/fapi/v1/ticker/bookTicker"}:
+            return scope, 2 if "symbol" in p else (5 if is_perp else 4)
+        if path == "/fapi/v1/premiumIndex":
+            return scope, 1 if "symbol" in p else 10
+        if path in {"/fapi/v1/fundingRate", "/api/v3/time", "/fapi/v1/time"}:
+            return scope, 1
+        return scope, 1
+
+    def _get_json(self, base_url: str, path: str, params: dict[str, Any] | None = None) -> Any:
         now = self._clock_fn()
         if self.cooldown_until is not None and now < self.cooldown_until:
             raise ExchangeRateLimitError(
                 f"Binance 处于 HTTP 418 冷却受限状态至 {self.cooldown_until.isoformat()}，拒绝阻塞请求: {path}"
             )
 
+        scope, weight = self._endpoint_weight(base_url, path, params)
         url = f"{base_url}{path}"
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 if self._rate_limiter is not None:
                     try:
-                        self._rate_limiter.acquire(weight)
+                        self._rate_limiter.acquire(weight, scope=scope)
                     except SharedRateLimitExceededError as exc:
                         raise ExchangeRateLimitError(str(exc)) from exc
                 resp = self._client.get(url, params=params)
                 if self._rate_limiter is not None:
-                    self._rate_limiter.update_from_headers(resp.headers)
+                    self._rate_limiter.update_from_headers(resp.headers, scope=scope, now=self._clock_fn())
                 if resp.status_code == 418:
                     cooldown_sec = self._parse_retry_after(
                         resp.headers.get("Retry-After"), self.default_418_cooldown_seconds
@@ -154,7 +184,7 @@ class BinancePublicAdapter(ExchangeAdapter):
                     until_dt = self._clock_fn() + timedelta(seconds=cooldown_sec)
                     self.cooldown_until = until_dt
                     if self._rate_limiter is not None:
-                        self._rate_limiter.set_cooldown(until_dt)
+                        self._rate_limiter.set_cooldown(until_dt, scope=scope)
                     raise ExchangeRateLimitError(
                         f"Binance 触发 HTTP 418 IP 封禁预警，进入 {cooldown_sec}s 冷却受限状态: {path}"
                     )
@@ -163,11 +193,11 @@ class BinancePublicAdapter(ExchangeAdapter):
                         resp.headers.get("Retry-After"),
                         self.backoff_base_seconds * (2**attempt),
                     )
+                    until_dt = self._clock_fn() + timedelta(seconds=delay)
+                    if self._rate_limiter is not None:
+                        self._rate_limiter.set_cooldown(until_dt, scope=scope)
                     if delay > self.max_retry_wait_seconds:
-                        until_dt = self._clock_fn() + timedelta(seconds=delay)
                         self.cooldown_until = until_dt
-                        if self._rate_limiter is not None:
-                            self._rate_limiter.set_cooldown(until_dt)
                         raise ExchangeRateLimitError(
                             f"Binance HTTP 429 Retry-After ({delay}s) 超过最大等待阈值 {self.max_retry_wait_seconds}s，进入非阻塞冷却: {path}"
                         )
