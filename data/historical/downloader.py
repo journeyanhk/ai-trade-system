@@ -19,7 +19,7 @@ from core.time_utils import utc_now
 from data.collectors.base import ExchangeRateLimitError
 from data.collectors.binance import BinancePublicAdapter
 from data.collectors.ingestion import MarketIngestionService
-from data.collectors.rate_limiter import SharedWeightRateLimiter
+from data.collectors.rate_limiter import SharedWeightRateLimiter, get_shared_rate_limiter
 from data.contracts import AvailabilityBasis, DataContractError, TIMEFRAME_SECONDS
 
 
@@ -195,6 +195,7 @@ class BackfillCheckpointStore:
                 "download_status": r[9],
                 "pages_fetched": int(r[10]),
                 "rows_written": int(r[11]),
+                "logical_committed_rows": int(r[11]),
                 "availability_basis": r[12],
                 "latency_model_version": r[13],
                 "estimated_latency_seconds": r[14],
@@ -315,7 +316,8 @@ class HistoricalBackfillDownloader:
     ) -> None:
         self.adapter = adapter
         if self.adapter._rate_limiter is None:
-            self.adapter._rate_limiter = shared_rate_limiter or SharedWeightRateLimiter(
+            self.adapter._rate_limiter = shared_rate_limiter or get_shared_rate_limiter(
+                self.adapter.exchange_name,
                 clock_fn=self.adapter._clock_fn,
                 sleep_fn=self.adapter._sleep_fn,
             )
@@ -336,6 +338,40 @@ class HistoricalBackfillDownloader:
             raise DataContractError("start_time 必须严格早于 end_time")
         return s_utc, e_utc
 
+    def _validate_job_semantics(
+        self,
+        *,
+        data_type: str,
+        timeframe: str,
+        start_time: datetime,
+        end_time: datetime,
+        cursor_time: datetime | None = None,
+    ) -> int:
+        """R3-P1-02: 新建与恢复任务统一执行语义边界校验。"""
+        dtype_norm = data_type.strip().lower()
+        if dtype_norm != "ohlcv":
+            raise DataContractError(
+                f"R3-P1-02 限制：当前阶段正式历史批量下载仅限制为 ohlcv（拒绝 {dtype_norm!r}）"
+            )
+        tf_sec = TIMEFRAME_SECONDS.get(timeframe)
+        if tf_sec is None:
+            raise DataContractError(f"历史回补不支持的周期: {timeframe!r}")
+        for label, dt in (("start_time", start_time), ("end_time", end_time)):
+            if int(dt.timestamp()) % tf_sec != 0 or dt.microsecond != 0:
+                raise DataContractError(
+                    f"{label} ({dt.isoformat()}) 未对齐周期 {timeframe} 边界"
+                )
+        if cursor_time is not None:
+            if int(cursor_time.timestamp()) % tf_sec != 0 or cursor_time.microsecond != 0:
+                raise DataContractError(
+                    f"cursor_time ({cursor_time.isoformat()}) 未对齐周期 {timeframe} 边界"
+                )
+            if not (start_time <= cursor_time <= end_time):
+                raise DataContractError(
+                    f"cursor_time ({cursor_time.isoformat()}) 越出任务区间 [{start_time.isoformat()}, {end_time.isoformat()}]"
+                )
+        return tf_sec
+
     def run_backfill(
         self,
         *,
@@ -349,18 +385,9 @@ class HistoricalBackfillDownloader:
         estimated_latency_seconds: float | None = None,
     ) -> dict[str, Any]:
         s_utc, e_utc = self._validate_range(start_time, end_time)
-        dtype_norm = data_type.strip().lower()
-        if dtype_norm != "ohlcv":
-            raise DataContractError(
-                f"R2-P1-03 限制：当前阶段正式历史批量下载仅限制为 ohlcv（{dtype_norm!r} 缺少周期确认依据，禁止自动批量回补）"
-            )
-        tf_sec = TIMEFRAME_SECONDS.get(timeframe)
-        if tf_sec is None:
-            raise DataContractError(f"历史回补不支持的周期: {timeframe!r}")
-        if int(s_utc.timestamp()) % tf_sec != 0 or int(e_utc.timestamp()) % tf_sec != 0 or s_utc.microsecond != 0 or e_utc.microsecond != 0:
-            raise DataContractError(
-                f"起止时间 [{s_utc.isoformat()}, {e_utc.isoformat()}) 未对齐周期 {timeframe} 边界"
-            )
+        self._validate_job_semantics(
+            data_type=data_type, timeframe=timeframe, start_time=s_utc, end_time=e_utc
+        )
         if (e_utc - s_utc) > timedelta(days=self.max_span_days_per_job):
             raise DataContractError(
                 f"单次历史下载跨度 {(e_utc - s_utc).days} 天超过上限 {self.max_span_days_per_job} 天，请分段下载"
@@ -408,6 +435,7 @@ class HistoricalBackfillDownloader:
                 raise DataContractError("任务恢复禁止修改已持久化的数据可信模式或延迟模型参数")
 
             cursor = job["cursor_time"]
+            start_time = job["start_time"]
             end_time = job["end_time"]
             pages_fetched = job["pages_fetched"]
             rows_written = job["rows_written"]
@@ -416,10 +444,13 @@ class HistoricalBackfillDownloader:
             mtype = job["market_type"]
             sym = job["symbol"]
             eff_limit = job["page_limit"]
-            tf_sec = TIMEFRAME_SECONDS.get(tf)
-            if tf_sec is None:
-                raise DataContractError(f"历史回补不支持的周期: {tf!r}")
+            tf_sec = self._validate_job_semantics(
+                data_type=dtype, timeframe=tf,
+                start_time=start_time, end_time=end_time, cursor_time=cursor,
+            )
             step_delta = timedelta(seconds=tf_sec)
+            attempt_inserted_rows = 0
+            duplicate_hit_rows = 0
 
             self.checkpoint_store.update_checkpoint(
                 job_id, cursor_time=cursor, status="RUNNING",
@@ -485,7 +516,10 @@ class HistoricalBackfillDownloader:
                         timeframe=tf,
                         records=valid_rows,
                     )
-                    rows_written += int(res.get("inserted_rows", 0))
+                    ins_cnt = int(res.get("inserted_rows", 0))
+                    rows_written += ins_cnt
+                    attempt_inserted_rows += ins_cnt
+                    duplicate_hit_rows += max(len(valid_rows) - ins_cnt, 0)
                     max_ev = valid_rows[-1]["event_time"]
                     if max_ev < cursor:
                         raise DataContractError(
@@ -498,11 +532,34 @@ class HistoricalBackfillDownloader:
                         pages_fetched=pages_fetched, rows_written=rows_written,
                     )
 
+                # R3-P1-01: 完成时核算逻辑任务实际已提交唯一事件数，区分累计与本次尝试新增
+                committed_files = self.ingestion.store._committed_parquet_files(
+                    exchange=self.adapter.exchange_name, market_type=mtype,
+                    symbol=sym, data_type=dtype, timeframe=tf,
+                )
+                logical_committed = rows_written
+                if committed_files:
+                    con = duckdb.connect(str(self.ingestion.store.duckdb_path))
+                    try:
+                        con.execute("SET TimeZone='UTC'")
+                        c_row = con.execute(
+                            "SELECT COUNT(DISTINCT event_time) FROM read_parquet(?) WHERE is_final = TRUE AND event_time >= ? AND event_time < ?",
+                            [committed_files, start_time, end_time],
+                        ).fetchone()
+                        if c_row and int(c_row[0] or 0) > logical_committed:
+                            logical_committed = int(c_row[0])
+                    finally:
+                        con.close()
+
                 self.checkpoint_store.update_checkpoint(
                     job_id, cursor_time=cursor, status="COMPLETED",
                     pages_fetched=pages_fetched, rows_written=rows_written,
                 )
-                return self.checkpoint_store.get_job(job_id)  # type: ignore[return-value]
+                final_job = self.checkpoint_store.get_job(job_id)  # type: ignore[assignment]
+                final_job["logical_committed_rows"] = logical_committed
+                final_job["attempt_inserted_rows"] = attempt_inserted_rows
+                final_job["duplicate_hit_rows"] = duplicate_hit_rows
+                return final_job
             except ExchangeRateLimitError as exc:
                 self.checkpoint_store.update_checkpoint(
                     job_id, cursor_time=cursor, status="PAUSED_RATE_LIMIT",
@@ -728,7 +785,8 @@ class HistoricalBackfillDownloader:
             symbol=sym, data_type=data_type, timeframe=timeframe,
         )
         actual_unique = 0
-        trusted_pit_events = 0
+        observed_live_events = 0
+        reconstructed_events = 0
         if committed_files:
             con = duckdb.connect(str(self.ingestion.store.duckdb_path))
             try:
@@ -737,7 +795,8 @@ class HistoricalBackfillDownloader:
                     """
                     SELECT
                         COUNT(DISTINCT event_time),
-                        COUNT(DISTINCT CASE WHEN availability_basis IN ('OBSERVED_LIVE', 'EXCHANGE_HISTORY_RECONSTRUCTED') THEN event_time END)
+                        COUNT(DISTINCT CASE WHEN availability_basis = 'OBSERVED_LIVE' THEN event_time END),
+                        COUNT(DISTINCT CASE WHEN availability_basis = 'EXCHANGE_HISTORY_RECONSTRUCTED' THEN event_time END)
                     FROM read_parquet(?)
                     WHERE is_final = TRUE AND event_time >= ? AND event_time < ?
                     """,
@@ -745,7 +804,8 @@ class HistoricalBackfillDownloader:
                 ).fetchone()
                 if row:
                     actual_unique = int(row[0] or 0)
-                    trusted_pit_events = int(row[1] or 0)
+                    observed_live_events = int(row[1] or 0)
+                    reconstructed_events = int(row[2] or 0)
             finally:
                 con.close()
 
@@ -770,9 +830,12 @@ class HistoricalBackfillDownloader:
             and not missing
         )
         exploratory_eligible = archive_complete and not unavail
+        observed_complete = archive_complete and (observed_live_events == expected_rows)
+        reconstructed_complete = archive_complete and (reconstructed_events == expected_rows)
+        # R3-P1-03: 严禁将两种 PIT 来源并集覆盖率混为一谈；单一严格模式必须自身完整覆盖
         verified_pit_eligible = (
             exploratory_eligible
-            and trusted_pit_events == expected_rows
+            and (observed_complete or reconstructed_complete)
         )
         return {
             "partition_key": pkey,
@@ -785,6 +848,9 @@ class HistoricalBackfillDownloader:
             "coverage_status": cov_status,
             "integrity_status": integrity["integrity_status"],
             "archive_complete": archive_complete,
+            "observed_source_coverage_complete": observed_complete,
+            "reconstructed_source_coverage_complete": reconstructed_complete,
+            "eligible_for_exploratory_derivation": exploratory_eligible,
             "exploratory_research_eligible": exploratory_eligible,
             "verified_pit_eligible": verified_pit_eligible,
             "research_eligible": verified_pit_eligible,

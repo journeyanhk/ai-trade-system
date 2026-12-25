@@ -125,6 +125,9 @@ def test_r3_bf_01_02_03_04_sqlite_journal_consistency_and_safe_recovery(tmp_path
         store.index_store._append_journal = orig_append  # type: ignore[assignment]
 
     store2 = DuckDBParquetStore(store.duckdb_path, store.parquet_root)
+    initialize_trusted_data_store(
+        store2, config=load_and_validate_config_dir(Path("./config")), actor_role=ActorRole.SYSTEM_CORE, freeze=True
+    )
     pit_all = store2.query_point_in_time(
         exchange="binance", market_type="spot", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
         decision_time=t1 + timedelta(hours=2), actor_role=ActorRole.HUNTER_AGENT,
@@ -218,6 +221,8 @@ def test_r3_bf_07_08_out_of_order_weight_ack_and_shared_downloader_budget(tmp_pa
     assert limiter.current_weight("binance_spot") >= 592
 
     # R3-BF-08: 两个独立正式 Downloader 默认共享同一 Spot 预算与 429/418 冷却，B 不会真正发出 HTTP 请求
+    from data.collectors.rate_limiter import reset_shared_rate_limiters_for_test
+    reset_shared_rate_limiters_for_test()
     st = _setup_store(tmp_path, "r3_bf08")
     ing = MarketIngestionService(st)
     b_http_calls = [0]
