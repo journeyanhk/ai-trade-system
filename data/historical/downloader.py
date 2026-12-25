@@ -23,6 +23,60 @@ from data.collectors.rate_limiter import SharedWeightRateLimiter, get_shared_rat
 from data.contracts import AvailabilityBasis, DataContractError, TIMEFRAME_SECONDS
 
 
+class SchedulerAlreadyRunningError(RuntimeError):
+    """FINAL-GATE-02: 同一部署环境已存在运行中的正式历史下载调度进程。"""
+
+
+class FormalSchedulerLock:
+    """FINAL-GATE-02: 单一正式历史下载调度进程 OS 级非阻塞互斥锁（flock）。"""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = Path(lock_path)
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh: Any | None = None
+
+    def __enter__(self) -> "FormalSchedulerLock":
+        fh = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            fh.close()
+            raise SchedulerAlreadyRunningError(
+                f"正式历史下载调度锁已被占用 ({self.lock_path})，拒绝启动第二个调度进程"
+            ) from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={threading.get_ident()}\n")
+        fh.flush()
+        self._fh = fh
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
+def run_formal_backfill_job(
+    downloader: "HistoricalBackfillDownloader",
+    *,
+    job_id: str | None = None,
+    lock_path: Path | None = None,
+    **run_kwargs: Any,
+) -> dict[str, Any]:
+    """FINAL-GATE-02: 正式历史下载调度进程唯一运行入口（先取 OS 进程锁，再允许发首个 HTTP 请求）。"""
+    effective_lock = lock_path or (
+        downloader.ingestion.store.parquet_root / "_metadata" / "formal_backfill_scheduler.lock"
+    )
+    with FormalSchedulerLock(effective_lock):
+        if job_id is not None:
+            return downloader.resume_job(job_id)
+        return downloader.run_backfill(**run_kwargs)
+
+
 class BackfillCheckpointStore:
     """历史回补任务状态、断点游标与缺失审计持久化存储（SQLite WAL）。"""
 
@@ -89,6 +143,11 @@ class BackfillCheckpointStore:
                     estimated_latency_seconds REAL,
                     page_limit INTEGER NOT NULL DEFAULT 500,
                     error_message TEXT,
+                    attempt_inserted_rows INTEGER NOT NULL DEFAULT 0,
+                    duplicate_hit_rows INTEGER NOT NULL DEFAULT 0,
+                    pre_existing_events INTEGER,
+                    job_committed_rows INTEGER,
+                    archive_unique_events INTEGER,
                     updated_at TEXT NOT NULL
                 );
 
@@ -112,6 +171,16 @@ class BackfillCheckpointStore:
                 con.execute("ALTER TABLE backfill_jobs ADD COLUMN estimated_latency_seconds REAL")
             if "page_limit" not in cols:
                 con.execute("ALTER TABLE backfill_jobs ADD COLUMN page_limit INTEGER NOT NULL DEFAULT 500")
+            if "attempt_inserted_rows" not in cols:
+                con.execute("ALTER TABLE backfill_jobs ADD COLUMN attempt_inserted_rows INTEGER NOT NULL DEFAULT 0")
+            if "duplicate_hit_rows" not in cols:
+                con.execute("ALTER TABLE backfill_jobs ADD COLUMN duplicate_hit_rows INTEGER NOT NULL DEFAULT 0")
+            if "pre_existing_events" not in cols:
+                con.execute("ALTER TABLE backfill_jobs ADD COLUMN pre_existing_events INTEGER")
+            if "job_committed_rows" not in cols:
+                con.execute("ALTER TABLE backfill_jobs ADD COLUMN job_committed_rows INTEGER")
+            if "archive_unique_events" not in cols:
+                con.execute("ALTER TABLE backfill_jobs ADD COLUMN archive_unique_events INTEGER")
             con.commit()
         finally:
             con.close()
@@ -130,6 +199,7 @@ class BackfillCheckpointStore:
         latency_model_version: str | None = None,
         estimated_latency_seconds: float | None = None,
         page_limit: int = 500,
+        pre_existing_events: int | None = None,
     ) -> str:
         job_id = f"bf_{uuid.uuid4().hex[:12]}"
         now_iso = utc_now().isoformat()
@@ -141,8 +211,9 @@ class BackfillCheckpointStore:
                 (job_id, exchange, market_type, symbol, data_type, timeframe,
                  start_time, end_time, cursor_time, status, pages_fetched, rows_written,
                  availability_basis, latency_model_version, estimated_latency_seconds, page_limit,
-                 error_message, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?, ?, ?, ?, NULL, ?)
+                 error_message, attempt_inserted_rows, duplicate_hit_rows,
+                 pre_existing_events, job_committed_rows, archive_unique_events, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?, ?, ?, ?, NULL, 0, 0, ?, NULL, NULL, ?)
                 """,
                 [
                     job_id,
@@ -158,6 +229,7 @@ class BackfillCheckpointStore:
                     latency_model_version,
                     estimated_latency_seconds,
                     page_limit,
+                    pre_existing_events,
                     now_iso,
                 ],
             )
@@ -174,13 +246,16 @@ class BackfillCheckpointStore:
                 SELECT job_id, exchange, market_type, symbol, data_type, timeframe,
                        start_time, end_time, cursor_time, status, pages_fetched, rows_written,
                        availability_basis, latency_model_version, estimated_latency_seconds, page_limit,
-                       error_message, updated_at
+                       error_message, attempt_inserted_rows, duplicate_hit_rows,
+                       pre_existing_events, job_committed_rows, archive_unique_events, updated_at
                 FROM backfill_jobs WHERE job_id = ?
                 """,
                 [job_id],
             ).fetchone()
             if not r:
                 return None
+            job_committed = int(r[20]) if r[20] is not None else "UNKNOWN"
+            archive_unique = int(r[21]) if r[21] is not None else "UNKNOWN"
             return {
                 "job_id": r[0],
                 "exchange": r[1],
@@ -195,13 +270,18 @@ class BackfillCheckpointStore:
                 "download_status": r[9],
                 "pages_fetched": int(r[10]),
                 "rows_written": int(r[11]),
-                "logical_committed_rows": int(r[11]),
+                "attempt_inserted_rows": int(r[17]),
+                "duplicate_hit_rows": int(r[18]),
+                "pre_existing_events": int(r[19]) if r[19] is not None else None,
+                "job_committed_rows": job_committed,
+                "archive_unique_events": archive_unique,
+                "logical_committed_rows": job_committed if job_committed != "UNKNOWN" else int(r[11]),
                 "availability_basis": r[12],
                 "latency_model_version": r[13],
                 "estimated_latency_seconds": r[14],
                 "page_limit": int(r[15]),
                 "error_message": r[16],
-                "updated_at": datetime.fromisoformat(r[17]).astimezone(timezone.utc),
+                "updated_at": datetime.fromisoformat(r[22]).astimezone(timezone.utc),
             }
         finally:
             con.close()
@@ -214,28 +294,47 @@ class BackfillCheckpointStore:
         status: str,
         pages_fetched: int,
         rows_written: int,
+        attempt_inserted_rows: int | None = None,
+        duplicate_hit_rows: int | None = None,
+        job_committed_rows: int | None = None,
+        archive_unique_events: int | None = None,
         error_message: str | None = None,
     ) -> None:
         con = self._connect()
         try:
-            # R2-P1-01: 原子 CAS 保护已完成任务不被旧 Worker 覆盖，并保持 cursor_time 单调递增
+            # R2-P1-01 / FINAL-P1: 原子 CAS 保护已完成任务不被旧 Worker 覆盖，并持久化完整统计口径
+            sets = [
+                "cursor_time = ?",
+                "status = ?",
+                "pages_fetched = ?",
+                "rows_written = ?",
+                "error_message = ?",
+                "updated_at = ?",
+            ]
+            params: list[Any] = [
+                cursor_time.astimezone(timezone.utc).isoformat(),
+                status,
+                pages_fetched,
+                rows_written,
+                error_message,
+                utc_now().isoformat(),
+            ]
+            if attempt_inserted_rows is not None:
+                sets.append("attempt_inserted_rows = ?")
+                params.append(int(attempt_inserted_rows))
+            if duplicate_hit_rows is not None:
+                sets.append("duplicate_hit_rows = ?")
+                params.append(int(duplicate_hit_rows))
+            if job_committed_rows is not None:
+                sets.append("job_committed_rows = ?")
+                params.append(int(job_committed_rows))
+            if archive_unique_events is not None:
+                sets.append("archive_unique_events = ?")
+                params.append(int(archive_unique_events))
+            params.extend([job_id, cursor_time.astimezone(timezone.utc).isoformat()])
             con.execute(
-                """
-                UPDATE backfill_jobs
-                SET cursor_time = ?, status = ?, pages_fetched = ?, rows_written = ?,
-                    error_message = ?, updated_at = ?
-                WHERE job_id = ? AND status != 'COMPLETED' AND cursor_time <= ?
-                """,
-                [
-                    cursor_time.astimezone(timezone.utc).isoformat(),
-                    status,
-                    pages_fetched,
-                    rows_written,
-                    error_message,
-                    utc_now().isoformat(),
-                    job_id,
-                    cursor_time.astimezone(timezone.utc).isoformat(),
-                ],
+                f"UPDATE backfill_jobs SET {', '.join(sets)} WHERE job_id = ? AND status != 'COMPLETED' AND cursor_time <= ?",
+                params,
             )
             con.commit()
         finally:
@@ -397,11 +496,33 @@ class HistoricalBackfillDownloader:
             if latency_model_version is not None and estimated_latency_seconds is not None
             else AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
         )
+        mtype_norm = market_type.strip().lower()
+        sym_norm = symbol.upper()
+        dtype_norm = data_type.strip().lower()
+        pre_existing = 0
+        try:
+            committed_files = self.ingestion.store._committed_parquet_files(
+                exchange=self.adapter.exchange_name, market_type=mtype_norm,
+                symbol=sym_norm, data_type=dtype_norm, timeframe=timeframe,
+            )
+            if committed_files:
+                con = duckdb.connect(str(self.ingestion.store.duckdb_path))
+                try:
+                    con.execute("SET TimeZone='UTC'")
+                    c_row = con.execute(
+                        "SELECT COUNT(DISTINCT event_time) FROM read_parquet(?) WHERE is_final = TRUE AND event_time >= ? AND event_time < ?",
+                        [committed_files, s_utc, e_utc],
+                    ).fetchone()
+                    pre_existing = int(c_row[0] or 0) if c_row else 0
+                finally:
+                    con.close()
+        except DataContractError:
+            pre_existing = None  # type: ignore[assignment]
         job_id = self.checkpoint_store.create_job(
             exchange=self.adapter.exchange_name,
-            market_type=market_type.strip().lower(),
-            symbol=symbol.upper(),
-            data_type=data_type.strip().lower(),
+            market_type=mtype_norm,
+            symbol=sym_norm,
+            data_type=dtype_norm,
             timeframe=timeframe,
             start_time=s_utc,
             end_time=e_utc,
@@ -409,6 +530,7 @@ class HistoricalBackfillDownloader:
             latency_model_version=latency_model_version,
             estimated_latency_seconds=estimated_latency_seconds,
             page_limit=self.page_limit,
+            pre_existing_events=pre_existing,
         )
         return self.resume_job(job_id)
 
@@ -532,12 +654,12 @@ class HistoricalBackfillDownloader:
                         pages_fetched=pages_fetched, rows_written=rows_written,
                     )
 
-                # R3-P1-01: 完成时核算逻辑任务实际已提交唯一事件数，区分累计与本次尝试新增
+                # R3-P1-01 / FINAL-P1: 完成时核算并持久化逻辑任务统计口径与归档唯一事件数
                 committed_files = self.ingestion.store._committed_parquet_files(
                     exchange=self.adapter.exchange_name, market_type=mtype,
                     symbol=sym, data_type=dtype, timeframe=tf,
                 )
-                logical_committed = rows_written
+                archive_unique = 0
                 if committed_files:
                     con = duckdb.connect(str(self.ingestion.store.duckdb_path))
                     try:
@@ -546,20 +668,27 @@ class HistoricalBackfillDownloader:
                             "SELECT COUNT(DISTINCT event_time) FROM read_parquet(?) WHERE is_final = TRUE AND event_time >= ? AND event_time < ?",
                             [committed_files, start_time, end_time],
                         ).fetchone()
-                        if c_row and int(c_row[0] or 0) > logical_committed:
-                            logical_committed = int(c_row[0])
+                        archive_unique = int(c_row[0] or 0) if c_row else 0
                     finally:
                         con.close()
+                pre_existing_val = job.get("pre_existing_events")
+                if pre_existing_val is not None:
+                    job_committed_val: int | None = max(archive_unique - int(pre_existing_val), rows_written)
+                else:
+                    job_committed_val = None
 
                 self.checkpoint_store.update_checkpoint(
-                    job_id, cursor_time=cursor, status="COMPLETED",
-                    pages_fetched=pages_fetched, rows_written=rows_written,
+                    job_id,
+                    cursor_time=cursor,
+                    status="COMPLETED",
+                    pages_fetched=pages_fetched,
+                    rows_written=rows_written,
+                    attempt_inserted_rows=attempt_inserted_rows,
+                    duplicate_hit_rows=duplicate_hit_rows,
+                    job_committed_rows=job_committed_val,
+                    archive_unique_events=archive_unique,
                 )
-                final_job = self.checkpoint_store.get_job(job_id)  # type: ignore[assignment]
-                final_job["logical_committed_rows"] = logical_committed
-                final_job["attempt_inserted_rows"] = attempt_inserted_rows
-                final_job["duplicate_hit_rows"] = duplicate_hit_rows
-                return final_job
+                return self.checkpoint_store.get_job(job_id)  # type: ignore[return-value]
             except ExchangeRateLimitError as exc:
                 self.checkpoint_store.update_checkpoint(
                     job_id, cursor_time=cursor, status="PAUSED_RATE_LIMIT",
@@ -741,7 +870,19 @@ class HistoricalBackfillDownloader:
             for tf in sorted(base_dir.glob("*/.tmp_part_*.parquet")):
                 tmp_files.append(str(tf))
 
-        has_issue = bool(missing_files or corrupted_files or orphan_files or tmp_files)
+        committed_corrupted = bool(missing_files or corrupted_files)
+        has_issue = bool(committed_corrupted or orphan_files or tmp_files)
+        if committed_corrupted:
+            # FINAL-GATE-01 Case 4: 已提交正式文件发生真实缺失/SHA-256/行数损坏时，
+            # 必须将分区持久化锁定为 RECOVERY_REQUIRED 以实际阻断后续正式读写（而非仅返回状态字符串）。
+            err_parts = []
+            if missing_files:
+                err_parts.append(f"missing={len(missing_files)}")
+            if corrupted_files:
+                err_parts.append(f"corrupted={len(corrupted_files)}")
+            self.ingestion.store.index_store.set_partition_state(
+                pkey, "RECOVERY_REQUIRED", last_error="verify_archive_integrity: " + ", ".join(err_parts)
+            )
         return {
             "partition_key": pkey,
             "verified_batches": verified_files,
@@ -750,6 +891,7 @@ class HistoricalBackfillDownloader:
             "corrupted_files": corrupted_files,
             "orphan_files": orphan_files,
             "tmp_files": tmp_files,
+            "committed_corruption": committed_corrupted,
             "integrity_status": "RECOVERY_REQUIRED" if has_issue else "VERIFIED",
             "integrity_ok": not has_issue,
         }
