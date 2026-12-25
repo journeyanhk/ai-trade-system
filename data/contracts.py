@@ -341,6 +341,12 @@ class FundingRateRecord(BaseMarketRecord):
     next_funding_time: datetime | None = None
     funding_interval_hours: int | None = None
     funding_interval_status: str | None = None  # CONFIRMED | ESTIMATED | UNKNOWN
+    interval_evidence_id: str | None = None
+    interval_evidence_type: str | None = None
+    interval_source: str | None = None
+    interval_verified_at: datetime | None = None
+    schedule_version_id: str | None = None
+    interval_inference_method: str | None = None
 
     @field_validator("funding_rate", mode="before")
     @classmethod
@@ -357,10 +363,10 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError(f"rate_kind 必须为 {sorted(VALID_RATE_KINDS)} 之一，当前为 {v!r}")
         return norm
 
-    @field_validator("next_funding_time", mode="before")
+    @field_validator("next_funding_time", "interval_verified_at", mode="before")
     @classmethod
-    def check_nft_utc(cls, v: Any) -> datetime | None:
-        return _ensure_utc_dt(v, "next_funding_time") if v is not None else None
+    def check_nft_utc(cls, v: Any, info) -> datetime | None:
+        return _ensure_utc_dt(v, info.field_name) if v is not None else None
 
     @field_validator("funding_interval_hours")
     @classmethod
@@ -375,7 +381,7 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("FundingRateRecord 仅适用于 perp 永续合约市场")
         if self.rate_kind == "SETTLED" and self.available_time < self.event_time:
             raise DataContractError("SETTLED 资金费率不得早于结算时间 event_time 对外可用")
-        # R3-P1-02: 严禁仅根据 timeframe 隐式生成 CONFIRMED；缺省一律保守标为 UNKNOWN
+        # R3-P1-02 / R2-P0-01: 严禁仅根据 timeframe 隐式生成 CONFIRMED；缺省一律保守标为 UNKNOWN
         if self.funding_interval_status is None:
             self.funding_interval_status = "UNKNOWN"
         else:
@@ -387,8 +393,21 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("timeframe='unknown' 时 funding_interval_status 必须为 UNKNOWN")
         if self.funding_interval_status == "UNKNOWN" and self.funding_interval_hours is not None:
             raise DataContractError("未知周期不得保留非空 funding_interval_hours")
-        if self.funding_interval_status == "CONFIRMED" and self.funding_interval_hours is None:
-            raise DataContractError("CONFIRMED 周期必须显式提供 funding_interval_hours")
+        if self.funding_interval_status == "CONFIRMED":
+            if self.funding_interval_hours is None:
+                raise DataContractError("CONFIRMED 周期必须显式提供 funding_interval_hours")
+            # R2-P0-01: CONFIRMED 必须绑定正式可追溯证据（不允许无证据 CONFIRMED）
+            if self.interval_evidence_type != "EXCHANGE_OFFICIAL_SCHEDULE":
+                raise DataContractError("R2-P0-01: CONFIRMED 必须具备 interval_evidence_type='EXCHANGE_OFFICIAL_SCHEDULE'")
+            if not self.interval_evidence_id or not self.interval_source or not self.schedule_version_id or self.interval_verified_at is None:
+                raise DataContractError(
+                    "R2-P0-01: CONFIRMED 必须完整提供 interval_evidence_id、interval_source、schedule_version_id 与 interval_verified_at"
+                )
+        if self.funding_interval_status == "ESTIMATED":
+            if self.funding_interval_hours is None:
+                raise DataContractError("R2-P0-01: ESTIMATED 必须显式提供 funding_interval_hours")
+            if not self.interval_inference_method:
+                raise DataContractError("R2-P0-01: ESTIMATED 必须提供 interval_inference_method")
         if self.timeframe != "unknown" and self.funding_interval_hours is not None:
             expected_tf = f"{self.funding_interval_hours}h"
             if self.timeframe != expected_tf:
@@ -432,38 +451,86 @@ class SpreadSnapshotRecord(BaseMarketRecord):
 
 class MarkPriceRecord(BaseMarketRecord):
     mark_price: str
+    open: str | None = None
+    high: str | None = None
+    low: str | None = None
+    close: str | None = None
+    open_time: datetime | None = None
+    close_time: datetime | None = None
 
-    @field_validator("mark_price", mode="before")
+    @field_validator("mark_price", "open", "high", "low", "close", mode="before")
     @classmethod
-    def check_mark_px(cls, v: Any) -> str:
-        d = to_decimal(v, field_name="mark_price")
+    def check_mark_px(cls, v: Any, info) -> str | None:
+        if v is None:
+            return None
+        d = to_decimal(v, field_name=info.field_name)
         if not d.is_finite() or d <= Decimal("0"):
-            raise DataContractError(f"mark_price 必须为有限正数: {v!r}")
-        return _dec_str(d, "mark_price", quantize_price)
+            raise DataContractError(f"{info.field_name} 必须为有限正数: {v!r}")
+        return _dec_str(d, info.field_name, quantize_price)
+
+    @field_validator("open_time", "close_time", mode="before")
+    @classmethod
+    def check_ref_oc(cls, v: Any, info) -> datetime | None:
+        return _ensure_utc_dt(v, info.field_name) if v is not None else None
 
     @model_validator(mode="after")
     def validate_mark(self) -> "MarkPriceRecord":
         if self.market_type != "perp":
             raise DataContractError("MarkPriceRecord 仅适用于 perp 市场")
+        if self.timeframe != "snapshot":
+            if None in (self.open, self.high, self.low, self.close, self.open_time, self.close_time):
+                raise DataContractError("R2-P0-04: MarkPrice 参考 K 线必须提供完整 open/high/low/close/open_time/close_time")
+            o, h, l, c = Decimal(self.open), Decimal(self.high), Decimal(self.low), Decimal(self.close)
+            if h < max(o, c) or l > min(o, c) or h < l:
+                raise DataContractError("MarkPrice 参考 K 线高低关系非法")
+            tf_sec = TIMEFRAME_SECONDS[self.timeframe]
+            if self.event_time != self.open_time or self.close_time != self.open_time + timedelta(seconds=tf_sec):
+                raise DataContractError("MarkPrice 参考 K 线 UTC 半开边界非法")
+            if self.is_final and self.available_time < self.close_time:
+                raise DataContractError("已完成 MarkPrice 参考 K 线 available_time 不得早于 close_time")
         _finalize_derived_identity(self)
         return self
 
 
 class IndexPriceRecord(BaseMarketRecord):
     index_price: str
+    open: str | None = None
+    high: str | None = None
+    low: str | None = None
+    close: str | None = None
+    open_time: datetime | None = None
+    close_time: datetime | None = None
 
-    @field_validator("index_price", mode="before")
+    @field_validator("index_price", "open", "high", "low", "close", mode="before")
     @classmethod
-    def check_index_px(cls, v: Any) -> str:
-        d = to_decimal(v, field_name="index_price")
+    def check_index_px(cls, v: Any, info) -> str | None:
+        if v is None:
+            return None
+        d = to_decimal(v, field_name=info.field_name)
         if not d.is_finite() or d <= Decimal("0"):
-            raise DataContractError(f"index_price 必须为有限正数: {v!r}")
-        return _dec_str(d, "index_price", quantize_price)
+            raise DataContractError(f"{info.field_name} 必须为有限正数: {v!r}")
+        return _dec_str(d, info.field_name, quantize_price)
+
+    @field_validator("open_time", "close_time", mode="before")
+    @classmethod
+    def check_ref_oc(cls, v: Any, info) -> datetime | None:
+        return _ensure_utc_dt(v, info.field_name) if v is not None else None
 
     @model_validator(mode="after")
     def validate_index(self) -> "IndexPriceRecord":
         if self.market_type != "perp":
             raise DataContractError("IndexPriceRecord 仅适用于 perp 市场")
+        if self.timeframe != "snapshot":
+            if None in (self.open, self.high, self.low, self.close, self.open_time, self.close_time):
+                raise DataContractError("R2-P0-04: IndexPrice 参考 K 线必须提供完整 open/high/low/close/open_time/close_time")
+            o, h, l, c = Decimal(self.open), Decimal(self.high), Decimal(self.low), Decimal(self.close)
+            if h < max(o, c) or l > min(o, c) or h < l:
+                raise DataContractError("IndexPrice 参考 K 线高低关系非法")
+            tf_sec = TIMEFRAME_SECONDS[self.timeframe]
+            if self.event_time != self.open_time or self.close_time != self.open_time + timedelta(seconds=tf_sec):
+                raise DataContractError("IndexPrice 参考 K 线 UTC 半开边界非法")
+            if self.is_final and self.available_time < self.close_time:
+                raise DataContractError("已完成 IndexPrice 参考 K 线 available_time 不得早于 close_time")
         _finalize_derived_identity(self)
         return self
 
@@ -503,6 +570,10 @@ class OpenInterestMarketRecord(BaseMarketRecord):
         self.open_interest_unit = unit
         if self.event_time > self.received_time:
             raise DataContractError("OpenInterest event_time 不得晚于 received_time")
+        if self.open_interest_value is not None and not self.value_currency:
+            raise DataContractError("R2-P1-03: 提供 open_interest_value 时必须明确 value_currency")
+        if self.period is not None and self.timeframe != self.period:
+            raise DataContractError(f"R2-P1-03: OI period ({self.period}) 与 timeframe ({self.timeframe}) 不一致")
         _finalize_derived_identity(self)
         return self
 
@@ -557,6 +628,12 @@ ARROW_SCHEMAS: dict[str, pa.Schema] = {
             pa.field("next_funding_time", _UTC_TS, nullable=True),
             pa.field("funding_interval_hours", pa.int64(), nullable=True),
             pa.field("funding_interval_status", pa.string(), nullable=False),
+            pa.field("interval_evidence_id", pa.string(), nullable=True),
+            pa.field("interval_evidence_type", pa.string(), nullable=True),
+            pa.field("interval_source", pa.string(), nullable=True),
+            pa.field("interval_verified_at", _UTC_TS, nullable=True),
+            pa.field("schedule_version_id", pa.string(), nullable=True),
+            pa.field("interval_inference_method", pa.string(), nullable=True),
         ]
     ),
     "spread": pa.schema(
@@ -568,10 +645,28 @@ ARROW_SCHEMAS: dict[str, pa.Schema] = {
         ]
     ),
     "mark_price": pa.schema(
-        _BASE_ARROW_FIELDS + [pa.field("mark_price", pa.string(), nullable=False)]
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("mark_price", pa.string(), nullable=False),
+            pa.field("open", pa.string(), nullable=True),
+            pa.field("high", pa.string(), nullable=True),
+            pa.field("low", pa.string(), nullable=True),
+            pa.field("close", pa.string(), nullable=True),
+            pa.field("open_time", _UTC_TS, nullable=True),
+            pa.field("close_time", _UTC_TS, nullable=True),
+        ]
     ),
     "index_price": pa.schema(
-        _BASE_ARROW_FIELDS + [pa.field("index_price", pa.string(), nullable=False)]
+        _BASE_ARROW_FIELDS
+        + [
+            pa.field("index_price", pa.string(), nullable=False),
+            pa.field("open", pa.string(), nullable=True),
+            pa.field("high", pa.string(), nullable=True),
+            pa.field("low", pa.string(), nullable=True),
+            pa.field("close", pa.string(), nullable=True),
+            pa.field("open_time", _UTC_TS, nullable=True),
+            pa.field("close_time", _UTC_TS, nullable=True),
+        ]
     ),
     "open_interest": pa.schema(
         _BASE_ARROW_FIELDS
@@ -651,12 +746,28 @@ def compute_business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any
     if dtype == "spread":
         return (rec["bid_price"], rec["ask_price"], rec["is_final"])
     if dtype == "mark_price":
-        return (rec["mark_price"], rec["is_final"])
+        return (rec["mark_price"], rec.get("open"), rec.get("high"), rec.get("low"), rec.get("close"), rec["is_final"])
     if dtype == "index_price":
-        return (rec["index_price"], rec["is_final"])
+        return (rec["index_price"], rec.get("open"), rec.get("high"), rec.get("low"), rec.get("close"), rec["is_final"])
     if dtype == "open_interest":
-        return (rec["open_interest"], rec["open_interest_unit"], rec.get("open_interest_value"), rec.get("period"), rec["is_final"])
+        return (rec["open_interest"], rec["open_interest_unit"], rec.get("open_interest_value"), rec.get("value_currency"), rec.get("period"), rec["is_final"])
     return (rec["content_hash"],)
+
+
+def is_legacy_funding_signature(sig: tuple[Any, ...] | list[Any]) -> bool:
+    """R2-P0-02: 识别 336faa5 旧版 3 字段 Funding 业务签名。"""
+    return len(sig) == 3
+
+
+def funding_signatures_equivalent(old_sig: tuple[Any, ...] | list[Any], new_sig: tuple[Any, ...] | list[Any]) -> bool:
+    """R2-P0-02: 兼容旧版 3 字段与新版 7 字段 Funding 业务签名比较（避免升级后误报冲突）。"""
+    if len(old_sig) == len(new_sig):
+        return tuple(old_sig) == tuple(new_sig)
+    if len(old_sig) == 3 and len(new_sig) >= 3:
+        return tuple(old_sig[:3]) == tuple(new_sig[:3])
+    if len(new_sig) == 3 and len(old_sig) >= 3:
+        return tuple(old_sig[:3]) == tuple(new_sig[:3])
+    return False
 
 
 def compute_business_hash(data_type: str, rec: dict[str, Any]) -> str:

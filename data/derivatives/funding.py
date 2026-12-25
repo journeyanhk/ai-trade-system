@@ -122,6 +122,64 @@ class FundingScheduleResolver:
     def add_schedule(self, record: FundingScheduleRecord) -> None:
         self._schedules.append(record)
 
+    def resolve_as_of(
+        self,
+        *,
+        exchange: str,
+        symbol: str,
+        settlement_time: datetime,
+        decision_time: datetime,
+    ) -> FundingIntervalEvidence:
+        """R2-P0-01: 决策时点规则解析（同时约束规则生效范围与知识可见时间 verified_at <= decision_time）。"""
+        ts = _ensure_utc(settlement_time, "settlement_time")
+        dt = _ensure_utc(decision_time, "decision_time")
+        ex_norm = exchange.strip().lower()
+        sym_norm = symbol.strip().upper()
+        matches = [
+            s
+            for s in self._schedules
+            if s.exchange.strip().lower() == ex_norm
+            and s.symbol.strip().upper() == sym_norm
+            and s.effective_from <= ts
+            and (s.effective_to is None or ts < s.effective_to)
+            and s.verified_at <= dt
+        ]
+        if not matches:
+            return FundingIntervalEvidence(
+                interval_status="UNKNOWN",
+                interval_hours=None,
+                interval_evidence_type="NONE",
+                interval_source="no_matching_schedule_as_of",
+            )
+        if len(matches) > 1:
+            return FundingIntervalEvidence(
+                interval_status="UNKNOWN",
+                interval_hours=None,
+                interval_evidence_type="NONE",
+                interval_source="conflicting_schedule_records",
+            )
+        s = matches[0]
+        return FundingIntervalEvidence(
+            interval_status="CONFIRMED",
+            interval_hours=s.interval_hours,
+            interval_evidence_type="EXCHANGE_OFFICIAL_SCHEDULE",
+            interval_source=s.source,
+            interval_verified_at=s.verified_at,
+            interval_effective_from=s.effective_from,
+            interval_effective_to=s.effective_to,
+            schedule_version_id=s.schedule_version_id,
+        )
+
+    def resolve_for_reconstruction(
+        self,
+        *,
+        exchange: str,
+        symbol: str,
+        settlement_time: datetime,
+    ) -> FundingIntervalEvidence:
+        """R2-P0-01: 事后历史成本重建规则解析（仅约束规则适用范围，不限制策略决策知识时间）。"""
+        return self.resolve(exchange=exchange, symbol=symbol, settlement_time=settlement_time)
+
     def resolve(self, *, exchange: str, symbol: str, settlement_time: datetime) -> FundingIntervalEvidence:
         ts = _ensure_utc(settlement_time, "settlement_time")
         ex_norm = exchange.strip().lower()

@@ -494,18 +494,38 @@ class BinancePublicAdapter(ExchangeAdapter):
                 continue
 
             if schedule_resolver is not None:
-                ev = schedule_resolver.resolve(exchange=self.exchange_name, symbol=sym, settlement_time=ft)
+                ev = schedule_resolver.resolve_as_of(
+                    exchange=self.exchange_name, symbol=sym, settlement_time=ft, decision_time=req_end
+                )
                 interval_status = ev.interval_status
                 resolved_hours = ev.interval_hours
                 tf_str = f"{resolved_hours}h" if resolved_hours is not None else "unknown"
+                ev_id = ev.interval_evidence_id if ev.interval_status == "CONFIRMED" else None
+                ev_type = ev.interval_evidence_type if ev.interval_status != "UNKNOWN" else None
+                ev_src = ev.interval_source if ev.interval_status != "UNKNOWN" else None
+                ev_ver_at = ev.interval_verified_at
+                ev_sched_id = ev.schedule_version_id
+                ev_method = ev.interval_inference_method
             elif inferred_ev is not None and inferred_ev.interval_status == "ESTIMATED":
                 interval_status = "ESTIMATED"
                 resolved_hours = inferred_ev.interval_hours
                 tf_str = f"{resolved_hours}h"
+                ev_id = inferred_ev.interval_evidence_id
+                ev_type = inferred_ev.interval_evidence_type
+                ev_src = inferred_ev.interval_source
+                ev_ver_at = None
+                ev_sched_id = None
+                ev_method = inferred_ev.interval_inference_method
             else:
                 interval_status = "UNKNOWN"
                 resolved_hours = None
                 tf_str = "unknown"
+                ev_id = None
+                ev_type = None
+                ev_src = None
+                ev_ver_at = None
+                ev_sched_id = None
+                ev_method = None
 
             row = {
                 "source": "binance_perp_rest",
@@ -524,6 +544,12 @@ class BinancePublicAdapter(ExchangeAdapter):
                 "next_funding_time": None,
                 "funding_interval_hours": resolved_hours,
                 "funding_interval_status": interval_status,
+                "interval_evidence_id": ev_id,
+                "interval_evidence_type": ev_type,
+                "interval_source": ev_src,
+                "interval_verified_at": ev_ver_at,
+                "schedule_version_id": ev_sched_id,
+                "interval_inference_method": ev_method,
                 "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
                 "source_publish_time": None,
                 "request_start_time": req_start,
@@ -573,14 +599,28 @@ class BinancePublicAdapter(ExchangeAdapter):
         next_ft = _ms_to_utc(prem["nextFundingTime"]) if prem.get("nextFundingTime") else None
         obs_time = _ms_to_utc(prem["time"]) if prem.get("time") else req_end
         if schedule_resolver is not None:
-            ev = schedule_resolver.resolve(exchange=self.exchange_name, symbol=sym, settlement_time=next_ft or obs_time)
+            ev = schedule_resolver.resolve_as_of(
+                exchange=self.exchange_name, symbol=sym, settlement_time=next_ft or obs_time, decision_time=req_end
+            )
             interval_status = ev.interval_status
             resolved_hours = ev.interval_hours
             tf_str = f"{resolved_hours}h" if resolved_hours is not None else "unknown"
+            ev_id = ev.interval_evidence_id if ev.interval_status == "CONFIRMED" else None
+            ev_type = ev.interval_evidence_type if ev.interval_status != "UNKNOWN" else None
+            ev_src = ev.interval_source if ev.interval_status != "UNKNOWN" else None
+            ev_ver_at = ev.interval_verified_at
+            ev_sched_id = ev.schedule_version_id
+            ev_method = ev.interval_inference_method
         else:
             interval_status = "UNKNOWN"
             resolved_hours = None
             tf_str = "unknown"
+            ev_id = None
+            ev_type = None
+            ev_src = None
+            ev_ver_at = None
+            ev_sched_id = None
+            ev_method = None
 
         funding_row = validate_market_row(
             "funding_rate",
@@ -601,6 +641,12 @@ class BinancePublicAdapter(ExchangeAdapter):
                 "next_funding_time": next_ft,
                 "funding_interval_hours": resolved_hours,
                 "funding_interval_status": interval_status,
+                "interval_evidence_id": ev_id,
+                "interval_evidence_type": ev_type,
+                "interval_source": ev_src,
+                "interval_verified_at": ev_ver_at,
+                "schedule_version_id": ev_sched_id,
+                "interval_inference_method": ev_method,
                 "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
                 "source_publish_time": None,
                 "request_start_time": req_start,
@@ -835,7 +881,8 @@ class BinancePublicAdapter(ExchangeAdapter):
         for k in raw_list:
             open_dt = _ms_to_utc(k[0])
             close_dt = _ms_to_utc(k[6]) + timedelta(milliseconds=1)
-            is_final = req_end >= close_dt
+            # R2-P0-04: 保守收盘确认（请求发出时必须已经过收盘边界，严禁仅凭 req_end >= close_dt 确认完成）
+            is_final = req_start >= close_dt
             out.append(
                 validate_market_row(
                     data_type,
@@ -847,16 +894,22 @@ class BinancePublicAdapter(ExchangeAdapter):
                         "data_type": data_type,
                         "timeframe": timeframe,
                         "event_time": open_dt,
+                        "open_time": open_dt,
+                        "close_time": close_dt,
                         "available_time": close_dt if is_final else req_end,
                         "received_time": req_end,
                         "data_version": "v1",
                         "is_final": is_final,
                         price_field: str(k[4]),
+                        "open": str(k[1]),
+                        "high": str(k[2]),
+                        "low": str(k[3]),
+                        "close": str(k[4]),
                         "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
                         "source_publish_time": None,
                         "request_start_time": req_start,
                         "request_end_time": req_end,
-                        "source_field": "close",
+                        "source_field": "ohlc",
                     },
                 )
             )
