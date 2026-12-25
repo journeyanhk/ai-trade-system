@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 import sqlite3
 import threading
 import uuid
@@ -23,19 +24,39 @@ from data.collectors.rate_limiter import SharedWeightRateLimiter, get_shared_rat
 from data.contracts import AvailabilityBasis, DataContractError, TIMEFRAME_SECONDS
 
 
+_ACTIVE_SCHEDULER_LOCK_GUARD = threading.Lock()
+_ACTIVE_SCHEDULER_LOCK_DEPTH: dict[tuple[int, str], int] = {}
+
+
+def trusted_scheduler_lock_path(store: Any) -> Path:
+    """CLOSE-02: 返回部署目录内唯一可信的正式调度锁路径，禁止调用方自由覆盖。"""
+    return Path(store.parquet_root).resolve() / "_metadata" / "formal_backfill_scheduler.lock"
+
+
 class SchedulerAlreadyRunningError(RuntimeError):
     """FINAL-GATE-02: 同一部署环境已存在运行中的正式历史下载调度进程。"""
 
 
 class FormalSchedulerLock:
-    """FINAL-GATE-02: 单一正式历史下载调度进程 OS 级非阻塞互斥锁（flock）。"""
+    """FINAL-GATE-02 / CLOSE-02: 单一正式历史下载调度进程 OS 级非阻塞互斥锁（flock，支持同线程重入）。"""
 
     def __init__(self, lock_path: Path) -> None:
-        self.lock_path = Path(lock_path)
+        self.lock_path = Path(lock_path).resolve()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         self._fh: Any | None = None
+        self._depth_key: tuple[int, str] | None = None
+        self._acquired_os_lock = False
 
     def __enter__(self) -> "FormalSchedulerLock":
+        key = (threading.get_ident(), str(self.lock_path))
+        self._depth_key = key
+        with _ACTIVE_SCHEDULER_LOCK_GUARD:
+            cur = _ACTIVE_SCHEDULER_LOCK_DEPTH.get(key, 0)
+            if cur > 0:
+                _ACTIVE_SCHEDULER_LOCK_DEPTH[key] = cur + 1
+                self._acquired_os_lock = False
+                return self
+
         fh = open(self.lock_path, "a+", encoding="utf-8")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -46,18 +67,30 @@ class FormalSchedulerLock:
             ) from exc
         fh.seek(0)
         fh.truncate()
-        fh.write(f"pid={threading.get_ident()}\n")
+        fh.write(f"pid={os.getpid()}\n")
         fh.flush()
         self._fh = fh
+        self._acquired_os_lock = True
+        with _ACTIVE_SCHEDULER_LOCK_GUARD:
+            _ACTIVE_SCHEDULER_LOCK_DEPTH[key] = 1
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._fh is not None:
+        if self._depth_key is None:
+            return
+        with _ACTIVE_SCHEDULER_LOCK_GUARD:
+            cur = _ACTIVE_SCHEDULER_LOCK_DEPTH.get(self._depth_key, 0)
+            if cur > 1:
+                _ACTIVE_SCHEDULER_LOCK_DEPTH[self._depth_key] = cur - 1
+                return
+            _ACTIVE_SCHEDULER_LOCK_DEPTH.pop(self._depth_key, None)
+        if self._acquired_os_lock and self._fh is not None:
             try:
                 fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
             finally:
                 self._fh.close()
                 self._fh = None
+                self._acquired_os_lock = False
 
 
 def run_formal_backfill_job(
@@ -67,10 +100,12 @@ def run_formal_backfill_job(
     lock_path: Path | None = None,
     **run_kwargs: Any,
 ) -> dict[str, Any]:
-    """FINAL-GATE-02: 正式历史下载调度进程唯一运行入口（先取 OS 进程锁，再允许发首个 HTTP 请求）。"""
-    effective_lock = lock_path or (
-        downloader.ingestion.store.parquet_root / "_metadata" / "formal_backfill_scheduler.lock"
-    )
+    """FINAL-GATE-02 / CLOSE-02: 正式历史下载调度进程唯一运行入口（禁止覆盖可信锁路径）。"""
+    effective_lock = trusted_scheduler_lock_path(downloader.ingestion.store)
+    if lock_path is not None and Path(lock_path).resolve() != effective_lock:
+        raise SchedulerAlreadyRunningError(
+            f"CLOSE-02: 禁止覆盖正式调度锁路径 ({lock_path})，必须使用统一可信锁路径 ({effective_lock})"
+        )
     with FormalSchedulerLock(effective_lock):
         if job_id is not None:
             return downloader.resume_job(job_id)
@@ -491,6 +526,31 @@ class HistoricalBackfillDownloader:
             raise DataContractError(
                 f"单次历史下载跨度 {(e_utc - s_utc).days} 天超过上限 {self.max_span_days_per_job} 天，请分段下载"
             )
+        # CLOSE-02: 直接调用 run_backfill 也必须持有部署级正式调度进程锁，严禁绕过调度限制发起 HTTP
+        with FormalSchedulerLock(trusted_scheduler_lock_path(self.ingestion.store)):
+            return self._run_backfill_locked(
+                market_type=market_type,
+                symbol=symbol,
+                data_type=data_type,
+                timeframe=timeframe,
+                s_utc=s_utc,
+                e_utc=e_utc,
+                latency_model_version=latency_model_version,
+                estimated_latency_seconds=estimated_latency_seconds,
+            )
+
+    def _run_backfill_locked(
+        self,
+        *,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        s_utc: datetime,
+        e_utc: datetime,
+        latency_model_version: str | None = None,
+        estimated_latency_seconds: float | None = None,
+    ) -> dict[str, Any]:
         basis = (
             AvailabilityBasis.ESTIMATED_CONSERVATIVE_MODEL.value
             if latency_model_version is not None and estimated_latency_seconds is not None
@@ -535,6 +595,21 @@ class HistoricalBackfillDownloader:
         return self.resume_job(job_id)
 
     def resume_job(
+        self,
+        job_id: str,
+        *,
+        latency_model_version: str | None = None,
+        estimated_latency_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        # CLOSE-02: 直接调用 resume_job 也必须持有部署级正式调度进程锁，防止不同 job_id 在多进程并发绕过共享预算
+        with FormalSchedulerLock(trusted_scheduler_lock_path(self.ingestion.store)):
+            return self._resume_job_locked(
+                job_id,
+                latency_model_version=latency_model_version,
+                estimated_latency_seconds=estimated_latency_seconds,
+            )
+
+    def _resume_job_locked(
         self,
         job_id: str,
         *,

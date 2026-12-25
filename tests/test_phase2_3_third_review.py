@@ -335,8 +335,11 @@ def test_r3_bf_09_10_11_concurrent_resume_unified_boundary_and_mixed_pit_eligibi
     p2 = subprocess.Popen([sys.executable, "-c", worker, str(st9.duckdb_path), str(st9.parquet_root), str(ck9_path), jid9], cwd=str(Path.cwd()), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     _, err1 = p1.communicate(timeout=30)
     _, err2 = p2.communicate(timeout=30)
-    assert p1.returncode == 0, err1
-    assert p2.returncode == 0, err2
+    # CLOSE-02: 正式调度锁强制单一进程执行；两个独立进程并发 resume 时至少一个成功完成，另一个若竞争失败必须为 SchedulerAlreadyRunningError
+    assert p1.returncode == 0 or p2.returncode == 0, (err1, err2)
+    for rc, err in ((p1.returncode, err1), (p2.returncode, err2)):
+        if rc != 0:
+            assert "SchedulerAlreadyRunningError" in err, err
     final_job = ck9.get_job(jid9)
     assert final_job["status"] == "COMPLETED"
     assert final_job["logical_committed_rows"] == 2
