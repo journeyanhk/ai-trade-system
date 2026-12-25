@@ -222,6 +222,17 @@ class PartitionIndexStore:
         finally:
             con.close()
 
+    def get_partition_last_error(self, partition_key: str) -> str | None:
+        con = self._connect()
+        try:
+            row = con.execute(
+                "SELECT last_error FROM partition_index_state WHERE partition_key = ?",
+                [partition_key],
+            ).fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+        finally:
+            con.close()
+
     def set_partition_state(
         self,
         partition_key: str,

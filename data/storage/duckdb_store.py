@@ -473,13 +473,21 @@ class DuckDBParquetStore:
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         with self.index_store.partition_lock(partition_key):
             prev_state = self.index_store.get_partition_state(partition_key)
-            self.index_store.set_partition_state(partition_key, "REBUILDING")
+            prev_err = self.index_store.get_partition_last_error(partition_key) or ""
+            rebuild_was_incomplete = (
+                prev_state == "REBUILDING" or prev_err.startswith("REBUILD_INCOMPLETE:")
+            )
+            self.index_store.set_partition_state(
+                partition_key,
+                "REBUILDING",
+                last_error="REBUILD_INCOMPLETE: rebuild in progress",
+            )
             try:
                 journal_events = self.index_store.read_commit_journal(partition_key)
                 has_disk_files = base_dir.exists() and any(base_dir.glob("*/part_*.parquet"))
 
                 if mode == "normal_recovery":
-                    # R3-P0-01 / FINAL-GATE-01: 先尝试幂等刷新 SQLite journal_outbox，严禁调用 reset_partition_state_for_test 清空完好 SQLite 索引
+                    # R3-P0-01 / FINAL-GATE-01 / CLOSE-01: 先尝试幂等刷新 SQLite journal_outbox，严禁调用 reset_partition_state_for_test 清空完好 SQLite 索引
                     try:
                         flushed = self.index_store.flush_journal_outbox()
                         if flushed > 0:
@@ -488,13 +496,14 @@ class DuckDBParquetStore:
                         pass
 
                     has_sqlite_committed = self.index_store.has_committed_batches(partition_key)
-                    # FINAL-GATE-01 Case 1 & 2:
-                    # 仅当 commit_journal 为空且并非从 REBUILDING 中断恢复时，才允许仅基于 SQLite 完好权威清单校验后进入 READY；
-                    # 若存在 commit_journal，必须对 journal 中全部批次执行预校验与幂等重放，严禁仅因 SQLite 已有 Batch A 就误标 READY。
+                    # FINAL-GATE-01 Case 1 & 2 / CLOSE-01:
+                    # 仅当 commit_journal 为空且并非从 REBUILDING / REBUILD_INCOMPLETE 中断恢复时，才允许仅基于 SQLite 完好权威清单校验后进入 READY；
+                    # 若上次重建中断（持久化的 REBUILD_INCOMPLETE 标记或 REBUILDING 状态）且仍无 commit_journal，
+                    # 即使重复调用 normal_recovery 或重启进程，也必须持续保持 RECOVERY_REQUIRED 拒绝 READY。
                     if has_sqlite_committed and not journal_events:
-                        if prev_state == "REBUILDING":
+                        if rebuild_was_incomplete:
                             raise DataContractError(
-                                f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILDING) 且缺少 commit_journal，拒绝将部分索引标记为 READY"
+                                f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILD_INCOMPLETE) 且缺少 commit_journal，拒绝将部分索引标记为 READY"
                             )
                         batches = self.index_store.list_committed_batches(partition_key)
                         total_rows = 0
@@ -509,7 +518,7 @@ class DuckDBParquetStore:
                                 raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
                             total_rows += actual_rows
                         self.index_store.set_partition_state(
-                            partition_key, "READY", indexed_batches=len(batches), indexed_rows=total_rows
+                            partition_key, "READY", indexed_batches=len(batches), indexed_rows=total_rows, last_error=None
                         )
                         return {
                             "partition_key": partition_key,
@@ -524,9 +533,9 @@ class DuckDBParquetStore:
                         raise DataContractError(
                             f"RECOVERY_REQUIRED: 分区 {partition_key} 存在历史文件但缺少可信 commit_journal，禁止自动将磁盘文件重注册为 COMMITTED"
                         )
-                    if not journal_events and prev_state == "REBUILDING":
+                    if not journal_events and rebuild_was_incomplete:
                         raise DataContractError(
-                            f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILDING) 且缺少可信 commit_journal"
+                            f"RECOVERY_REQUIRED: 分区 {partition_key} 上次重建中断 (REBUILD_INCOMPLETE) 且缺少可信 commit_journal"
                         )
 
                     # FINAL-GATE-01 Case 1: 在写入 SQLite 前预校验全部 journal BATCH_COMMITTED 文件（存在/SHA-256/行数），
@@ -709,7 +718,10 @@ class DuckDBParquetStore:
                     "indexed_rows": total_rows,
                 }
             except Exception as exc:
-                self.index_store.set_partition_state(partition_key, "RECOVERY_REQUIRED", last_error=str(exc))
+                err_msg = str(exc)
+                if not err_msg.startswith("REBUILD_INCOMPLETE:"):
+                    err_msg = f"REBUILD_INCOMPLETE: {err_msg}"
+                self.index_store.set_partition_state(partition_key, "RECOVERY_REQUIRED", last_error=err_msg)
                 raise
 
     def _committed_parquet_files(
