@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.4-accepted] - 2026-12-25 (PHASE 2.4 正式验收通过 & PHASE 2.5 授权)
+- PHASE 2.4 独立复核结论：`APPROVED WITH NON-BLOCKING COMMENTS`（`336faa5c79a321e0523d8d37983f039e05bab998`，CI Run `51757251514`），`FINAL-GATE-01-A`/`01-B`/`02` 正式关闭。
+- 登记延期技术债务：`TD-P2-05`、`TD-P2-06-A`/`B`/`C`/`D`（保留 `TD-P2-03`/`04`）。
+- 正式授权进入 PHASE 2.5（永续合约行情、资金费用、Mark/Index/Spread、OI 与确定性资金费用现金流基础）。
+
 ## [0.2.4-final-gates] - 2026-12-25 (PHASE 2.4 最终关闭门槛)
 - `FINAL-GATE-01-A`：`materialize_derived_bars()` 通过 `threading.local()` 复用单次来源快照（消除二次查询竞态）；`DerivedBarStore._validate_source_component_state()` 严格校验槽位数、`revision_id`/`content_hash` 与重算 `source_digest`。
 - `FINAL-GATE-01-B`：旧库缺失 `source_state_json` 保守拒绝（`MIGRATION_REQUIRED`），候选槽位缺失/不一致及同来源版本异值（无论早/同/晚）一律拒绝。
