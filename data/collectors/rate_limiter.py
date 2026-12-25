@@ -100,12 +100,13 @@ class SharedWeightRateLimiter:
             if prev is None or cur_bucket > prev[0]:
                 self._server_weights[scope] = (cur_bucket, used, seq_val)
             elif cur_bucket == prev[0]:
-                if seq_val >= prev[2]:
-                    self._server_weights[scope] = (cur_bucket, max(prev[1], used), seq_val)
-            # 清除已被该服务端快照覆盖的本地预占
-            self._unacked[scope] = [
-                item for item in self._unacked.get(scope, []) if item[0] > seq_val
-            ]
+                # R3-P0-03: 同窗口内无论响应顺序，取更高可信服务端权重，绝不回退
+                self._server_weights[scope] = (cur_bucket, max(prev[1], used), max(prev[2], seq_val))
+            # R3-P0-03: 仅精确清除本次响应对应的 request_seq 预占，绝不提前释放较早未确认请求
+            if request_seq is not None:
+                self._unacked[scope] = [
+                    item for item in self._unacked.get(scope, []) if item[0] != request_seq
+                ]
 
     def acquire(self, weight: int = 1, *, scope: str = "default") -> int:
         if weight <= 0:
@@ -149,3 +150,28 @@ class SharedWeightRateLimiter:
                         f"共享请求权重 [{scope}] 已满 ({effective_used}/{self.max_weight_per_minute})，预计等待 {wait_sec:.1f}s 超过上限 {self.max_block_seconds}s"
                     )
             self._sleep_fn(wait_sec)
+
+
+_SHARED_LIMITERS_LOCK = threading.Lock()
+_SHARED_LIMITERS: dict[str, SharedWeightRateLimiter] = {}
+
+
+def get_shared_rate_limiter(
+    exchange_key: str = "binance",
+    *,
+    clock_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> SharedWeightRateLimiter:
+    """R3-P0-03: 可信运行时共享预算协调器工厂（同一受限范围默认共享同一实例）。"""
+    key = exchange_key.strip().lower()
+    with _SHARED_LIMITERS_LOCK:
+        lim = _SHARED_LIMITERS.get(key)
+        if lim is None:
+            lim = SharedWeightRateLimiter(clock_fn=clock_fn, sleep_fn=sleep_fn)
+            _SHARED_LIMITERS[key] = lim
+        return lim
+
+
+def reset_shared_rate_limiters_for_test() -> None:
+    with _SHARED_LIMITERS_LOCK:
+        _SHARED_LIMITERS.clear()
