@@ -54,4 +54,23 @@
 - `BF-14`~`BF-15`：断言超容量抛 `ValueError`、`X-MBX-USED-WEIGHT-1M` 准入与短/长 429 共享冷却阻断第 2 个适配器。
 - `BF-16`~`BF-18`：断言越界页拒绝、空页 `EMPTY`、`10,000` 根写入与重放 `0` 次全历史扫描。
 - `R2-BF-01`~`R2-BF-15`：断言跨月失败恢复后第一分片不可读、半批缺失抛错、无日志 `RECOVERY_REQUIRED`、发布前崩溃无幽灵观察、`A05→A30→B20` 拒绝、`[A30,A05]` 顺序无关、`590/600` 第 6 次拒绝、真实 `os._exit(9)` 子进程崩溃后全新进程恢复成功、`UNVERIFIED` 严格 PIT 资格为 `False`、行数篡改检出 `RECOVERY_REQUIRED`、周期未对齐与 Funding 批量拒绝。
-- **未覆盖场景**：`100,000` / `1,000,000` 规模离线压测（`NOT RUN`）；跨进程共享请求权重预算（当前约束为单一受控调度进程）。
+- **未覆盖场景**：`100,000` / `1,000,000` 规模离线压测（`NOT RUN`）；跨进程共享请求权重预算（`NOT RUN`，当前约束为单一受控调度进程）；多年实盘历史全量下载（`NOT RUN`）。
+
+## 五、THIRD INDEPENDENT SOURCE REVIEW (R3 最终限定整改)
+
+- **三次审查基线**：`b8df82bbb66ce4fc4ec5317b03e5b4963c70f45c`
+- **复现测试提交**：`bffb686`（修复前 `R3-BF-01`~`11`：**4 failed in 0.69s**）
+- **修复提交序列**：`2fcbe08` (`R3-P0-01`, `R3-P0-02`) -> `286ce44` (`R3-P0-03`) -> `7779889` (`R3-P1-01/02/03`)
+
+| 编号 | 核心整改内容 | Commit | 对应测试 |
+| :--- | :--- | :--- | :--- |
+| **R3-P0-01** | 以 SQLite 正式元数据为权威，新增同事务持久化 `journal_outbox`（`exported=0 -> 1`），通过跨进程 `fcntl.flock` (`_journal.lock`) 幂等导出 `commit_journal.jsonl`；生产 `normal_recovery` 仅补刷 outbox 并核验完好已提交批次，**禁止调用 `reset_partition_state_for_test()` 清空完好 SQLite 索引** | `2fcbe08` | `R3-BF-01`, `R3-BF-02` |
+| **R3-P0-02** | 修复底层 `DuckDBParquetStore.append_market_data_batch` 中 `received_time >= first_rx` 提前 `continue` 导致丢失观察证据的缺陷（同批 `[A05_v1, A30_v1]` 与 `[A30_v1, A05_v1]` 均保留 `A30` 并拦截后续 `B30_v2`）；旧版 `revision_index` 迁移 `last_rx` 时从 `observation_index` 聚合真实 `MIN`/`MAX` 而非盲目复制 `first_rx` | `2fcbe08` | `R3-BF-03` ~ `R3-BF-06` |
+| **R3-P0-03** | `SharedWeightRateLimiter` 按精确 `request_seq` 释放本地未确认预占（乱序响应不误清更早未确认请求），同时间桶服务端权重单调取 `max`；新增 `get_shared_rate_limiter()` / `reset_shared_rate_limiters_for_test()`，两个独立 `HistoricalBackfillDownloader` 实例默认共享同一 Spot 预算与 429/418 冷却 | `286ce44` | `R3-BF-07`, `R3-BF-08` |
+| **R3-P1-01** | 严格分离崩溃恢复后的任务统计口径：`rows_written`（本轮实际新增）、`attempt_inserted_rows`、`duplicate_hit_rows` 与 `logical_committed_rows`（区间内唯一已提交总行数）；验证双进程并发恢复同一未完成 `job_id` | `7779889` | `R3-BF-09` |
+| **R3-P1-02** | 抽取统一 `_validate_job_semantics` 并在 `run_backfill` 与 `resume_job` 中强制调用（拦截遗留 `funding_rate` 检查点与未对齐 `start_time`/`end_time`/`cursor_time`） | `7779889` | `R3-BF-10` |
+| **R3-P1-03** | 拆分严格 PIT 来源完整性：`observed_source_coverage_complete`、`reconstructed_source_coverage_complete`、`archive_complete`、`eligible_for_exploratory_derivation` 与 `verified_pit_eligible`，禁止将 `OBSERVED_LIVE` 与 `EXCHANGE_HISTORY_RECONSTRUCTED` 混拼凑成完整严格 PIT | `7779889` | `R3-BF-11` |
+
+### `R3-BF-01`~`R3-BF-11` 修复前后实测对比
+- **修复前 (`bffb686`)**：`4 failed in 0.69s`（`R3-BF-01/02` 日志删除后恢复误清空完好索引、`R3-BF-05` 底层丢弃 `A30`、`R3-BF-07` 乱序 ACK 误清 `seq_a`、`R3-BF-10` `resume_job` 绕过 `data_type == "ohlcv"` 校验）。
+- **修复后 (`7779889`)**：全量本地测试 **`131 passed, 0 failed, 0 skipped` (`18.86s`), `86 warnings`, 覆盖率 `TOTAL 3937 411 90%`**。

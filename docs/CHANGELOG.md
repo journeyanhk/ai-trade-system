@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-patch3] - 2026-12-25 (PHASE 2.3 第三次独立审查最终限定整改)
+- `R3-P0-01`：SQLite 正式元数据为权威，新增同事务 `journal_outbox` 与跨进程 `_journal.lock` 幂等导出 `commit_journal.jsonl`；生产 `normal_recovery` 禁止调用 `reset_partition_state_for_test()` 清空完好索引。
+- `R3-P0-02`：修复底层 `append_market_data_batch` 在 `received_time >= first_rx` 提前 `continue` 丢失观察证据的缺陷；旧库 `last_rx` 迁移改为聚合 `observation_index` 的 `MIN`/`MAX`。
+- `R3-P0-03`：`SharedWeightRateLimiter` 精确按 `request_seq` 释放乱序预占并单调 `max` 更新服务端权重；新增 `get_shared_rate_limiter()` 使多下载器实例默认共享预算与冷却。
+- `R3-P1-01/02/03`：分离 `rows_written` / `attempt_inserted_rows` / `duplicate_hit_rows` / `logical_committed_rows`；统一 `run_backfill` 与 `resume_job` 语义校验；拆分 `observed_source_coverage_complete` / `reconstructed_source_coverage_complete` / `verified_pit_eligible` 禁止混拼来源；新增 `R3-BF-01`~`11`（全量 `131 passed`，90% 覆盖率）。
+
 ## [0.2.3-patch2] - 2026-12-25 (PHASE 2.3 第二次独立审查限定整改)
 - `R2-P0-01`：引入不可变校验日志 `commit_journal.jsonl`，区分 `normal_recovery` 与 `legacy_migration`；禁止扫描磁盘重注册未提交/孤儿文件；`_committed_parquet_files` 遇缺失文件立即 `RECOVERY_REQUIRED`。
 - `R2-P0-02`：观察证据与新修订原子提交；`revision_index` 追踪 `[first_rx, last_rx]` 拦截 `A05→A30→B20` 迟到异值；同批按 `(event_time, received_time)` 排序确保 `[A05,A30]` 与 `[A30,A05]` 顺序无关。

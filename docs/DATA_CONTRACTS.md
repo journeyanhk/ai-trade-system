@@ -22,4 +22,4 @@
 - **增量索引与三阶段发布契约（PHASE 2.3）**：
   1. **分区索引状态机**：`UNINITIALIZED` / `REBUILDING` / `READY` / `INCONSISTENT` / `RECOVERY_REQUIRED`；`READY` 分区严禁全历史 Parquet 扫描；存在未建索引历史文件时必须先执行受控 `rebuild_partition_index`。
   2. **三阶段原子发布**：`PREPARING` → `FILES_READY` → `COMMITTED`；正式查询（`query_latest`、`query_point_in_time`、`query_unfinalized_monitor`、`detect_gaps`）仅允许读取 `COMMITTED` 文件，且任一已提交文件缺失立即 `RECOVERY_REQUIRED` 拒绝返回半批数据。
-  3. **不可变提交日志与观察身份**：`commit_journal.jsonl` 持久化每次 `BATCH_COMMITTED` 与 `OBS_EVIDENCE` 校验和，`normal_recovery` 仅基于可信日志恢复；`revision_index` 追踪 `[first_rx, last_rx]` 区间阻止迟到异值篡改历史 PIT；所有有效观察与所属修订原子提交。
+  3. **SQLite 权威元数据与恢复日志（PHASE 2.3 R3）**：SQLite `logical_batches`/`batch_files`/`revision_index`/`observation_index` 为权威正式元数据；同事务写入 `journal_outbox` 并经跨进程 `_journal.lock` (`fcntl.flock`) 幂等导出 `commit_journal.jsonl`；生产 `normal_recovery` 禁止清空完好索引；旧库迁移 `last_rx` 按 `observation_index` 的 `MIN`/`MAX` 恢复；共享限频器默认通过 `get_shared_rate_limiter()` 共享 Spot 预算并按精确 `request_seq` 乱序确认；严格 PIT 资格强制拆分 `observed_source_coverage_complete`、`reconstructed_source_coverage_complete` 与 `verified_pit_eligible`，禁止混拼不同来源可信类别。
