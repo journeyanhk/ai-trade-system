@@ -13,6 +13,7 @@ from data.aggregation.engine import (
     TimeframeSpec,
     reconcile_native_vs_derived,
 )
+from data.aggregation.store import DerivedBarStore
 
 __all__ = [
     "AGGREGATION_ALGORITHM_VERSION",
@@ -21,6 +22,7 @@ __all__ = [
     "AggregationLineage",
     "AggregationResult",
     "AggregationService",
+    "DerivedBarStore",
     "InvalidTimeframeError",
     "MissingComponentError",
     "OHLCVAggregator",
