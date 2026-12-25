@@ -132,6 +132,8 @@ def test_deriv_r1_03_04_05_end_to_end_adapter_to_parquet_pit(tmp_path: Path) -> 
             return httpx.Response(200, json={"symbol": "BTCUSDT", "openInterest": "1234.5", "time": ms(t0)})
         if req.url.path == "/futures/data/openInterestHist":
             return httpx.Response(200, json=[{"symbol": "BTCUSDT", "sumOpenInterest": "1200.0", "sumOpenInterestValue": "108000000.0", "timestamp": ms(t0)}])
+        if req.url.path == "/fapi/v1/time":
+            return httpx.Response(200, json={"serverTime": ms(t0 + timedelta(hours=2))})
         if req.url.path in {"/fapi/v1/markPriceKlines", "/fapi/v1/indexPriceKlines"}:
             return httpx.Response(200, json=[[ms(t0), "90000", "90200", "89900", "90100", "0", ms(t0 + timedelta(hours=1)) - 1, "0", 0, "0", "0", "0"]])
         return httpx.Response(404)

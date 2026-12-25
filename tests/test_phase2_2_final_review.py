@@ -205,6 +205,7 @@ def test_r2_ex_06_funding_repeated_indicative_restore_old_value(tmp_path: Path):
         resolver_8h = FundingScheduleResolver([
             FundingScheduleRecord("binance", "BTCUSDT", 8, datetime(2025, 1, 1, tzinfo=timezone.utc), None, "official_fixture", obs_t, "sv8")
         ])
+        resolver_8h.persist_to_index_store(store.index_store)
         snap = ad.fetch_current_funding_snapshot(symbol="BTCUSDT", schedule_resolver=resolver_8h)
         res = ing.ingest_records(
             exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",

@@ -204,6 +204,7 @@ def test_deriv_r2_03_funding_arrow_schema_preserves_evidence(tmp_path: Path) -> 
     ):
         assert col in ARROW_SCHEMAS["funding_rate"].names
     st, ing = _setup(tmp_path, "r2_03")
+    resolver.persist_to_index_store(st.index_store)
     ing.ingest_records(
         exchange="binance",
         market_type="perp",
@@ -365,6 +366,8 @@ def test_deriv_r2_11_reference_klines_full_ohlc_and_conservative_final() -> None
     ms = lambda d: int(d.timestamp() * 1000)
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/fapi/v1/time":
+            return httpx.Response(200, json={"serverTime": ms(t_close + timedelta(seconds=5))})
         if req.url.path == "/fapi/v1/markPriceKlines":
             return httpx.Response(
                 200,

@@ -297,6 +297,7 @@ def test_ex_10_11_12_funding_history_isolation_repeated_indicative_and_4h_interv
     resolver_4h = FundingScheduleResolver([
         FundingScheduleRecord("binance", "ETHUSDT", 4, datetime(2025, 1, 1, tzinfo=timezone.utc), None, "official_fixture", t2, "sv4")
     ])
+    resolver_4h.persist_to_index_store(store.index_store)
     snap1 = ad.fetch_current_funding_snapshot(symbol="ETHUSDT", schedule_resolver=resolver_4h)
     assert snap1["rate_kind"] == "INDICATIVE" and snap1["source_field"] == "lastFundingRate"
     res1 = ing.ingest_records(
