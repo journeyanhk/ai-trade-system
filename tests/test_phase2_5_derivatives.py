@@ -275,15 +275,17 @@ def test_deriv_31_to_36_deterministic_funding_cashflow() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     calc = FundingCashflowCalculator()
 
-    def _ev(eid: str, rev: str, rate: str, *, px: str | None = "10000", rkind: str = "SETTLED", pt: datetime | None = None, st: datetime | None = None) -> FundingSettlementEvent:
+    def _ev(eid: str, rev: str, rate: str, *, px: str | None = "10000", rkind: str = "SETTLED", pt: datetime | None = None, st: datetime | None = None, rev_num: int | None = None) -> FundingSettlementEvent:
         ts = st or t0
+        rnum = rev_num if rev_num is not None else int(rev[1:]) if rev.startswith("v") and rev[1:].isdigit() else 1
         return FundingSettlementEvent(
             exchange="binance", market_type="perp", symbol="BTCUSDT", contract_type="LINEAR_USDT_PERP",
             settlement_time=ts, information_available_time=ts + timedelta(seconds=5),
             rate_kind=rkind, settled_funding_rate=Decimal(rate),
             settlement_reference_price=Decimal(px) if px is not None else None,
             settlement_price_source="mark_price", settlement_price_time=pt or ts,
-            funding_event_identity=eid, funding_revision_id=rev, availability_basis="OBSERVED_LIVE",
+            funding_event_identity=eid, funding_revision_id=rev, funding_revision_num=rnum,
+            availability_basis="OBSERVED_LIVE",
         )
 
     long_pos = FundingPositionSnapshot("p1", t0 - timedelta(minutes=5), Decimal("1"), "LONG", leverage=Decimal("1"))

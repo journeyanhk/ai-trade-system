@@ -201,7 +201,11 @@ def test_r2_ex_06_funding_repeated_indicative_restore_old_value(tmp_path: Path):
             ),
             clock_fn=lambda ot=obs_t: ot,
         )
-        snap = ad.fetch_current_funding_snapshot(symbol="BTCUSDT", funding_interval_hours=8)
+        from data.derivatives import FundingScheduleRecord, FundingScheduleResolver
+        resolver_8h = FundingScheduleResolver([
+            FundingScheduleRecord("binance", "BTCUSDT", 8, datetime(2025, 1, 1, tzinfo=timezone.utc), None, "official_fixture", obs_t, "sv8")
+        ])
+        snap = ad.fetch_current_funding_snapshot(symbol="BTCUSDT", schedule_resolver=resolver_8h)
         res = ing.ingest_records(
             exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
             records=[snap],
@@ -311,7 +315,11 @@ def test_r2_ex_09_10_11_funding_unknown_change_and_runtime_non8h(tmp_path: Path)
         ),
         clock_fn=lambda: t1 + timedelta(minutes=1),
     )
-    snap_4h = ad_4h.fetch_current_funding_snapshot(symbol="ETHUSDT", funding_interval_hours=4)
+    from data.derivatives import FundingScheduleRecord, FundingScheduleResolver
+    resolver_4h = FundingScheduleResolver([
+        FundingScheduleRecord("binance", "ETHUSDT", 4, datetime(2025, 1, 1, tzinfo=timezone.utc), None, "official_fixture", t1, "sv4")
+    ])
+    snap_4h = ad_4h.fetch_current_funding_snapshot(symbol="ETHUSDT", schedule_resolver=resolver_4h)
     svc._store.append_market_data_batch(
         exchange="binance", market_type="perp", symbol="ETHUSDT", data_type="funding_rate", timeframe="4h", rows=[snap_4h]
     )

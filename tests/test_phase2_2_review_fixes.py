@@ -293,7 +293,11 @@ def test_ex_10_11_12_funding_history_isolation_repeated_indicative_and_4h_interv
     store = _setup_store(tmp_path, "ex11")
     ing = MarketIngestionService(store)
 
-    snap1 = ad.fetch_current_funding_snapshot(symbol="ETHUSDT", funding_interval_hours=4)
+    from data.derivatives import FundingScheduleRecord, FundingScheduleResolver
+    resolver_4h = FundingScheduleResolver([
+        FundingScheduleRecord("binance", "ETHUSDT", 4, datetime(2025, 1, 1, tzinfo=timezone.utc), None, "official_fixture", t2, "sv4")
+    ])
+    snap1 = ad.fetch_current_funding_snapshot(symbol="ETHUSDT", schedule_resolver=resolver_4h)
     assert snap1["rate_kind"] == "INDICATIVE" and snap1["source_field"] == "lastFundingRate"
     res1 = ing.ingest_records(
         exchange="binance", market_type="perp", symbol="ETHUSDT", data_type="funding_rate", timeframe="4h",
@@ -310,7 +314,7 @@ def test_ex_10_11_12_funding_history_isolation_repeated_indicative_and_4h_interv
         ),
         clock_fn=lambda: t2 + timedelta(hours=1),
     )
-    snap2 = ad2.fetch_current_funding_snapshot(symbol="ETHUSDT", funding_interval_hours=4)
+    snap2 = ad2.fetch_current_funding_snapshot(symbol="ETHUSDT", schedule_resolver=resolver_4h)
     res2 = ing.ingest_records(
         exchange="binance", market_type="perp", symbol="ETHUSDT", data_type="funding_rate", timeframe="4h",
         records=[snap2],
