@@ -48,3 +48,15 @@
 
 - **`TD-P2-03`**：大规模历史指纹增量读取与同分区并发写入优化留待 PHASE 2.3。
 
+## 五、FINAL PIT REPLAY PATCH (R3-P0-01 最终小范围修复)
+
+- **审查基线**：`c2ca62a9f0eed63de1d3c2e8fac46507b240eed2`
+- **复现测试提交**：`1d97874`（修复前运行 `R3-EX-01`~`06`：**5 failed, 1 passed**）
+- **修复提交**：`bbb961c`（修复后运行 `R3-EX-01`~`06`：**6 passed**；全量 pytest：**110 passed, 0 failed, 92% coverage**）
+- **核心修复 (`data/collectors/ingestion.py`)**：
+  1. 按 `(id_key, availability_basis)` 独立追踪各自来源的历史修订时间边界，并共享 `global_max` 递增分配 `data_version_num`，确保 `ESTIMATED`/`UNVERIFIED`/`OBSERVED_LIVE`/`EXCHANGE_HISTORY_RECONSTRUCTED` 之间不因相同 OHLCV 互相吞掉证据。
+  2. `A1 → B → A2` 后重放 `A1` 或从 Parquet 重新加载后完整重放批次时，精确匹配历史状态区间 `[rx_i, rx_{i+1})` 并幂等返回原版本 (`v1`/`v2`/`v3`)，绝不将 `v3` 的 `received_time` 提前到 `01:00:05`。
+  3. 补入时间落入 `B` 状态区间但业务内容为 `A` 的无法确定归属记录，明确抛出 `DataConflictError`。
+  4. 同接收时间出现不同业务内容，在批次预检查与历史比对阶段均确定性抛出 `DataConflictError`（输入顺序无关）。
+  5. 保留单一版本更早可信观察证据（`R3-EX-04`）正常追加能力。
+

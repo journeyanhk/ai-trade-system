@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.2-patch3] - 2026-12-25 (PHASE 2.2 FINAL PIT REPLAY PATCH)
+- `R3-P0-01`：按 `(event_time, subtype, availability_basis)` 独立追踪历史版本时间边界，修复 `A1 → B → A2` 后重放 `A1` 或全批重放误归属 `v3` 问题；拒绝历史状态区间内的异值迟到插入与同 `received_time` 异值冲突（顺序无关）；确保 `ESTIMATED`/`UNVERIFIED`/`OBSERVED_LIVE`/`EXCHANGE_HISTORY_RECONSTRUCTED` 相同 OHLCV 证据互不吞没。
+- 新增 `tests/test_phase2_2_pit_replay_patch.py`（`R3-EX-01`~`R3-EX-06`），修复前 5 failed / 1 passed，修复后 6 passed，全量 `110 passed`（92% 覆盖率）。
+- 将 `R3-P1-01`、`R3-P1-02`、`R3-P1-03` 登记至 `docs/DEVELOPMENT_PLAN.md` 后续阶段前置门槛。
+
 ## [0.2.2-patch2] - 2026-12-22 (PHASE 2.2 FINAL REVIEW PATCH)
 - `R2-P0-01`：修复 `A → B → A` 真实连续修订，纳入 `quote_volume`/`trade_count` 签名，保护更早 `received_time` 证据与反序冲突检测，确保 `UNVERIFIED_FINAL_ONLY` 不阻止后续可信观察进入 `OBSERVED_AS_OF`。
 - `R2-P0-02`：live 采集默认启用带 TTL 的交易所参考时钟缓存，结合 `offset`、`RTT` 与 `close_safety_window_seconds` 保守确认收盘，同步失败或过期保守保持 `is_final=False`。
