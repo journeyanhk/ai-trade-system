@@ -1,5 +1,13 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-patch3] - 2026-12-25 (PHASE 2.5 第三次独立增量审查生产贯通整改)
+- `R3-P0-01`：`PartitionIndexStore` 新增不可变 `funding_schedule_proofs` 表及 `persist_to_index_store()` / `from_index_store()`；`interval_evidence_id` 哈希绑定 `exchange` + `symbol` + `verified_at`（24 位），重开 Store 可反查。
+- `R3-P0-02`：`MarketIngestionService` 生产接入 `is_legacy_funding_signature()`，遇到旧版 3 字段 Funding 签名抛出 `MIGRATION_REQUIRED` 保守拒绝；`funding_revision_num` 严格正整数校验。
+- `R3-P0-03`：正式计费拒绝通配符持仓（`MISSING_POSITION_IDENTITY`）；新增受控 `OpeningFlatProof`；严格 `position_side` 白名单；同刻冲突快照顺序无关检测；增加 `STALE_REFERENCE_PRICE` 与 `BAD_DATA_QUALITY`。
+- `R3-P0-04`：参考 K 线强校验 UTC 标准时间桶、`event_time == open_time`、`close_time == open_time + timeframe`、`mark_price/index_price == close`；`_fetch_reference_klines()` 复用交易所服务器时钟偏移/RTT 保守下界判定 `is_final`。
+- `R3-P0-05`：`DerivativesBackfillService` 增加完整持久化任务身份校验、`resume_job(job_id)`、严格 `[start_time, end_time)` 半开区间、端点 `effective_limit` 上限规范化、OI/Mark/Index 统一回补入口及崩溃恢复 `"UNKNOWN"` 归属统计。
+- `R3-P1-01/02`：修复 HTTP 418 `ip_global=True` 与 `acquire()` 全局冷却检查，验证 Mock HTTP 418/429 跨适配器零新增请求；新增真实子进程 `os._exit(9)` 提交后检查点前崩溃恢复与跨进程 `FormalSchedulerLock` 竞争测试；全量 **`211 passed, 0 failed, 0 skipped`（`TOTAL 5958 622 90%`）**。
+
 ## [0.2.5-patch2] - 2026-12-25 (PHASE 2.5 第二次独立增量审查整改)
 - `R2-P0-01`：`FundingScheduleResolver` 新增 `resolve_as_of()` / `resolve_for_reconstruction()`；`FundingRateRecord` 与 `ARROW_SCHEMAS["funding_rate"]` 贯通 6 个官方周期证据字段；`CONFIRMED` 强制官方证据，`ESTIMATED` 强制推断方法。
 - `R2-P0-02`：新增 `FundingSettlementEventFactory.from_settled_record(...)` 重算确定性 `funding_event_identity`（严禁信任调用方 ID）；新增 `is_legacy_funding_signature()` / `funding_signatures_equivalent()` 兼容旧版 3 字段 Funding 签名。
