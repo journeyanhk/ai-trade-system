@@ -1,27 +1,31 @@
-# PHASE 2.5 — FIRST INDEPENDENT SOURCE REVIEW 整改报告
+# PHASE 2.5 — SECOND INDEPENDENT INCREMENTAL SOURCE REVIEW 整改报告
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **审查基线**：`b7e0879f5370f88a81ec7410e72e6c233010b85f`（CI Run `51759301632`）
-- **状态**：已完成核心 P0/P1 整改与 `DERIV-R1` 专项回归，待第二次独立增量源码 Review
+- **审查基线**：`83db863be65eb368f4c5437413c672c946ecf579`（CI Run `51762521373`）
+- **状态**：已完成 R2 全部 P0/P1 整改与 `DERIV-R2-01`~`16` 独立专项回归，待第三次独立增量源码 Review（**未进入 PHASE 2.6**）
 
-## 一、P0 / P1 修复矩阵
+## 一、R2-P0 / R2-P1 修复矩阵
 
 | 编号 | 核心整改内容 | 状态标签 | 对应测试 |
 | :--- | :--- | :--- | :--- |
-| **P0-01** | `IMPLEMENTED_DATA_TYPES` 与 `ARROW_SCHEMAS` 正式接入 `mark_price`、`index_price`、`open_interest`（均继承 `BaseMarketRecord` 完整身份与校验）；`BinancePublicAdapter` 新增 `fetch_funding_info`、`fetch_premium_index_bundle`（单次请求拆解 INDICATIVE/Mark/Index）、`fetch_open_interest`、`fetch_open_interest_hist`、`fetch_mark_price_klines`、`fetch_index_price_klines`；`initialize_trusted_data_store` 注册对应可信数据区 | `IMPLEMENTED` / `MOCK_VERIFIED` / `LIVE_PROBE_NOT_RUN` | `DERIV-R1-03`, `04`, `05`（Mock HTTP → 适配器 → 契约 → SQLite/Parquet → DuckDB PIT） |
-| **P0-02** | **彻底移除 `binance.py` 中 `if funding_interval_hours is not None: interval_status = "CONFIRMED"` 与 `round()` 推断**；必须由 `FundingScheduleResolver` 官方证据才能产生 `CONFIRMED`；`FundingRateRecord` 严格拒绝 `1d`/`8h`、`1m`/`1h`、`4h`/`8h` 等矛盾组合 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-01`, `02` |
-| **P0-03** | 新增 `compute_funding_economic_event_id(exchange, market_type, symbol, settlement_time, economic_event_kind)`（独立于 `timeframe`、周期证据与来源可信度） | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-07` |
-| **P0-04** | `FundingCashflowCalculator.apply_or_adjust()` 基于整型 `funding_revision_num` 保护修订顺序：同版本同内容 `delta=0`、同版本异值抛 `DataConflictError`、更早旧修订不回退权威费用（`v1→v2→v1` 保持 `-2.5`，`v10` 优于 `v2`） | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-09`, `10` |
-| **P0-05** | 拒绝 naive `datetime`、持仓 `symbol`/`market_type`/`exchange` 错配、未来持仓（`FUTURE_POSITION`）、缺价格来源/适用时间、非法入账时间序（`INVALID_TIMING`）；`calculate_series()` 无持仓证据默认 `MISSING_POSITION_EVIDENCE`（显式 `opening_position_flat=True` 才允许 0）；支持 `POST_HOC_RECONSTRUCTION` 标记 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-11`, `12`, `13` |
-| **P1-01** | 新增 `MarkPriceRecord`/`IndexPriceRecord`/`OpenInterestMarketRecord` 完整契约与 `snapshot` 周期白名单；`resample_oi_state()` 拒绝跨交易所/市场/标的/单位/周期及 `strict_pit=True` 下的 `UNVERIFIED`/`ESTIMATED` | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-17` |
-| **P1-02** | `FundingHistoryPaginator` 达到 `max_pages` 未达 `end_time` 明确返回 `MAX_PAGES_REACHED` 与 `next_cursor`；重复时间戳额外校验 `mark_price`/`settlement_price` | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R1-14` |
-| **P1-03** | 旧测试调整说明：`test_phase2_2_final_review.py` 与 `test_phase2_2_review_fixes.py` 共 4 处旧调用此前依赖已被移除的隐式 `CONFIRMED` 缺陷，已调整为传入显式 `FundingScheduleResolver` 证据，原业务断言 100% 保留 | `PASS` | 全量 `179 passed` |
+| **R2-P0-01** | `FundingScheduleResolver` 新增 `resolve_as_of()`（同时校验规则有效期与知识可见时间 `verified_at <= decision_time`）与 `resolve_for_reconstruction()`；`FundingRateRecord` 与 `ARROW_SCHEMAS["funding_rate"]` 新增 6 个证据字段（`interval_evidence_id`、`interval_evidence_type`、`interval_source`、`interval_verified_at`、`schedule_version_id`、`interval_inference_method`）；`CONFIRMED` 强制绑定 `EXCHANGE_OFFICIAL_SCHEDULE` 证据；`ESTIMATED` 强制 `interval_inference_method`；`BinancePublicAdapter` 全链路贯通证据 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-01`, `02`, `03` |
+| **R2-P0-02** | 新增唯一正式构造工厂 `FundingSettlementEventFactory.from_settled_record(...)`，强制校验 `rate_kind == "SETTLED"`、拒绝 naive 时间并重算确定性 `compute_funding_economic_event_id`（忽略调用方伪造 ID）；新增 `is_legacy_funding_signature()` 与 `funding_signatures_equivalent()` 兼容 `336faa5` 旧版 3 字段与新版 7 字段 Funding 签名 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-04`, `05`, `16` |
+| **R2-P0-03** | `FundingCashflowCalculator` 强制 `VALID_CALCULATION_MODES`（`OBSERVED_SETTLEMENT` 仅允 `OBSERVED_LIVE`；`POST_HOC_RECONSTRUCTION` 允 `OBSERVED_LIVE` 与 `UNVERIFIED_FINAL_ONLY`）；强制 `TRUSTED_SETTLEMENT_PRICE_SOURCES` 白名单；`snapshot_time == settlement_time` 缺 `boundary_order_verified=True` 默认 `AMBIGUOUS`；`_applied` 改用 `(calculation_mode, context_id, funding_event_identity)` 复合隔离键；`calculate_series()` 按标的过滤持仓并拒绝同刻冲突快照 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-06`, `07`, `08`, `09`, `10` |
+| **R2-P0-04** | `MarkPriceRecord`/`IndexPriceRecord` 及 `ARROW_SCHEMAS`、`compute_business_signature` 补齐完整参考 K 线 `open`/`high`/`low`/`close`/`open_time`/`close_time`；`_fetch_reference_klines` 收盘判定收紧为保守 `is_final = req_start >= close_dt` | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-11` |
+| **R2-P1-01** | 新增受控 `DerivativesBackfillService`（`data/derivatives/backfill.py`），复用 `BackfillCheckpointStore`、`FormalSchedulerLock`、`trusted_scheduler_lock_path` 与 `MarketIngestionService` 完成历史 `SETTLED` Funding 分页回补与全新 Python 子进程幂等恢复验证 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-14` |
+| **R2-P1-02** | `SharedWeightRateLimiter` 支持 `ip_global=True` 全局 `"__ip_global__"` HTTP 418 冷却，跨 Spot/Perp scope 同步阻断 | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-15` |
+| **R2-P1-03** | `resample_oi_state()` 强制 UTC-aware、`query_mode` 白名单、`research_as_of`/`data_cutoff` 裁剪、严格模式禁止混拼 `availability_basis`、使用数值型 `parse_data_version_num` 排序；`OpenInterestMarketRecord` 要求 `open_interest_value` 非空时必带 `value_currency` 且 `period == timeframe` | `IMPLEMENTED` / `MOCK_VERIFIED` | `DERIV-R2-12`, `13` |
 
-## 二、明确区分状态与未覆盖/延期事项
-- **PASS**：本地全量单元与 SQLite 测试 **`179 passed, 0 failed, 0 skipped`（`24.91s`，`104 warnings`，覆盖率 `TOTAL 5499 533 90%`）**。
+## 二、验证与状态说明
+- **PASS**：本地全量单元与 SQLite 测试 **`195 passed, 0 failed, 0 skipped`（`25.91s`，`85 warnings`，覆盖率 `TOTAL 5787 575 90%`）**。
 - **FAIL / SKIPPED**：`0` / `0`（PG16 由 GitHub Actions CI 执行）。
+- **旧测试调整**：`tests/test_phase2_5_derivatives.py` 中 `_funding_row` 在 `CONFIRMED` 时补齐官方证据字段、`flat_pos` 补齐 `boundary_order_verified=True`，原业务断言完整保留。
 - **LIVE_PROBE_NOT_RUN**：Binance 衍生品公开端点低频实网探测（CI 全部使用离线 Mock HTTP）。
 - **LIMITED_HISTORY**：`/futures/data/openInterestHist` 受交易所保留期限制。
-- **NOT_IMPLEMENTED / 后续深化**：`336faa5` 旧版 Funding 签名在线迁移脚本与 `DerivativesBackfillService` 独立子进程中断恢复 Fixture 留待 PHASE 2.5 最终验收或后续归档前补齐。
-- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.5 第二次独立增量源码 Review 复核。
+- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.5 第三次独立增量源码 Review 复核。
+
+---
+
+## 历史记录：FIRST INDEPENDENT SOURCE REVIEW 整改摘要（基线 `b7e0879`）
+- `P0-01`~`P0-05`、`P1-01`~`P1-03` 均已完成并通过 CI Run `51762521373`（`179 passed`，`TOTAL 5499 533 90%`），历史修复版本 `83db863be65eb368f4c5437413c672c946ecf579`。

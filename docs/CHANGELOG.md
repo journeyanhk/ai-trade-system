@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-patch2] - 2026-12-25 (PHASE 2.5 第二次独立增量审查整改)
+- `R2-P0-01`：`FundingScheduleResolver` 新增 `resolve_as_of()` / `resolve_for_reconstruction()`；`FundingRateRecord` 与 `ARROW_SCHEMAS["funding_rate"]` 贯通 6 个官方周期证据字段；`CONFIRMED` 强制官方证据，`ESTIMATED` 强制推断方法。
+- `R2-P0-02`：新增 `FundingSettlementEventFactory.from_settled_record(...)` 重算确定性 `funding_event_identity`（严禁信任调用方 ID）；新增 `is_legacy_funding_signature()` / `funding_signatures_equivalent()` 兼容旧版 3 字段 Funding 签名。
+- `R2-P0-03`：`FundingCashflowCalculator` 强制 `VALID_CALCULATION_MODES`、`TRUSTED_SETTLEMENT_PRICE_SOURCES`、精确边界默认 `AMBIGUOUS`、`(calculation_mode, context_id, event_id)` 复合隔离键、`calculate_series()` 标的隔离与同刻冲突拒绝。
+- `R2-P0-04`：`MarkPriceRecord`/`IndexPriceRecord` 补齐完整参考 K 线 OHLC 与 `open_time`/`close_time`；`_fetch_reference_klines` 收紧为保守 `is_final = req_start >= close_dt`。
+- `R2-P1-01/02/03`：新增受控 `DerivativesBackfillService`（支持跨进程锁与子进程幂等恢复）；`SharedWeightRateLimiter` 支持 HTTP 418 全局 IP 冷却 `"__ip_global__"`；OI 严格 PIT 与数值排序、`value_currency` 及 `period == timeframe` 强校验；新增 `tests/test_phase2_5_second_review.py`（`DERIV-R2-01`~`16`），全量 **`195 passed, 0 failed, 0 skipped`（`TOTAL 5787 575 90%`）**。
+
 ## [0.2.5-patch1] - 2026-12-25 (PHASE 2.5 首次独立审查整改)
 - `P0-01`：`IMPLEMENTED_DATA_TYPES` 与 `ARROW_SCHEMAS` 正式接入 `mark_price`、`index_price`、`open_interest`；`BinancePublicAdapter` 新增 `fetch_funding_info`、`fetch_premium_index_bundle`、`fetch_open_interest`、`fetch_open_interest_hist`、`fetch_mark_price_klines`、`fetch_index_price_klines` 并完成 Mock HTTP→SQLite/Parquet→PIT 闭环。
 - `P0-02`：彻底移除 `binance.py` 中仅凭调用参数 `funding_interval_hours` 生成 `CONFIRMED` 与 `round()` 推断，接入 `FundingScheduleResolver` 官方证据；严格拒绝 `1d`/`8h`、`1m`/`1h`、`4h`/`8h` 矛盾。

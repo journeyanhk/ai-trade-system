@@ -52,6 +52,11 @@ def _funding_row(
     pub: datetime | None = None,
     basis: str = "OBSERVED_LIVE",
 ) -> dict[str, Any]:
+    ev_id = "ev_off_001" if interval_status == "CONFIRMED" else None
+    ev_type = "EXCHANGE_OFFICIAL_SCHEDULE" if interval_status == "CONFIRMED" else None
+    ev_src = "binance_fapi_fundingInfo" if interval_status == "CONFIRMED" else None
+    ev_ver_at = (avail or ev_dt) if interval_status == "CONFIRMED" else None
+    sched_ver = "sched_v1" if interval_status == "CONFIRMED" else None
     return {
         "source": "offline_fixture",
         "exchange": "binance",
@@ -72,6 +77,11 @@ def _funding_row(
         "next_funding_time": next_funding_time,
         "funding_interval_hours": interval_hours,
         "funding_interval_status": interval_status,
+        "interval_evidence_id": ev_id,
+        "interval_evidence_type": ev_type,
+        "interval_source": ev_src,
+        "interval_verified_at": ev_ver_at,
+        "schedule_version_id": sched_ver,
     }
 
 
@@ -300,7 +310,7 @@ def test_deriv_31_to_36_deterministic_funding_cashflow() -> None:
 
     # DERIV-32: zero rate, zero pos, same notional different leverage -> identical cashflow
     assert calc.calculate_single(event=_ev("e0", "v1", "0"), position=long_pos).funding_cashflow == Decimal("0")
-    flat_pos = FundingPositionSnapshot("pf", t0, Decimal("0"), "FLAT")
+    flat_pos = FundingPositionSnapshot("pf", t0, Decimal("0"), "FLAT", boundary_order_verified=True)
     assert calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=flat_pos).funding_cashflow == Decimal("0")
     assert calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=long_pos).funding_cashflow == calc.calculate_single(event=_ev("e1", "v1", "0.0001"), position=long_5x).funding_cashflow
 
