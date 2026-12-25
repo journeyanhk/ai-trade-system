@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.4-dev] - 2026-12-25 (PHASE 2.4 多周期 K 线聚合与 PIT 血缘)
+- 确认关闭 PHASE 2.3（`2f695cefa5637f429710ef28f614de61611d5653`，CI Run `51736996837`）。
+- 新增 `data/aggregation/`（`TimeframeSpec`、`OHLCVAggregator`、`AggregationService`、`AggregationLineage`、`AggregationResult`、`InvalidTimeframeError`、`MissingComponentError`、`reconcile_native_vs_derived`）。
+- 强制先按 `decision_time`/`research_as_of`/`data_cutoff`/`query_mode` 过滤来源再以精确 `Decimal` 聚合；禁止向下拆分、静默填补、混拼来源模式或跨数据区域聚合；区分 `EXCHANGE_NATIVE` 与 `DERIVED_AGGREGATION` 并跟踪业务内容与血缘变化。
+- 新增 `tests/test_phase2_4_mtf_aggregation.py`（`MTF-01`~`22`），全量 `145 passed, 0 failed, 0 skipped`（`TOTAL 4389 462 89%`）。
+
 ## [0.2.3-final-closure] - 2026-12-25 (PHASE 2.3 CLOSE-01/02 最终关闭)
 - `CLOSE-01`：持久化 `REBUILD_INCOMPLETE:` 标记，确保无 journal 重建中断后重复调用 `normal_recovery` 及进程重启均持续 `RECOVERY_REQUIRED` 拒绝 `READY` 与正式读写（`CLOSE-01-A`/`B`）。
 - `CLOSE-02`：`FormalSchedulerLock` 写入真实 `os.getpid()` 且支持同线程重入；`run_formal_backfill_job` 拒绝异路径 `lock_path` 覆盖；`run_backfill`/`resume_job` 直接调用同样强制获取部署级 OS 互斥锁（`CLOSE-02-A`/`B`）；全量 `140 passed`（90%）。
