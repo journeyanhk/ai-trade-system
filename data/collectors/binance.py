@@ -872,17 +872,26 @@ class BinancePublicAdapter(ExchangeAdapter):
             params["startTime"] = _utc_to_ms(start_time, "start_time")
         if end_time is not None:
             params["endTime"] = _utc_to_ms(end_time, "end_time")
+        clock_trusted = True
+        clock_offset = 0.0
+        clock_rtt = 0.0
+        if getattr(self, "verify_clock_skew", False):
+            clock_trusted, clock_offset, clock_rtt = self._get_valid_clock_state(
+                market_type="perp", now=self._clock_fn()
+            )
         req_start = self._clock_fn()
         raw_list = self._get_json(PERP_BASE_URL, path, params)
         req_end = self._clock_fn()
         if not isinstance(raw_list, list):
             raise ExchangeAdapterError(f"Binance {path} 响应应为数组")
+        est_server_start = req_start + timedelta(seconds=clock_offset - clock_rtt / 2.0)
         out: list[dict[str, Any]] = []
         for k in raw_list:
             open_dt = _ms_to_utc(k[0])
             close_dt = _ms_to_utc(k[6]) + timedelta(milliseconds=1)
-            # R2-P0-04: 保守收盘确认（请求发出时必须已经过收盘边界，严禁仅凭 req_end >= close_dt 确认完成）
-            is_final = req_start >= close_dt
+            # R3-P0-04-A: 复用交易所时钟偏移/RTT 保守下界判定最终完成，时钟不可信时保守标为未完成
+            safety_sec = getattr(self, "close_safety_buffer_seconds", 0.0)
+            is_final = bool(clock_trusted and est_server_start >= (close_dt + timedelta(seconds=safety_sec)))
             out.append(
                 validate_market_row(
                     data_type,

@@ -486,6 +486,13 @@ class MarkPriceRecord(BaseMarketRecord):
             tf_sec = TIMEFRAME_SECONDS[self.timeframe]
             if self.event_time != self.open_time or self.close_time != self.open_time + timedelta(seconds=tf_sec):
                 raise DataContractError("MarkPrice 参考 K 线 UTC 半开边界非法")
+            open_epoch_us = int(self.open_time.timestamp() * 1_000_000)
+            if open_epoch_us % (tf_sec * 1_000_000) != 0:
+                raise DataContractError(
+                    f"R3-P0-04: MarkPrice 参考 K 线 open_time ({self.open_time.isoformat()}) 未对齐 UTC 标准 {self.timeframe} 桶"
+                )
+            if Decimal(self.mark_price) != c:
+                raise DataContractError("R3-P0-04: MarkPrice 参考 K 线 mark_price 必须等于 close")
             if self.is_final and self.available_time < self.close_time:
                 raise DataContractError("已完成 MarkPrice 参考 K 线 available_time 不得早于 close_time")
         _finalize_derived_identity(self)
@@ -529,6 +536,13 @@ class IndexPriceRecord(BaseMarketRecord):
             tf_sec = TIMEFRAME_SECONDS[self.timeframe]
             if self.event_time != self.open_time or self.close_time != self.open_time + timedelta(seconds=tf_sec):
                 raise DataContractError("IndexPrice 参考 K 线 UTC 半开边界非法")
+            open_epoch_us = int(self.open_time.timestamp() * 1_000_000)
+            if open_epoch_us % (tf_sec * 1_000_000) != 0:
+                raise DataContractError(
+                    f"R3-P0-04: IndexPrice 参考 K 线 open_time ({self.open_time.isoformat()}) 未对齐 UTC 标准 {self.timeframe} 桶"
+                )
+            if Decimal(self.index_price) != c:
+                raise DataContractError("R3-P0-04: IndexPrice 参考 K 线 index_price 必须等于 close")
             if self.is_final and self.available_time < self.close_time:
                 raise DataContractError("已完成 IndexPrice 参考 K 线 available_time 不得早于 close_time")
         _finalize_derived_identity(self)
