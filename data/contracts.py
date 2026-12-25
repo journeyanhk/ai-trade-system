@@ -505,3 +505,31 @@ def to_arrow_table(data_type: str, rows: list[dict[str, Any]]) -> pa.Table:
     if schema is None:
         raise NotImplementedDataContractError(f"未定义数据类型 {data_type!r} 的显式 Arrow Schema")
     return pa.Table.from_pylist(rows, schema=schema)
+
+
+def compute_business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any, ...]:
+    """统一生成业务签名（排除版本号与请求观察元数据），避免多模块偏差。"""
+    dtype = data_type.strip().lower()
+    if dtype == "ohlcv":
+        return (
+            rec["open"],
+            rec["high"],
+            rec["low"],
+            rec["close"],
+            rec["volume"],
+            rec.get("quote_volume"),
+            rec.get("trade_count"),
+            rec["is_final"],
+        )
+    if dtype == "funding_rate":
+        return (rec["funding_rate"], rec["rate_kind"], rec["is_final"])
+    if dtype == "spread":
+        return (rec["bid_price"], rec["ask_price"], rec["is_final"])
+    return (rec["content_hash"],)
+
+
+def compute_business_hash(data_type: str, rec: dict[str, Any]) -> str:
+    """基于统一业务签名计算确定性 SHA-256（用于 TD-P2-04 原始观察身份校验）。"""
+    sig = compute_business_signature(data_type, rec)
+    raw = json.dumps(list(sig), separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

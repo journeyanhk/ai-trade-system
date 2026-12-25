@@ -1,4 +1,4 @@
-"""PHASE 2.3 增量历史指纹索引、四重身份分离与单分区写入协调 (TD-P2-03, TD-P2-04)。"""
+"""PHASE 2.3 增量历史指纹索引、分区状态机、三阶段批次发布与单分区并发协调。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from data.contracts import DataConflictError
+from data.contracts import DataConflictError, DataContractError, compute_business_hash
 
 
 def compute_market_event_key(
@@ -40,25 +40,12 @@ def compute_observation_id(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def compute_business_hash(data_type: str, rec: dict[str, Any]) -> str:
-    """计算排除版本号与观察元数据的纯业务内容哈希（用于 TD-P2-04 原始观察幂等与冲突判定）。"""
-    if data_type == "ohlcv":
-        sig: Any = [
-            rec["open"], rec["high"], rec["low"], rec["close"],
-            rec["volume"], rec.get("quote_volume"), rec.get("trade_count"), rec["is_final"],
-        ]
-    elif data_type == "funding_rate":
-        sig = [rec["funding_rate"], rec["rate_kind"], rec["is_final"]]
-    elif data_type == "spread":
-        sig = [rec["bid_price"], rec["ask_price"], rec["is_final"]]
-    else:
-        sig = [rec["content_hash"]]
-    raw = json.dumps(sig, separators=(",", ":"), default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+VALID_INDEX_STATES = {"UNINITIALIZED", "REBUILDING", "READY", "INCONSISTENT", "RECOVERY_REQUIRED"}
+VALID_PUBLISH_STATES = {"PREPARING", "FILES_READY", "COMMITTED", "FAILED", "RECOVERY_REQUIRED"}
 
 
 class PartitionIndexStore:
-    """受控增量指纹与原始观察身份索引（SQLite WAL + 单分区文件锁 + 线程锁）。"""
+    """受控增量指纹、原始观察身份与两级原子发布清单（SQLite WAL + 可重入单分区锁）。"""
 
     def __init__(self, index_db_path: Path) -> None:
         self.index_db_path = Path(index_db_path)
@@ -81,6 +68,15 @@ class PartitionIndexStore:
         try:
             con.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS partition_index_state (
+                    partition_key TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    indexed_batches INTEGER NOT NULL DEFAULT 0,
+                    indexed_rows INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    last_error TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS observation_index (
                     observation_id TEXT PRIMARY KEY,
                     market_event_key TEXT NOT NULL,
@@ -104,6 +100,32 @@ class PartitionIndexStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_rev_event
                     ON revision_index(market_event_key);
+
+                CREATE TABLE IF NOT EXISTS logical_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    logical_key TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    expected_files INTEGER NOT NULL,
+                    committed_files INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_lb_partition_status
+                    ON logical_batches(partition_key, status);
+
+                CREATE TABLE IF NOT EXISTS batch_files (
+                    file_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    month_key TEXT NOT NULL,
+                    parquet_path TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    file_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bf_partition_status
+                    ON batch_files(partition_key, status);
 
                 CREATE TABLE IF NOT EXISTS batch_manifest (
                     batch_id TEXT PRIMARY KEY,
@@ -149,139 +171,188 @@ class PartitionIndexStore:
                 finally:
                     self._lock_depth[depth_key] = cur_depth
 
-    def get_observation(self, observation_id: str) -> dict[str, Any] | None:
+    def get_partition_state(self, partition_key: str) -> str:
         con = self._connect()
         try:
             row = con.execute(
-                """
-                SELECT observation_id, market_event_key, availability_basis, received_time,
-                       data_version_num, content_hash, batch_id
-                FROM observation_index WHERE observation_id = ?
-                """,
-                [observation_id],
+                "SELECT state FROM partition_index_state WHERE partition_key = ?",
+                [partition_key],
             ).fetchone()
-            if not row:
-                return None
-            return {
-                "observation_id": row[0],
-                "market_event_key": row[1],
-                "availability_basis": row[2],
-                "received_time": datetime.fromisoformat(row[3]),
-                "data_version_num": int(row[4]),
-                "content_hash": row[5],
-                "batch_id": row[6],
-            }
+            return str(row[0]) if row else "UNINITIALIZED"
         finally:
             con.close()
 
-    def load_versions_for_events(
-        self, market_event_keys: list[str]
-    ) -> dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]]:
-        """O(batch_size) 增量读取指定市场事件的修订索引，避免扫描全部历史 Parquet。"""
-        if not market_event_keys:
-            return {}
-        unique_keys = list(dict.fromkeys(market_event_keys))
-        out: dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
-        con = self._connect()
-        try:
-            # 分块查询避免超出 SQLite 绑定参数上限
-            for i in range(0, len(unique_keys), 500):
-                chunk = unique_keys[i : i + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = con.execute(
-                    f"""
-                    SELECT market_event_key, data_version_num, biz_sig_json, availability_basis, first_rx
-                    FROM revision_index
-                    WHERE market_event_key IN ({placeholders})
-                    ORDER BY data_version_num ASC
-                    """,
-                    chunk,
-                ).fetchall()
-                for r in rows:
-                    sig = tuple(json.loads(r[2]))
-                    rx = datetime.fromisoformat(r[4]).astimezone(timezone.utc)
-                    out.setdefault(r[0], []).append((int(r[1]), sig, str(r[3]), rx))
-            return out
-        finally:
-            con.close()
-
-    def load_fingerprints_for_events(
-        self, market_event_keys: list[str]
-    ) -> dict[tuple[str, int], tuple[str, datetime]]:
-        """返回 (market_event_key, data_version_num) -> (content_hash, first_rx)。"""
-        if not market_event_keys:
-            return {}
-        unique_keys = list(dict.fromkeys(market_event_keys))
-        out: dict[tuple[str, int], tuple[str, datetime]] = {}
-        con = self._connect()
-        try:
-            for i in range(0, len(unique_keys), 500):
-                chunk = unique_keys[i : i + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = con.execute(
-                    f"""
-                    SELECT market_event_key, data_version_num, content_hash, first_rx
-                    FROM revision_index
-                    WHERE market_event_key IN ({placeholders})
-                    """,
-                    chunk,
-                ).fetchall()
-                for r in rows:
-                    out[(r[0], int(r[1]))] = (
-                        str(r[2]),
-                        datetime.fromisoformat(r[3]).astimezone(timezone.utc),
-                    )
-            return out
-        finally:
-            con.close()
-
-    def validate_observations_no_conflict(
+    def set_partition_state(
         self,
-        items: list[tuple[str, str, str, datetime, str]],
-    ) -> set[str]:
-        """校验 (observation_id, market_event_key, availability_basis, received_time, content_hash)。
-
-        返回已完全幂等存在的 observation_id 集合；若同 observation_id 内容不同，抛出 DataConflictError (TD-P2-04)。
-        """
-        if not items:
-            return set()
-        obs_ids = list({it[0] for it in items})
-        existing_obs: dict[str, str] = {}
+        partition_key: str,
+        state: str,
+        *,
+        indexed_batches: int | None = None,
+        indexed_rows: int | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        if state not in VALID_INDEX_STATES:
+            raise ValueError(f"非法的索引状态: {state!r}")
+        now_iso = datetime.now(timezone.utc).isoformat()
         con = self._connect()
         try:
-            for i in range(0, len(obs_ids), 500):
-                chunk = obs_ids[i : i + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = con.execute(
-                    f"SELECT observation_id, content_hash FROM observation_index WHERE observation_id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                for r in rows:
-                    existing_obs[r[0]] = r[1]
+            con.execute("BEGIN IMMEDIATE")
+            cur = con.execute(
+                "SELECT indexed_batches, indexed_rows FROM partition_index_state WHERE partition_key = ?",
+                [partition_key],
+            ).fetchone()
+            b_cnt = indexed_batches if indexed_batches is not None else (int(cur[0]) if cur else 0)
+            r_cnt = indexed_rows if indexed_rows is not None else (int(cur[1]) if cur else 0)
+            con.execute(
+                """
+                INSERT OR REPLACE INTO partition_index_state
+                (partition_key, state, indexed_batches, indexed_rows, updated_at, last_error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [partition_key, state, b_cnt, r_cnt, now_iso, last_error],
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
         finally:
             con.close()
 
-        idempotent_ids: set[str] = set()
-        for oid, me_key, basis, rx_dt, chash in items:
-            if oid in existing_obs:
-                if existing_obs[oid] != chash:
-                    raise DataConflictError(
-                        f"TD-P2-04 原始观察身份冲突：observation_id={oid[:12]} ({me_key}, {basis}, {rx_dt.isoformat()}) 已存在不同业务内容"
-                    )
-                idempotent_ids.add(oid)
-        return idempotent_ids
+    def reset_partition_state_for_test(self, partition_key: str) -> None:
+        """测试专用：模拟索引丢失/重置以验证受控重建保护。"""
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("DELETE FROM partition_index_state WHERE partition_key = ?", [partition_key])
+            con.execute(
+                "DELETE FROM observation_index WHERE market_event_key LIKE ?",
+                [f"{partition_key.replace('/', '|')}|%"],
+            )
+            con.execute(
+                "DELETE FROM revision_index WHERE market_event_key LIKE ?",
+                [f"{partition_key.replace('/', '|')}|%"],
+            )
+            con.execute("DELETE FROM logical_batches WHERE partition_key = ?", [partition_key])
+            con.execute("DELETE FROM batch_files WHERE partition_key = ?", [partition_key])
+            con.execute("DELETE FROM batch_manifest WHERE partition_key = ?", [partition_key])
+            con.commit()
+        finally:
+            con.close()
 
-    def commit_batch_records(
+    def ensure_partition_ready_or_fail(self, partition_key: str, *, base_dir: Path) -> None:
+        """P0-01: 检查分区索引状态；旧文件存在但索引未就绪时拒绝直接写入。"""
+        state = self.get_partition_state(partition_key)
+        if state == "READY":
+            return
+        if state in {"REBUILDING", "INCONSISTENT", "RECOVERY_REQUIRED"}:
+            raise DataContractError(
+                f"分区 {partition_key} 索引处于 {state} 状态，禁止不受控正式写入，请先执行受控重建或恢复"
+            )
+        # UNINITIALIZED
+        has_existing_parquet = base_dir.exists() and any(base_dir.glob("*/part_*.parquet"))
+        if has_existing_parquet:
+            raise DataContractError(
+                f"分区 {partition_key} 存在未初始化索引的历史 Parquet 文件 (UNINITIALIZED)，禁止直接写入，请先调用 rebuild_partition_index"
+            )
+        self.set_partition_state(partition_key, "READY", indexed_batches=0, indexed_rows=0)
+
+    def begin_logical_batch(
+        self,
+        *,
+        batch_id: str,
+        logical_key: str,
+        partition_key: str,
+        expected_files: int,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            existing = con.execute(
+                "SELECT logical_key, status FROM logical_batches WHERE batch_id = ?",
+                [batch_id],
+            ).fetchone()
+            if existing is not None:
+                if existing[1] == "COMMITTED" and existing[0] != logical_key:
+                    raise DataConflictError(
+                        f"已提交逻辑批次 {batch_id} 不可被不同内容静默替换"
+                    )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO logical_batches
+                (batch_id, logical_key, partition_key, status, expected_files, committed_files, created_at, updated_at)
+                VALUES (?, ?, ?, 'PREPARING', ?, 0, ?, ?)
+                """,
+                [batch_id, logical_key, partition_key, expected_files, now_iso, now_iso],
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def mark_batch_files_ready(
         self,
         *,
         batch_id: str,
         partition_key: str,
-        parquet_path: Path,
-        row_count: int,
-        file_sha256: str,
+        files_meta: list[dict[str, Any]],
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            for fm in files_meta:
+                file_id = hashlib.sha256(f"{batch_id}|{fm['month_key']}|{fm['parquet_path']}".encode("utf-8")).hexdigest()[:24]
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO batch_files
+                    (file_id, batch_id, partition_key, month_key, parquet_path, row_count, file_sha256, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'FILES_READY')
+                    """,
+                    [
+                        file_id,
+                        batch_id,
+                        partition_key,
+                        fm["month_key"],
+                        str(fm["parquet_path"]),
+                        int(fm["row_count"]),
+                        fm["file_sha256"],
+                    ],
+                )
+            con.execute(
+                "UPDATE logical_batches SET status = 'FILES_READY', updated_at = ? WHERE batch_id = ?",
+                [now_iso, batch_id],
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def mark_logical_batch_failed(self, batch_id: str) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        con = self._connect()
+        try:
+            con.execute(
+                "UPDATE logical_batches SET status = 'FAILED', updated_at = ? WHERE batch_id = ? AND status != 'COMMITTED'",
+                [now_iso, batch_id],
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def commit_logical_batch(
+        self,
+        *,
+        batch_id: str,
+        partition_key: str,
+        files_meta: list[dict[str, Any]],
         entries: list[dict[str, Any]],
     ) -> None:
-        """在单事务中原子提交 batch_manifest、observation_index 与 revision_index。"""
+        """原子提交观察索引、修订索引、batch_files、batch_manifest 与 logical_batches(COMMITTED)。"""
         now_iso = datetime.now(timezone.utc).isoformat()
         con = self._connect()
         try:
@@ -297,11 +368,11 @@ class PartitionIndexStore:
                 sig_json = json.dumps(ent["biz_sig"], separators=(",", ":"))
 
                 row_obs = con.execute(
-                    "SELECT content_hash, data_version_num FROM observation_index WHERE observation_id = ?",
+                    "SELECT content_hash FROM observation_index WHERE observation_id = ?",
                     [oid],
                 ).fetchone()
                 if row_obs is not None:
-                    if row_obs[0] != obs_hash and int(row_obs[1]) == vnum:
+                    if row_obs[0] != obs_hash:
                         raise DataConflictError(
                             f"并发原始观察冲突: observation_id={oid[:12]} 内容不一致"
                         )
@@ -347,18 +418,223 @@ class PartitionIndexStore:
                             [new_rx.isoformat(), me_key, basis, vnum],
                         )
 
+            total_rows = 0
+            for idx, fm in enumerate(files_meta):
+                sub_bid = batch_id if len(files_meta) == 1 else f"{batch_id}_{idx}"
+                total_rows += int(fm["row_count"])
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO batch_manifest
+                    (batch_id, partition_key, parquet_path, row_count, file_sha256, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?)
+                    """,
+                    [sub_bid, partition_key, str(fm["parquet_path"]), int(fm["row_count"]), fm["file_sha256"], now_iso],
+                )
+            con.execute(
+                "UPDATE batch_files SET status = 'COMMITTED' WHERE batch_id = ?",
+                [batch_id],
+            )
             con.execute(
                 """
-                INSERT OR REPLACE INTO batch_manifest
-                (batch_id, partition_key, parquet_path, row_count, file_sha256, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?)
+                UPDATE logical_batches
+                SET status = 'COMMITTED', committed_files = ?, updated_at = ?
+                WHERE batch_id = ?
                 """,
-                [batch_id, partition_key, str(parquet_path), row_count, file_sha256, now_iso],
+                [len(files_meta), now_iso, batch_id],
+            )
+            con.execute(
+                """
+                UPDATE partition_index_state
+                SET indexed_batches = indexed_batches + 1,
+                    indexed_rows = indexed_rows + ?,
+                    updated_at = ?,
+                    last_error = NULL
+                WHERE partition_key = ?
+                """,
+                [total_rows, now_iso, partition_key],
             )
             con.commit()
         except Exception:
             con.rollback()
             raise
+        finally:
+            con.close()
+
+    def record_observation_evidence(
+        self,
+        *,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        """P0-03: 为不产生新版本但属于新观察时刻的有效观察持久化 observation_index 身份。"""
+        if not entries:
+            return
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            for ent in entries:
+                oid = ent["observation_id"]
+                me_key = ent["market_event_key"]
+                basis = ent["availability_basis"]
+                rx_iso = ent["received_time"].astimezone(timezone.utc).isoformat()
+                vnum = int(ent["data_version_num"])
+                obs_hash = ent["biz_hash"]
+                batch_id = ent.get("batch_id", "obs_only")
+
+                row_obs = con.execute(
+                    "SELECT content_hash FROM observation_index WHERE observation_id = ?",
+                    [oid],
+                ).fetchone()
+                if row_obs is not None:
+                    if row_obs[0] != obs_hash:
+                        raise DataConflictError(
+                            f"TD-P2-04 原始观察身份冲突：observation_id={oid[:12]} ({me_key}, {basis}, {rx_iso}) 已存在不同业务内容"
+                        )
+                else:
+                    con.execute(
+                        """
+                        INSERT INTO observation_index
+                        (observation_id, market_event_key, availability_basis, received_time, data_version_num, content_hash, batch_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [oid, me_key, basis, rx_iso, vnum, obs_hash, batch_id],
+                    )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def get_observation(self, observation_id: str) -> dict[str, Any] | None:
+        con = self._connect()
+        try:
+            row = con.execute(
+                """
+                SELECT observation_id, market_event_key, availability_basis, received_time,
+                       data_version_num, content_hash, batch_id
+                FROM observation_index WHERE observation_id = ?
+                """,
+                [observation_id],
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "observation_id": row[0],
+                "market_event_key": row[1],
+                "availability_basis": row[2],
+                "received_time": datetime.fromisoformat(row[3]),
+                "data_version_num": int(row[4]),
+                "content_hash": row[5],
+                "batch_id": row[6],
+            }
+        finally:
+            con.close()
+
+    def load_versions_for_events(
+        self, market_event_keys: list[str]
+    ) -> dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]]:
+        if not market_event_keys:
+            return {}
+        unique_keys = list(dict.fromkeys(market_event_keys))
+        out: dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
+        con = self._connect()
+        try:
+            for i in range(0, len(unique_keys), 500):
+                chunk = unique_keys[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"""
+                    SELECT market_event_key, data_version_num, biz_sig_json, availability_basis, first_rx
+                    FROM revision_index
+                    WHERE market_event_key IN ({placeholders})
+                    ORDER BY data_version_num ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    sig = tuple(json.loads(r[2]))
+                    rx = datetime.fromisoformat(r[4]).astimezone(timezone.utc)
+                    out.setdefault(r[0], []).append((int(r[1]), sig, str(r[3]), rx))
+            return out
+        finally:
+            con.close()
+
+    def load_fingerprints_for_events(
+        self, market_event_keys: list[str]
+    ) -> dict[tuple[str, int], tuple[str, datetime]]:
+        if not market_event_keys:
+            return {}
+        unique_keys = list(dict.fromkeys(market_event_keys))
+        out: dict[tuple[str, int], tuple[str, datetime]] = {}
+        con = self._connect()
+        try:
+            for i in range(0, len(unique_keys), 500):
+                chunk = unique_keys[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"""
+                    SELECT market_event_key, data_version_num, content_hash, first_rx
+                    FROM revision_index
+                    WHERE market_event_key IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out[(r[0], int(r[1]))] = (
+                        str(r[2]),
+                        datetime.fromisoformat(r[3]).astimezone(timezone.utc),
+                    )
+            return out
+        finally:
+            con.close()
+
+    def validate_observations_no_conflict(
+        self,
+        items: list[tuple[str, str, str, datetime, str]],
+    ) -> set[str]:
+        if not items:
+            return set()
+        obs_ids = list({it[0] for it in items})
+        existing_obs: dict[str, str] = {}
+        con = self._connect()
+        try:
+            for i in range(0, len(obs_ids), 500):
+                chunk = obs_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT observation_id, content_hash FROM observation_index WHERE observation_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    existing_obs[r[0]] = r[1]
+        finally:
+            con.close()
+
+        idempotent_ids: set[str] = set()
+        for oid, me_key, basis, rx_dt, chash in items:
+            if oid in existing_obs:
+                if existing_obs[oid] != chash:
+                    raise DataConflictError(
+                        f"TD-P2-04 原始观察身份冲突：observation_id={oid[:12]} ({me_key}, {basis}, {rx_dt.isoformat()}) 已存在不同业务内容"
+                    )
+                idempotent_ids.add(oid)
+        return idempotent_ids
+
+    def list_committed_files(self, partition_key: str) -> list[str]:
+        """P0-02: 仅返回属于 COMMITTED 逻辑批次的 Parquet 文件路径。"""
+        con = self._connect()
+        try:
+            rows = con.execute(
+                """
+                SELECT bf.parquet_path
+                FROM batch_files bf
+                JOIN logical_batches lb ON bf.batch_id = lb.batch_id
+                WHERE bf.partition_key = ? AND bf.status = 'COMMITTED' AND lb.status = 'COMMITTED'
+                ORDER BY lb.created_at ASC
+                """,
+                [partition_key],
+            ).fetchall()
+            return [str(r[0]) for r in rows]
         finally:
             con.close()
 

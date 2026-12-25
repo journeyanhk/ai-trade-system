@@ -20,12 +20,13 @@ from data.contracts import (
     DataConflictError,
     DataContractError,
     NotImplementedDataContractError,
+    compute_business_hash,
+    compute_business_signature,
     to_arrow_table,
     validate_market_row,
 )
 from data.storage.index_store import (
     PartitionIndexStore,
-    compute_business_hash,
     compute_market_event_key,
     compute_observation_id,
 )
@@ -264,32 +265,37 @@ class DuckDBParquetStore:
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
 
         with self.index_store.partition_lock(partition_key):
+            self.index_store.ensure_partition_ready_or_fail(partition_key, base_dir=base_dir)
             me_keys: list[str] = []
+            obs_checks: list[tuple[str, str, str, datetime, str]] = []
             for rec in validated:
                 ev_t, sub = _identity_key(rec)
-                me_keys.append(
-                    compute_market_event_key(
-                        exchange=exchange, market_type=market_type, symbol=symbol,
-                        data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
-                    )
+                mk = compute_market_event_key(
+                    exchange=exchange, market_type=market_type, symbol=symbol,
+                    data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
                 )
+                me_keys.append(mk)
+                oid = compute_observation_id(
+                    market_event_key=mk,
+                    availability_basis=rec["availability_basis"],
+                    received_time=rec["received_time"],
+                )
+                obs_checks.append((oid, mk, rec["availability_basis"], rec["received_time"], compute_business_hash(data_type, rec)))
 
-            # TD-P2-03: O(batch_size) 增量指纹查询；仅当索引无记录且存在历史文件时按需回退
+            # P0-01: READY 分区直接从索引 O(batch_size) 查询指纹，绝不扫描全历史 Parquet
             idx_fps = self.index_store.load_fingerprints_for_events(me_keys)
             existing: dict[tuple[Any, ...], tuple[str, datetime]] = {}
-            if idx_fps:
-                for rec, me_key in zip(validated, me_keys):
-                    ev_t, sub = _identity_key(rec)
-                    vnum = int(rec["data_version_num"])
-                    if (me_key, vnum) in idx_fps:
-                        existing[(ev_t, sub, vnum)] = idx_fps[(me_key, vnum)]
-            elif base_dir.exists() and list(base_dir.glob("*/part_*.parquet")):
-                existing = self._load_existing_fingerprints(base_dir)
+            for rec, me_key in zip(validated, me_keys):
+                ev_t, sub = _identity_key(rec)
+                vnum = int(rec["data_version_num"])
+                if (me_key, vnum) in idx_fps:
+                    existing[(ev_t, sub, vnum)] = idx_fps[(me_key, vnum)]
 
             seen_in_batch: dict[tuple[Any, ...], str] = {}
             to_write: list[dict[str, Any]] = []
+            obs_to_check: list[tuple[str, str, str, datetime, str]] = []
 
-            for rec in validated:
+            for rec, obs_item in zip(validated, obs_checks):
                 ev_t, sub = _identity_key(rec)
                 fp_key = (ev_t, sub, int(rec["data_version_num"]))
                 chash = str(rec["content_hash"])
@@ -301,11 +307,12 @@ class DuckDBParquetStore:
                             f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
                         )
                     if rec["received_time"] >= first_rx:
-                        continue  # 接收时间不早于已有首次观察时间，幂等跳过
+                        continue
                     if rec["availability_basis"] == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value:
                         continue
                     existing[fp_key] = (old_hash, rec["received_time"])
                     to_write.append(rec)
+                    obs_to_check.append(obs_item)
                     continue
 
                 if fp_key in seen_in_batch:
@@ -318,30 +325,63 @@ class DuckDBParquetStore:
                 seen_in_batch[fp_key] = chash
                 existing[fp_key] = (chash, rec["received_time"])
                 to_write.append(rec)
+                obs_to_check.append(obs_item)
 
-            if not to_write:
+            # P0-03 / BF-06: 同一 observation_id 不得因 data_version_num 不同绕过冲突校验
+            idempotent_oids = self.index_store.validate_observations_no_conflict(obs_to_check)
+            final_to_write = [
+                rec for rec, obs_item in zip(to_write, obs_to_check) if obs_item[0] not in idempotent_oids
+            ]
+
+            if not final_to_write:
                 return []
 
             by_month: dict[str, list[dict[str, Any]]] = {}
-            for r in to_write:
+            for r in final_to_write:
                 ym = r["event_time"].strftime("%Y-%m")
                 by_month.setdefault(ym, []).append(r)
 
+            logical_key_src = "|".join(sorted(obs_item[0] for obs_item in obs_to_check if obs_item[0] not in idempotent_oids))
+            logical_key = hashlib.sha256(f"{partition_key}|{logical_key_src}".encode("utf-8")).hexdigest()
+            batch_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{logical_key[:8]}_{uuid.uuid4().hex[:4]}"
+
+            self.index_store.begin_logical_batch(
+                batch_id=batch_id,
+                logical_key=logical_key,
+                partition_key=partition_key,
+                expected_files=len(by_month),
+            )
+
+            files_meta: list[dict[str, Any]] = []
             written_paths: list[Path] = []
-            for ym, month_rows in by_month.items():
-                part_dir = base_dir / ym
-                part_dir.mkdir(parents=True, exist_ok=True)
-                batch_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
-                tmp_file = part_dir / f".tmp_part_{batch_id}.parquet"
-                final_file = part_dir / f"part_{batch_id}.parquet"
+            try:
+                for ym, month_rows in sorted(by_month.items()):
+                    part_dir = base_dir / ym
+                    part_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_file = part_dir / f".tmp_part_{batch_id}_{ym}.parquet"
+                    final_file = part_dir / f"part_{batch_id}_{ym}.parquet"
 
-                table = to_arrow_table(data_type, month_rows)
-                pq.write_table(table, tmp_file)
-                os.replace(tmp_file, final_file)
+                    table = to_arrow_table(data_type, month_rows)
+                    pq.write_table(table, tmp_file)
+                    os.replace(tmp_file, final_file)
 
-                file_sha256 = hashlib.sha256(final_file.read_bytes()).hexdigest()
+                    file_sha256 = hashlib.sha256(final_file.read_bytes()).hexdigest()
+                    files_meta.append({
+                        "month_key": ym,
+                        "parquet_path": final_file,
+                        "row_count": len(month_rows),
+                        "file_sha256": file_sha256,
+                    })
+                    written_paths.append(final_file)
+
+                self.index_store.mark_batch_files_ready(
+                    batch_id=batch_id,
+                    partition_key=partition_key,
+                    files_meta=files_meta,
+                )
+
                 entries = []
-                for mr in month_rows:
+                for mr in final_to_write:
                     ev_t, sub = _identity_key(mr)
                     mk = compute_market_event_key(
                         exchange=exchange, market_type=market_type, symbol=symbol,
@@ -352,14 +392,6 @@ class DuckDBParquetStore:
                         availability_basis=mr["availability_basis"],
                         received_time=mr["received_time"],
                     )
-                    if data_type == "ohlcv":
-                        bsig = [mr["open"], mr["high"], mr["low"], mr["close"], mr["volume"], mr.get("quote_volume"), mr.get("trade_count"), mr["is_final"]]
-                    elif data_type == "funding_rate":
-                        bsig = [mr["funding_rate"], mr["rate_kind"], mr["is_final"]]
-                    elif data_type == "spread":
-                        bsig = [mr["bid_price"], mr["ask_price"], mr["is_final"]]
-                    else:
-                        bsig = [mr["content_hash"]]
                     entries.append({
                         "observation_id": oid,
                         "market_event_key": mk,
@@ -368,20 +400,112 @@ class DuckDBParquetStore:
                         "data_version_num": int(mr["data_version_num"]),
                         "content_hash": str(mr["content_hash"]),
                         "biz_hash": compute_business_hash(data_type, mr),
-                        "biz_sig": bsig,
+                        "biz_sig": list(compute_business_signature(data_type, mr)),
                     })
 
-                self.index_store.commit_batch_records(
+                self.index_store.commit_logical_batch(
                     batch_id=batch_id,
                     partition_key=partition_key,
-                    parquet_path=final_file,
-                    row_count=len(month_rows),
-                    file_sha256=file_sha256,
+                    files_meta=files_meta,
                     entries=entries,
                 )
-                written_paths.append(final_file)
+                return written_paths
+            except Exception:
+                self.index_store.mark_logical_batch_failed(batch_id)
+                raise
 
-            return written_paths
+    def rebuild_partition_index(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+    ) -> dict[str, Any]:
+        """P0-01: 受控一次性分区索引重建（UNINITIALIZED/INCONSISTENT -> REBUILDING -> READY）。"""
+        partition_key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
+        with self.index_store.partition_lock(partition_key):
+            self.index_store.set_partition_state(partition_key, "REBUILDING")
+            if not base_dir.exists():
+                self.index_store.set_partition_state(partition_key, "READY", indexed_batches=0, indexed_rows=0)
+                return {"partition_key": partition_key, "state": "READY", "indexed_batches": 0, "indexed_rows": 0}
+
+            parquet_files = sorted(base_dir.glob("*/part_*.parquet"))
+            total_rows = 0
+            total_batches = 0
+            con = duckdb.connect(str(self.duckdb_path))
+            try:
+                con.execute("SET TimeZone='UTC'")
+                for pf in parquet_files:
+                    rel = con.execute("SELECT * FROM read_parquet(?)", [str(pf)])
+                    cols = [d[0] for d in rel.description]
+                    raw_rows = rel.fetchall()
+                    if not raw_rows:
+                        continue
+                    rows = [_normalize_result_row(dict(zip(cols, r))) for r in raw_rows]
+                    file_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
+                    bid = f"rebuild_{hashlib.sha256(str(pf).encode('utf-8')).hexdigest()[:12]}"
+                    ym = pf.parent.name
+                    self.index_store.begin_logical_batch(
+                        batch_id=bid, logical_key=file_sha, partition_key=partition_key, expected_files=1
+                    )
+                    fm = [{"month_key": ym, "parquet_path": pf, "row_count": len(rows), "file_sha256": file_sha}]
+                    self.index_store.mark_batch_files_ready(batch_id=bid, partition_key=partition_key, files_meta=fm)
+                    entries = []
+                    for mr in rows:
+                        ev_t, sub = _identity_key(mr)
+                        mk = compute_market_event_key(
+                            exchange=exchange, market_type=market_type, symbol=symbol,
+                            data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
+                        )
+                        oid = compute_observation_id(
+                            market_event_key=mk,
+                            availability_basis=mr["availability_basis"],
+                            received_time=mr["received_time"],
+                        )
+                        entries.append({
+                            "observation_id": oid,
+                            "market_event_key": mk,
+                            "availability_basis": mr["availability_basis"],
+                            "received_time": mr["received_time"],
+                            "data_version_num": int(mr["data_version_num"]),
+                            "content_hash": str(mr["content_hash"]),
+                            "biz_hash": compute_business_hash(data_type, mr),
+                            "biz_sig": list(compute_business_signature(data_type, mr)),
+                        })
+                    self.index_store.commit_logical_batch(
+                        batch_id=bid, partition_key=partition_key, files_meta=fm, entries=entries
+                    )
+                    total_batches += 1
+                    total_rows += len(rows)
+            finally:
+                con.close()
+
+            self.index_store.set_partition_state(
+                partition_key, "READY", indexed_batches=total_batches, indexed_rows=total_rows
+            )
+            return {
+                "partition_key": partition_key,
+                "state": "READY",
+                "indexed_batches": total_batches,
+                "indexed_rows": total_rows,
+            }
+
+    def _committed_parquet_files(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+    ) -> list[str]:
+        """P0-02: 仅返回属于 COMMITTED 逻辑批次且存在于磁盘的 Parquet 文件路径。"""
+        pkey = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        files = self.index_store.list_committed_files(pkey)
+        return [f for f in files if Path(f).exists()]
 
     def write_test_fixture_parquet(
         self,
@@ -438,10 +562,11 @@ class DuckDBParquetStore:
             monitor_action="query_latest",
         )
 
-        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
-        if not base_dir.exists():
+        committed_files = self._committed_parquet_files(
+            exchange=exchange, market_type=market_type, symbol=symbol, data_type=data_type, timeframe=timeframe
+        )
+        if not committed_files:
             return []
-        glob_pattern = str(base_dir / "*" / "part_*.parquet")
         partition_sub = ", rate_kind" if data_type == "funding_rate" else ""
         con = duckdb.connect(str(self.duckdb_path))
         try:
@@ -461,7 +586,7 @@ class DuckDBParquetStore:
                 ORDER BY event_time ASC
                 """,
                 [
-                    glob_pattern,
+                    committed_files,
                     AvailabilityBasis.OBSERVED_LIVE.value,
                     AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value,
                 ],
@@ -496,16 +621,17 @@ class DuckDBParquetStore:
             require_monitor_role=True,
             monitor_action="query_unfinalized_monitor",
         )
-        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
-        if not base_dir.exists():
+        committed_files = self._committed_parquet_files(
+            exchange=exchange, market_type=market_type, symbol=symbol, data_type=data_type, timeframe=timeframe
+        )
+        if not committed_files:
             return []
-        glob_pattern = str(base_dir / "*" / "part_*.parquet")
         con = duckdb.connect(str(self.duckdb_path))
         try:
             con.execute("SET TimeZone='UTC'")
             rel = con.execute(
                 "SELECT * FROM read_parquet(?) WHERE is_final = FALSE ORDER BY event_time ASC",
-                [glob_pattern],
+                [committed_files],
             )
             cols = [d[0] for d in rel.description]
             return [_normalize_result_row(dict(zip(cols, r))) for r in rel.fetchall()]
@@ -580,10 +706,11 @@ class DuckDBParquetStore:
             where_parts.append("event_time <= ?")
             params.append(_ensure_utc(end_time, "end_time"))
 
-        base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
-        if not base_dir.exists():
+        committed_files = self._committed_parquet_files(
+            exchange=exchange, market_type=market_type, symbol=symbol, data_type=data_type, timeframe=timeframe
+        )
+        if not committed_files:
             return []
-        glob_pattern = str(base_dir / "*" / "part_*.parquet")
         where_sql = " AND ".join(where_parts)
         partition_sub = ", rate_kind" if data_type == "funding_rate" else ""
 
@@ -604,7 +731,7 @@ class DuckDBParquetStore:
                 WHERE _rn = 1
                 ORDER BY event_time ASC
                 """,
-                [glob_pattern, *params],
+                [committed_files, *params],
             )
             cols = [d[0] for d in rel.description if d[0] != "_rn"]
             rows = rel.fetchall()

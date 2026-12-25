@@ -10,9 +10,16 @@ from typing import Any
 import duckdb
 
 from core.security import ActorRole, SecurityViolationError
-from data.contracts import AvailabilityBasis, DataConflictError, DataContractError, validate_market_row
+from data.contracts import (
+    AvailabilityBasis,
+    DataConflictError,
+    DataContractError,
+    compute_business_hash,
+    compute_business_signature,
+    validate_market_row,
+)
 from data.storage.duckdb_store import DuckDBParquetStore
-from data.storage.index_store import compute_business_hash, compute_market_event_key, compute_observation_id
+from data.storage.index_store import compute_market_event_key, compute_observation_id
 
 _UNFINALIZED_CACHE_ROLES: set[ActorRole] = {
     ActorRole.SYSTEM_CORE,
@@ -101,22 +108,7 @@ class MarketIngestionService:
 
     @staticmethod
     def _business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any, ...]:
-        if data_type == "ohlcv":
-            return (
-                rec["open"],
-                rec["high"],
-                rec["low"],
-                rec["close"],
-                rec["volume"],
-                rec.get("quote_volume"),
-                rec.get("trade_count"),
-                rec["is_final"],
-            )
-        if data_type == "funding_rate":
-            return (rec["funding_rate"], rec["rate_kind"], rec["is_final"])
-        if data_type == "spread":
-            return (rec["bid_price"], rec["ask_price"], rec["is_final"])
-        return (rec["content_hash"],)
+        return compute_business_signature(data_type, rec)
 
     def ingest_records(
         self,
@@ -171,7 +163,9 @@ class MarketIngestionService:
             batch_rx_sigs[rk] = bsig
 
         partition_key = self.store.resource_key(exchange, norm_mtype, norm_sym, data_type, timeframe)
+        base_dir = self.store.parquet_root / exchange / norm_mtype / norm_sym / data_type / timeframe
         with self.store.index_store.partition_lock(partition_key):
+            self.store.index_store.ensure_partition_ready_or_fail(partition_key, base_dir=base_dir)
             # TD-P2-04: 校验完整原始观察身份，防止同观察时间不同内容绕过 MIN(received_time)
             obs_checks: list[tuple[str, str, str, datetime, str]] = []
             me_keys: list[str] = []
@@ -190,29 +184,21 @@ class MarketIngestionService:
                 obs_checks.append((oid, mk, rec["availability_basis"], rec["received_time"], compute_business_hash(data_type, rec)))
             idempotent_oids = self.store.index_store.validate_observations_no_conflict(obs_checks)
 
-            # TD-P2-03: O(batch_size) 增量版本索引查询
+            # P0-01: READY 分区仅执行 O(batch_size) 增量索引查询，严禁隐式扫描全历史 Parquet
             idx_versions = self.store.index_store.load_versions_for_events(me_keys)
             existing_map: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
-            if idx_versions:
-                for rec, mk in zip(final_candidates, me_keys):
-                    sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
-                    id_key = (rec["event_time"], sub)
-                    if mk in idx_versions and id_key not in existing_map:
-                        existing_map[id_key] = list(idx_versions[mk])
-            else:
-                # 仅在索引尚未建立且存在旧 Parquet 文件时做兼容扫描
-                base_dir = self.store.parquet_root / exchange / norm_mtype / norm_sym / data_type / timeframe
-                if base_dir.exists() and list(base_dir.glob("*/part_*.parquet")):
-                    existing_map = self._load_existing_versions(
-                        exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
-                        data_type=data_type, timeframe=timeframe,
-                    )
+            for rec, mk in zip(final_candidates, me_keys):
+                sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
+                id_key = (rec["event_time"], sub)
+                if mk in idx_versions and id_key not in existing_map:
+                    existing_map[id_key] = list(idx_versions[mk])
 
             to_append: list[dict[str, Any]] = []
+            obs_evidence_entries: list[dict[str, Any]] = []
             assigned_versions: list[str] = []
 
             for rec, obs_item in zip(final_candidates, obs_checks):
-                oid = obs_item[0]
+                oid, mk, _, _, biz_hash = obs_item
                 if oid in idempotent_oids:
                     existing_obs = self.store.index_store.get_observation(oid)
                     if existing_obs is not None:
@@ -249,6 +235,15 @@ class MarketIngestionService:
 
                     if rec_rx > latest_rx:
                         if biz_sig == latest_sig:
+                            # P0-03: 虽然不产生新业务版本，但必须持久化新观察时刻的 observation_id
+                            obs_evidence_entries.append({
+                                "observation_id": oid,
+                                "market_event_key": mk,
+                                "availability_basis": rec_basis,
+                                "received_time": rec_rx,
+                                "data_version_num": latest_ver,
+                                "biz_hash": biz_hash,
+                            })
                             assigned_versions.append(f"v{latest_ver}")
                             continue
                         target_ver = global_max + 1
@@ -277,6 +272,14 @@ class MarketIngestionService:
                                 break
                         v_i, sig_i, _, _ = owner_item
                         if biz_sig == sig_i:
+                            obs_evidence_entries.append({
+                                "observation_id": oid,
+                                "market_event_key": mk,
+                                "availability_basis": rec_basis,
+                                "received_time": rec_rx,
+                                "data_version_num": v_i,
+                                "biz_hash": biz_hash,
+                            })
                             assigned_versions.append(f"v{v_i}")
                             continue
                         raise DataConflictError(
@@ -292,6 +295,9 @@ class MarketIngestionService:
                 normalized = validate_market_row(data_type, clean_row)
                 to_append.append(normalized)
                 assigned_versions.append(target_ver_str)
+
+            if obs_evidence_entries:
+                self.store.index_store.record_observation_evidence(entries=obs_evidence_entries)
 
             if not to_append:
                 return {
