@@ -153,8 +153,13 @@ class BinancePublicAdapter(ExchangeAdapter):
             return scope, 2 if "symbol" in p else (5 if is_perp else 4)
         if path == "/fapi/v1/premiumIndex":
             return scope, 1 if "symbol" in p else 10
-        if path in {"/fapi/v1/fundingRate", "/api/v3/time", "/fapi/v1/time"}:
+        if path in {"/fapi/v1/fundingRate", "/fapi/v1/fundingInfo", "/fapi/v1/openInterest", "/api/v3/time", "/fapi/v1/time"}:
             return scope, 1
+        if path == "/futures/data/openInterestHist":
+            return "binance_perp_data", 1
+        if path in {"/fapi/v1/markPriceKlines", "/fapi/v1/indexPriceKlines", "/fapi/v1/premiumIndexKlines"}:
+            lim = int(p.get("limit", 500))
+            return scope, (1 if lim < 100 else (2 if lim < 500 else (5 if lim <= 1000 else 10)))
         return scope, 1
 
     def _get_json(self, base_url: str, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -443,8 +448,13 @@ class BinancePublicAdapter(ExchangeAdapter):
         end_time: datetime | None = None,
         limit: int = 100,
         funding_interval_hours: int | None = None,
+        schedule_resolver: Any | None = None,
     ) -> list[dict[str, Any]]:
-        """仅拉取历史已结算资金费率 (SETTLED)，严格限定在请求区间内，绝不混入当前观察快照。"""
+        """仅拉取历史已结算资金费率 (SETTLED)，严格限定在请求区间内，绝不混入当前观察快照。
+
+        P0-02 (R3-P1-02): 严禁仅凭调用参数 funding_interval_hours 或 simple round() 标记 CONFIRMED；
+        只有受控 FundingScheduleResolver 返回官方证据时才允许 CONFIRMED。
+        """
         sym = symbol.upper()
         params: dict[str, Any] = {"symbol": sym, "limit": min(max(limit, 1), 1000)}
         if start_time is not None:
@@ -453,6 +463,8 @@ class BinancePublicAdapter(ExchangeAdapter):
             params["endTime"] = _utc_to_ms(end_time, "end_time")
         if start_time is not None and end_time is not None and start_time > end_time:
             raise DataContractError("start_time 不得晚于 end_time")
+        if funding_interval_hours is not None and funding_interval_hours not in {1, 4, 8}:
+            raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
 
         req_start = self._clock_fn()
         settled_list = self._get_json(PERP_BASE_URL, "/fapi/v1/fundingRate", params)
@@ -460,39 +472,13 @@ class BinancePublicAdapter(ExchangeAdapter):
         if not isinstance(settled_list, list):
             raise ExchangeAdapterError("Binance fundingRate 响应应为数组")
 
-        # R2-P0-03: 严禁未经确认默认回退 8h；区分 CONFIRMED / ESTIMATED / UNKNOWN
-        if funding_interval_hours is not None:
-            if funding_interval_hours not in {1, 4, 8}:
-                raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
-            tf_str = f"{funding_interval_hours}h"
-            interval_status = "CONFIRMED"
-            inferred_hours: int | None = funding_interval_hours
-        elif len(settled_list) < 2:
-            tf_str = "unknown"
-            interval_status = "UNKNOWN"
-            inferred_hours = None
-        else:
-            sorted_times = sorted(int(x["fundingTime"]) for x in settled_list)
-            diffs_h = {
-                round((sorted_times[i + 1] - sorted_times[i]) / 3600000)
-                for i in range(len(sorted_times) - 1)
-                if sorted_times[i + 1] > sorted_times[i]
-            }
-            if len(diffs_h) == 1:
-                only_h = next(iter(diffs_h))
-                if only_h in {1, 4, 8}:
-                    tf_str = f"{only_h}h"
-                    interval_status = "ESTIMATED"
-                    inferred_hours = only_h
-                else:
-                    tf_str = "unknown"
-                    interval_status = "UNKNOWN"
-                    inferred_hours = None
-            else:
-                # 历史周期发生变更或存在缺口 -> 标记 UNKNOWN，绝不静默转为 8h
-                tf_str = "unknown"
-                interval_status = "UNKNOWN"
-                inferred_hours = None
+        from data.derivatives.funding import FundingScheduleResolver
+
+        # 仅在未提供官方 schedule_resolver 且有足够样本时，允许严格容差推断为 ESTIMATED（绝不返回 CONFIRMED）
+        inferred_ev = None
+        if schedule_resolver is None and len(settled_list) >= 2:
+            valid_fts = [_ms_to_utc(x["fundingTime"]) for x in settled_list if isinstance(x, dict) and "fundingTime" in x]
+            inferred_ev = FundingScheduleResolver.infer_from_settlement_times(valid_fts, tolerance_seconds=5)
 
         records: list[dict[str, Any]] = []
         for item in settled_list:
@@ -506,6 +492,21 @@ class BinancePublicAdapter(ExchangeAdapter):
                 continue
             if end_time is not None and ft > end_time:
                 continue
+
+            if schedule_resolver is not None:
+                ev = schedule_resolver.resolve(exchange=self.exchange_name, symbol=sym, settlement_time=ft)
+                interval_status = ev.interval_status
+                resolved_hours = ev.interval_hours
+                tf_str = f"{resolved_hours}h" if resolved_hours is not None else "unknown"
+            elif inferred_ev is not None and inferred_ev.interval_status == "ESTIMATED":
+                interval_status = "ESTIMATED"
+                resolved_hours = inferred_ev.interval_hours
+                tf_str = f"{resolved_hours}h"
+            else:
+                interval_status = "UNKNOWN"
+                resolved_hours = None
+                tf_str = "unknown"
+
             row = {
                 "source": "binance_perp_rest",
                 "exchange": self.exchange_name,
@@ -520,11 +521,9 @@ class BinancePublicAdapter(ExchangeAdapter):
                 "is_final": True,
                 "funding_rate": str(item["fundingRate"]),
                 "rate_kind": "SETTLED",
-                # 不自行编造 next_funding_time；无真实来源时保持 None
                 "next_funding_time": None,
-                "funding_interval_hours": inferred_hours,
+                "funding_interval_hours": resolved_hours,
                 "funding_interval_status": interval_status,
-                # 历史 REST 无法证明首次发布时间，标为 UNVERIFIED_FINAL_ONLY
                 "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
                 "source_publish_time": None,
                 "request_start_time": req_start,
@@ -539,9 +538,30 @@ class BinancePublicAdapter(ExchangeAdapter):
         *,
         symbol: str,
         funding_interval_hours: int | None = None,
+        schedule_resolver: Any | None = None,
     ) -> dict[str, Any]:
-        """拉取 /fapi/v1/premiumIndex 当前指示性观察快照 (INDICATIVE)。"""
+        """拉取 /fapi/v1/premiumIndex 当前指示性观察快照 (INDICATIVE)。
+
+        P0-02 (R3-P1-02): 严禁仅凭调用参数 funding_interval_hours 标记 CONFIRMED。
+        """
+        bundle = self.fetch_premium_index_bundle(
+            symbol=symbol,
+            funding_interval_hours=funding_interval_hours,
+            schedule_resolver=schedule_resolver,
+        )
+        return bundle["funding_snapshot"]
+
+    def fetch_premium_index_bundle(
+        self,
+        *,
+        symbol: str,
+        funding_interval_hours: int | None = None,
+        schedule_resolver: Any | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """P0-01: 单次 /fapi/v1/premiumIndex 响应同时提取 INDICATIVE Funding、Mark Price 与 Index Price。"""
         sym = symbol.upper()
+        if funding_interval_hours is not None and funding_interval_hours not in {1, 4, 8}:
+            raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
         req_start = self._clock_fn()
         prem = self._get_json(PERP_BASE_URL, "/fapi/v1/premiumIndex", {"symbol": sym})
         req_end = self._clock_fn()
@@ -552,40 +572,295 @@ class BinancePublicAdapter(ExchangeAdapter):
 
         next_ft = _ms_to_utc(prem["nextFundingTime"]) if prem.get("nextFundingTime") else None
         obs_time = _ms_to_utc(prem["time"]) if prem.get("time") else req_end
-        if funding_interval_hours is not None:
-            if funding_interval_hours not in {1, 4, 8}:
-                raise DataContractError(f"不支持的资金费用结算周期: {funding_interval_hours}h（仅支持 1h/4h/8h）")
-            tf_str = f"{funding_interval_hours}h"
-            interval_status = "CONFIRMED"
+        if schedule_resolver is not None:
+            ev = schedule_resolver.resolve(exchange=self.exchange_name, symbol=sym, settlement_time=next_ft or obs_time)
+            interval_status = ev.interval_status
+            resolved_hours = ev.interval_hours
+            tf_str = f"{resolved_hours}h" if resolved_hours is not None else "unknown"
         else:
-            tf_str = "unknown"
             interval_status = "UNKNOWN"
+            resolved_hours = None
+            tf_str = "unknown"
 
-        row = {
-            "source": "binance_perp_rest",
-            "exchange": self.exchange_name,
-            "market_type": "perp",
-            "symbol": sym,
-            "data_type": "funding_rate",
-            "timeframe": tf_str,
-            "event_time": next_ft or obs_time,
-            "available_time": req_end,
-            "received_time": req_end,
-            "data_version": "v1",
-            "is_final": True,
-            "funding_rate": str(prem["lastFundingRate"]),
-            "rate_kind": "INDICATIVE",
-            "next_funding_time": next_ft,
-            "funding_interval_hours": funding_interval_hours,
-            "funding_interval_status": interval_status,
-            "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
-            "source_publish_time": None,
-            "request_start_time": req_start,
-            "request_end_time": req_end,
-            "source_field": "lastFundingRate",
-            "observed_time": obs_time,
-        }
-        return validate_market_row("funding_rate", row)
+        funding_row = validate_market_row(
+            "funding_rate",
+            {
+                "source": "binance_perp_rest",
+                "exchange": self.exchange_name,
+                "market_type": "perp",
+                "symbol": sym,
+                "data_type": "funding_rate",
+                "timeframe": tf_str,
+                "event_time": next_ft or obs_time,
+                "available_time": req_end,
+                "received_time": req_end,
+                "data_version": "v1",
+                "is_final": True,
+                "funding_rate": str(prem["lastFundingRate"]),
+                "rate_kind": "INDICATIVE",
+                "next_funding_time": next_ft,
+                "funding_interval_hours": resolved_hours,
+                "funding_interval_status": interval_status,
+                "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
+                "source_publish_time": None,
+                "request_start_time": req_start,
+                "request_end_time": req_end,
+                "source_field": "lastFundingRate",
+                "observed_time": obs_time,
+            },
+        )
+        out: dict[str, dict[str, Any]] = {"funding_snapshot": funding_row}
+        if prem.get("markPrice") is not None:
+            out["mark_price"] = validate_market_row(
+                "mark_price",
+                {
+                    "source": "binance_perp_rest",
+                    "exchange": self.exchange_name,
+                    "market_type": "perp",
+                    "symbol": sym,
+                    "data_type": "mark_price",
+                    "timeframe": "snapshot",
+                    "event_time": obs_time,
+                    "available_time": req_end,
+                    "received_time": req_end,
+                    "data_version": "v1",
+                    "is_final": True,
+                    "mark_price": str(prem["markPrice"]),
+                    "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
+                    "source_publish_time": None,
+                    "request_start_time": req_start,
+                    "request_end_time": req_end,
+                    "source_field": "markPrice",
+                    "observed_time": obs_time,
+                },
+            )
+        if prem.get("indexPrice") is not None:
+            out["index_price"] = validate_market_row(
+                "index_price",
+                {
+                    "source": "binance_perp_rest",
+                    "exchange": self.exchange_name,
+                    "market_type": "perp",
+                    "symbol": sym,
+                    "data_type": "index_price",
+                    "timeframe": "snapshot",
+                    "event_time": obs_time,
+                    "available_time": req_end,
+                    "received_time": req_end,
+                    "data_version": "v1",
+                    "is_final": True,
+                    "index_price": str(prem["indexPrice"]),
+                    "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
+                    "source_publish_time": None,
+                    "request_start_time": req_start,
+                    "request_end_time": req_end,
+                    "source_field": "indexPrice",
+                    "observed_time": obs_time,
+                },
+            )
+        return out
+
+    def fetch_funding_info(self) -> list[dict[str, Any]]:
+        """拉取 /fapi/v1/fundingInfo 公开周期调整信息（未返回 symbol 不得自动推定为 8h）。"""
+        data = self._get_json(PERP_BASE_URL, "/fapi/v1/fundingInfo")
+        if not isinstance(data, list):
+            raise ExchangeAdapterError("Binance fundingInfo 响应应为数组")
+        return data
+
+    def fetch_open_interest(self, *, symbol: str) -> dict[str, Any]:
+        """拉取 /fapi/v1/openInterest 当前 OI 快照（单位 BASE，缺少名义价值保留 None）。"""
+        sym = symbol.upper()
+        req_start = self._clock_fn()
+        data = self._get_json(PERP_BASE_URL, "/fapi/v1/openInterest", {"symbol": sym})
+        req_end = self._clock_fn()
+        if not isinstance(data, dict) or "openInterest" not in data:
+            raise ExchangeAdapterError(f"openInterest 响应格式异常: {data!r}")
+        if str(data.get("symbol", "")).upper() != sym:
+            raise ExchangeAdapterError(f"响应 symbol ({data.get('symbol')}) 与请求 ({sym}) 不一致")
+        obs_time = _ms_to_utc(data["time"]) if data.get("time") else req_end
+        return validate_market_row(
+            "open_interest",
+            {
+                "source": "binance_perp_rest",
+                "exchange": self.exchange_name,
+                "market_type": "perp",
+                "symbol": sym,
+                "data_type": "open_interest",
+                "timeframe": "snapshot",
+                "event_time": obs_time,
+                "available_time": req_end,
+                "received_time": req_end,
+                "data_version": "v1",
+                "is_final": True,
+                "open_interest": str(data["openInterest"]),
+                "open_interest_unit": "BASE",
+                "open_interest_value": None,
+                "value_currency": None,
+                "period": None,
+                "availability_basis": AvailabilityBasis.OBSERVED_LIVE.value,
+                "source_publish_time": None,
+                "request_start_time": req_start,
+                "request_end_time": req_end,
+                "source_field": "openInterest",
+                "observed_time": obs_time,
+            },
+        )
+
+    def fetch_open_interest_hist(
+        self,
+        *,
+        symbol: str,
+        period: str = "1h",
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """拉取 /futures/data/openInterestHist 有限保留期历史 OI。"""
+        sym = symbol.upper()
+        params: dict[str, Any] = {"symbol": sym, "period": period, "limit": min(max(limit, 1), 500)}
+        if start_time is not None:
+            params["startTime"] = _utc_to_ms(start_time, "start_time")
+        if end_time is not None:
+            params["endTime"] = _utc_to_ms(end_time, "end_time")
+        req_start = self._clock_fn()
+        data = self._get_json(PERP_BASE_URL, "/futures/data/openInterestHist", params)
+        req_end = self._clock_fn()
+        if not isinstance(data, list):
+            raise ExchangeAdapterError("Binance openInterestHist 响应应为数组")
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if str(item.get("symbol", "")).upper() != sym:
+                raise ExchangeAdapterError(f"响应 symbol ({item.get('symbol')}) 与请求 ({sym}) 不一致")
+            ev_t = _ms_to_utc(item["timestamp"])
+            out.append(
+                validate_market_row(
+                    "open_interest",
+                    {
+                        "source": "binance_perp_data_rest",
+                        "exchange": self.exchange_name,
+                        "market_type": "perp",
+                        "symbol": sym,
+                        "data_type": "open_interest",
+                        "timeframe": period,
+                        "event_time": ev_t,
+                        "available_time": ev_t,
+                        "received_time": req_end,
+                        "data_version": "v1",
+                        "is_final": True,
+                        "open_interest": str(item["sumOpenInterest"]),
+                        "open_interest_unit": "BASE",
+                        "open_interest_value": str(item["sumOpenInterestValue"]) if item.get("sumOpenInterestValue") is not None else None,
+                        "value_currency": "USDT" if item.get("sumOpenInterestValue") is not None else None,
+                        "period": period,
+                        "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
+                        "source_publish_time": None,
+                        "request_start_time": req_start,
+                        "request_end_time": req_end,
+                        "source_field": "sumOpenInterest",
+                        "observed_time": ev_t,
+                    },
+                )
+            )
+        return out
+
+    def fetch_mark_price_klines(
+        self,
+        *,
+        symbol: str,
+        timeframe: str = "1h",
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """拉取 /fapi/v1/markPriceKlines 参考价格序列（不伪造成交量，独立于原生交易 OHLCV）。"""
+        return self._fetch_reference_klines(
+            path="/fapi/v1/markPriceKlines",
+            data_type="mark_price",
+            price_field="mark_price",
+            symbol=symbol,
+            timeframe=timeframe,
+            start_time=start_time,
+            end_time=end_time,
+            limit=limit,
+        )
+
+    def fetch_index_price_klines(
+        self,
+        *,
+        symbol: str,
+        timeframe: str = "1h",
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """拉取 /fapi/v1/indexPriceKlines 参考价格序列（使用 pair 参数，不伪造成交量）。"""
+        return self._fetch_reference_klines(
+            path="/fapi/v1/indexPriceKlines",
+            data_type="index_price",
+            price_field="index_price",
+            symbol=symbol,
+            timeframe=timeframe,
+            start_time=start_time,
+            end_time=end_time,
+            limit=limit,
+            use_pair_param=True,
+        )
+
+    def _fetch_reference_klines(
+        self,
+        *,
+        path: str,
+        data_type: str,
+        price_field: str,
+        symbol: str,
+        timeframe: str,
+        start_time: datetime | None,
+        end_time: datetime | None,
+        limit: int,
+        use_pair_param: bool = False,
+    ) -> list[dict[str, Any]]:
+        sym = symbol.upper()
+        key_name = "pair" if use_pair_param else "symbol"
+        params: dict[str, Any] = {key_name: sym, "interval": timeframe, "limit": min(max(limit, 1), 1500)}
+        if start_time is not None:
+            params["startTime"] = _utc_to_ms(start_time, "start_time")
+        if end_time is not None:
+            params["endTime"] = _utc_to_ms(end_time, "end_time")
+        req_start = self._clock_fn()
+        raw_list = self._get_json(PERP_BASE_URL, path, params)
+        req_end = self._clock_fn()
+        if not isinstance(raw_list, list):
+            raise ExchangeAdapterError(f"Binance {path} 响应应为数组")
+        out: list[dict[str, Any]] = []
+        for k in raw_list:
+            open_dt = _ms_to_utc(k[0])
+            close_dt = _ms_to_utc(k[6]) + timedelta(milliseconds=1)
+            is_final = req_end >= close_dt
+            out.append(
+                validate_market_row(
+                    data_type,
+                    {
+                        "source": f"binance_perp_rest:{path}",
+                        "exchange": self.exchange_name,
+                        "market_type": "perp",
+                        "symbol": sym,
+                        "data_type": data_type,
+                        "timeframe": timeframe,
+                        "event_time": open_dt,
+                        "available_time": close_dt if is_final else req_end,
+                        "received_time": req_end,
+                        "data_version": "v1",
+                        "is_final": is_final,
+                        price_field: str(k[4]),
+                        "availability_basis": AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value,
+                        "source_publish_time": None,
+                        "request_start_time": req_start,
+                        "request_end_time": req_end,
+                        "source_field": "close",
+                    },
+                )
+            )
+        return out
 
     def fetch_funding_rate(
         self,
