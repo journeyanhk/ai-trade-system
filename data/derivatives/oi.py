@@ -88,5 +88,6 @@ def resample_oi_state(
 
     if not eligible:
         return None
-    eligible.sort(key=lambda r: (r.event_time, r.received_time, parse_data_version_num(r.data_version)))
+    # FINAL-P1-02-B: 先按 PIT 过滤，再按权威数值版本优先级选择（防止晚收到的旧 v2 覆盖 v10）
+    eligible.sort(key=lambda r: (r.event_time, parse_data_version_num(r.data_version), r.received_time))
     return eligible[-1]
