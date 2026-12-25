@@ -7,6 +7,7 @@ from typing import Any
 
 from data.collectors.binance import BinancePublicAdapter
 from data.collectors.ingestion import MarketIngestionService
+from data.collectors.rate_limiter import get_shared_rate_limiter
 from data.contracts import AvailabilityBasis, DataContractError
 from data.historical.downloader import (
     BackfillCheckpointStore,
@@ -49,6 +50,9 @@ class DerivativesBackfillService:
         self.adapter = adapter
         self.ingestion = ingestion
         self.checkpoint_store = checkpoint_store
+        # FINAL-P1-01-A: 正式回补任务禁止无共享限频器运行
+        if getattr(self.adapter, "_rate_limiter", None) is None:
+            self.adapter._rate_limiter = get_shared_rate_limiter(self.adapter.exchange_name)
 
     def _verify_job_identity(
         self,
@@ -92,6 +96,13 @@ class DerivativesBackfillService:
         dt = str(job["data_type"]).strip().lower()
         if dt not in ENDPOINT_MAX_LIMIT:
             raise DataContractError(f"R3-P0-05: 不支持作为衍生品回补恢复的数据类型: {dt!r}")
+        if job["end_time"] <= job["start_time"]:
+            raise DataContractError(f"FINAL-P0-04: 持久化任务 {job_id!r} end_time 必须晚于 start_time")
+        _normalize_page_limit(dt, int(job["page_limit"]))
+        if str(job["availability_basis"]) not in {b.value for b in AvailabilityBasis}:
+            raise DataContractError(
+                f"FINAL-P0-04: 持久化任务 {job_id!r} availability_basis 非法: {job['availability_basis']!r}"
+            )
         return self._run_backfill_core(
             symbol=str(job["symbol"]),
             data_type=dt,
@@ -350,8 +361,25 @@ class DerivativesBackfillService:
                         for r in rows
                         if s_dt <= r["event_time"] < e_dt and r["event_time"] >= cursor
                     ]
+                    if not in_range:
+                        # FINAL-P0-04-B: 全部位于区间外的响应（含短页）不得冒充合法空页标记 COMPLETED
+                        self.checkpoint_store.update_checkpoint(
+                            job_id,
+                            cursor_time=last_cursor,
+                            status="FAILED",
+                            pages_fetched=pages_fetched,
+                            rows_written=rows_written,
+                            attempt_inserted_rows=attempt_inserted,
+                            duplicate_hit_rows=duplicate_hits,
+                            job_committed_rows=None if attribution_uncertain else rows_written,
+                            mark_job_committed_unknown=attribution_uncertain,
+                            error_message="OUT_OF_RANGE_RESPONSE_NO_PROGRESS",
+                        )
+                        raise DataContractError("FINAL-P0-04: 分页响应全部位于有效区间外，拒绝推进游标或提前完成")
+
                     # 仅对已完成的参考 K 线入库；Funding/OI 均为已观察状态
                     ingest_rows = [r for r in in_range if r.get("is_final", True)]
+                    unfinalized_rows = [r for r in in_range if not r.get("is_final", True)]
 
                     if ingest_rows:
                         by_tf: dict[str, list[dict[str, Any]]] = {}
@@ -374,34 +402,23 @@ class DerivativesBackfillService:
                             if is_resume and dups > 0 and inserted == 0:
                                 attribution_uncertain = True
 
-                    if not in_range:
-                        # R3-P0-05-D: 无有效区间内数据时不得由区间外/乱序响应推进游标
-                        if len(rows) < effective_limit:
-                            committed_val = None if attribution_uncertain else rows_written
-                            self.checkpoint_store.update_checkpoint(
-                                job_id,
-                                cursor_time=e_dt,
-                                status="COMPLETED",
-                                pages_fetched=pages_fetched,
-                                rows_written=rows_written,
-                                attempt_inserted_rows=attempt_inserted,
-                                duplicate_hit_rows=duplicate_hits,
-                                job_committed_rows=committed_val,
-                            )
-                            return self.checkpoint_store.get_job(job_id) or {}
+                    if unfinalized_rows:
+                        # FINAL-P0-04-A: 未完成参考 K 线不得推进游标跳过，停在最早待确认时间槽并标 PARTIAL_PENDING_FINAL
+                        next_pending = min(r["event_time"] for r in unfinalized_rows)
                         self.checkpoint_store.update_checkpoint(
                             job_id,
-                            cursor_time=last_cursor,
-                            status="FAILED",
+                            cursor_time=next_pending,
+                            status="PARTIAL_PENDING_FINAL",
                             pages_fetched=pages_fetched,
                             rows_written=rows_written,
                             attempt_inserted_rows=attempt_inserted,
                             duplicate_hit_rows=duplicate_hits,
-                            error_message="OUT_OF_RANGE_RESPONSE_NO_PROGRESS",
+                            job_committed_rows=None if attribution_uncertain else rows_written,
+                            mark_job_committed_unknown=attribution_uncertain,
                         )
-                        raise DataContractError("R3-P0-05: 分页响应全部位于有效区间外，拒绝推进游标")
+                        return self.checkpoint_store.get_job(job_id) or {}
 
-                    max_ts = max(r["event_time"] for r in in_range)
+                    max_ts = max(r["event_time"] for r in ingest_rows)
                     next_cursor = max_ts + timedelta(milliseconds=1)
                     if next_cursor <= last_cursor:
                         self.checkpoint_store.update_checkpoint(
@@ -412,6 +429,8 @@ class DerivativesBackfillService:
                             rows_written=rows_written,
                             attempt_inserted_rows=attempt_inserted,
                             duplicate_hit_rows=duplicate_hits,
+                            job_committed_rows=None if attribution_uncertain else rows_written,
+                            mark_job_committed_unknown=attribution_uncertain,
                             error_message="PAGINATION_STALLED",
                         )
                         raise DataContractError("R3-P0-05: 历史分页游标未前进")
@@ -421,7 +440,6 @@ class DerivativesBackfillService:
                     # R3-P0-05-C: 终止判断严格使用与实际请求相同的 effective_limit
                     is_done = len(rows) < effective_limit or cursor >= e_dt
                     status = "COMPLETED" if is_done else "RUNNING"
-                    committed_val = None if attribution_uncertain else rows_written
                     self.checkpoint_store.update_checkpoint(
                         job_id,
                         cursor_time=min(cursor, e_dt),
@@ -430,7 +448,8 @@ class DerivativesBackfillService:
                         rows_written=rows_written,
                         attempt_inserted_rows=attempt_inserted,
                         duplicate_hit_rows=duplicate_hits,
-                        job_committed_rows=committed_val,
+                        job_committed_rows=None if attribution_uncertain else rows_written,
+                        mark_job_committed_unknown=attribution_uncertain,
                     )
                     if status == "COMPLETED":
                         return self.checkpoint_store.get_job(job_id) or {}

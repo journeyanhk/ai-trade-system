@@ -332,6 +332,7 @@ class BackfillCheckpointStore:
         attempt_inserted_rows: int | None = None,
         duplicate_hit_rows: int | None = None,
         job_committed_rows: int | None = None,
+        mark_job_committed_unknown: bool = False,
         archive_unique_events: int | None = None,
         error_message: str | None = None,
     ) -> None:
@@ -360,7 +361,9 @@ class BackfillCheckpointStore:
             if duplicate_hit_rows is not None:
                 sets.append("duplicate_hit_rows = ?")
                 params.append(int(duplicate_hit_rows))
-            if job_committed_rows is not None:
+            if mark_job_committed_unknown:
+                sets.append("job_committed_rows = NULL")
+            elif job_committed_rows is not None:
                 sets.append("job_committed_rows = ?")
                 params.append(int(job_committed_rows))
             if archive_unique_events is not None:
