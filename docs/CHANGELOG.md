@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-patch2] - 2026-12-25 (PHASE 2.3 第二次独立审查限定整改)
+- `R2-P0-01`：引入不可变校验日志 `commit_journal.jsonl`，区分 `normal_recovery` 与 `legacy_migration`；禁止扫描磁盘重注册未提交/孤儿文件；`_committed_parquet_files` 遇缺失文件立即 `RECOVERY_REQUIRED`。
+- `R2-P0-02`：观察证据与新修订原子提交；`revision_index` 追踪 `[first_rx, last_rx]` 拦截 `A05→A30→B20` 迟到异值；同批按 `(event_time, received_time)` 排序确保 `[A05,A30]` 与 `[A30,A05]` 顺序无关。
+- `R2-P0-03`：`SharedWeightRateLimiter` 维护服务端确认权重 + 本地未确认预占；`HistoricalBackfillDownloader` 默认绑定受控共享限频器。
+- `R2-P1-01/02/03`：跨进程 `job_lock` + SQL CAS、精确 `inserted_rows` 统计、PyArrow 物理行数校验、分离 `archive_complete`/`exploratory_research_eligible`/`verified_pit_eligible`、周期对齐与越界页/Funding 保护；新增 `R2-BF-01`~`15`（全量 `127 passed`）。
+
 ## [0.2.3-patch1] - 2026-12-25 (PHASE 2.3 独立审查整改)
 - `P0-01`：新增分区索引状态机 (`UNINITIALIZED`/`REBUILDING`/`READY`/`INCONSISTENT`/`RECOVERY_REQUIRED`) 与 `rebuild_partition_index`，`READY` 分区严禁全历史 Parquet 扫描。
 - `P0-02`：实现两级三阶段原子发布 (`PREPARING` → `FILES_READY` → `COMMITTED`)，正式查询与缺失检测仅读取 `COMMITTED` 文件，`verify_archive_integrity` 检出损坏/缺失/孤儿/临时文件。

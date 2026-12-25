@@ -21,5 +21,5 @@
   6. **数据集版本限制**：调用方传入非空 `dataset_version_id` 时明确抛出 `NotImplementedError`，完整冻结快照留待 PHASE 2.7 实现。
 - **增量索引与三阶段发布契约（PHASE 2.3）**：
   1. **分区索引状态机**：`UNINITIALIZED` / `REBUILDING` / `READY` / `INCONSISTENT` / `RECOVERY_REQUIRED`；`READY` 分区严禁全历史 Parquet 扫描；存在未建索引历史文件时必须先执行受控 `rebuild_partition_index`。
-  2. **三阶段原子发布**：`PREPARING` → `FILES_READY` → `COMMITTED`；正式查询（`query_latest`、`query_point_in_time`、`query_unfinalized_monitor`、`detect_gaps`）仅允许读取 `COMMITTED` 文件，绝不暴露 `.tmp_part_*` 或未提交文件。
-  3. **原始观察身份持久化**：所有有效观察（含不产生新版本的重复观察）均写入 `observation_index`，底层与上层统一拦截 `observation_id` 相同但业务内容不同的冲突。
+  2. **三阶段原子发布**：`PREPARING` → `FILES_READY` → `COMMITTED`；正式查询（`query_latest`、`query_point_in_time`、`query_unfinalized_monitor`、`detect_gaps`）仅允许读取 `COMMITTED` 文件，且任一已提交文件缺失立即 `RECOVERY_REQUIRED` 拒绝返回半批数据。
+  3. **不可变提交日志与观察身份**：`commit_journal.jsonl` 持久化每次 `BATCH_COMMITTED` 与 `OBS_EVIDENCE` 校验和，`normal_recovery` 仅基于可信日志恢复；`revision_index` 追踪 `[first_rx, last_rx]` 区间阻止迟到异值篡改历史 PIT；所有有效观察与所属修订原子提交。
