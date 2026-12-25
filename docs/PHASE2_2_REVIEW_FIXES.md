@@ -48,8 +48,9 @@
 
 - **`TD-P2-03`**：大规模历史指纹增量读取与同分区并发写入优化留待 PHASE 2.3。
 
-## 五、FINAL PIT REPLAY PATCH (R3-P0-01 最终小范围修复)
+## 五、FINAL PIT REPLAY PATCH (R3-P0-01 最终小范围修复) — 已验收
 
+- **验收结论**：**APPROVED WITH NON-BLOCKING COMMENTS**（GitHub Actions Run `51709571812`，最终基线 `2d7790c4fed222d4db5586fb4656872cc17fd33b`）
 - **审查基线**：`c2ca62a9f0eed63de1d3c2e8fac46507b240eed2`
 - **复现测试提交**：`1d97874`（修复前运行 `R3-EX-01`~`06`：**5 failed, 1 passed**）
 - **修复提交**：`bbb961c`（修复后运行 `R3-EX-01`~`06`：**6 passed**；全量 pytest：**110 passed, 0 failed, 92% coverage**）
