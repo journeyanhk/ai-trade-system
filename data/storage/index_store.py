@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -55,6 +56,8 @@ class PartitionIndexStore:
         self._thread_locks_guard = threading.Lock()
         self._thread_locks: dict[str, threading.RLock] = {}
         self._lock_depth: dict[tuple[int, str], int] = {}
+        self.journal_path = self.index_db_path.parent / "commit_journal.jsonl"
+        self._journal_lock = threading.Lock()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -96,6 +99,7 @@ class PartitionIndexStore:
                     content_hash TEXT NOT NULL,
                     biz_sig_json TEXT NOT NULL,
                     first_rx TEXT NOT NULL,
+                    last_rx TEXT,
                     PRIMARY KEY (market_event_key, availability_basis, data_version_num)
                 );
                 CREATE INDEX IF NOT EXISTS idx_rev_event
@@ -140,6 +144,10 @@ class PartitionIndexStore:
                     ON batch_manifest(partition_key, status);
                 """
             )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(revision_index)").fetchall()}
+            if "last_rx" not in cols:
+                con.execute("ALTER TABLE revision_index ADD COLUMN last_rx TEXT")
+                con.execute("UPDATE revision_index SET last_rx = first_rx WHERE last_rx IS NULL")
             con.commit()
         finally:
             con.close()
@@ -344,13 +352,57 @@ class PartitionIndexStore:
         finally:
             con.close()
 
+    def _append_journal(self, event_type: str, payload: dict[str, Any]) -> None:
+        record = {
+            "event_type": event_type,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "payload": payload,
+        }
+        raw_body = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+        digest = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
+        line = json.dumps({"body": record, "sha256": digest}, separators=(",", ":"))
+        with self._journal_lock:
+            with open(self.journal_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+
+    def read_commit_journal(self, partition_key: str) -> list[dict[str, Any]]:
+        if not self.journal_path.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        with open(self.journal_path, "r", encoding="utf-8") as fh:
+            for idx, raw_line in enumerate(fh, start=1):
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    wrapper = json.loads(s)
+                    body = wrapper["body"]
+                    expected = wrapper["sha256"]
+                    actual = hashlib.sha256(
+                        json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+                    ).hexdigest()
+                    if actual != expected:
+                        raise DataContractError(f"commit_journal 第 {idx} 行 SHA-256 校验失败")
+                except DataContractError:
+                    raise
+                except Exception as exc:
+                    raise DataContractError(f"commit_journal 第 {idx} 行格式损坏: {exc}") from exc
+                if body.get("payload", {}).get("partition_key") == partition_key:
+                    out.append(body)
+        return out
+
     def commit_logical_batch(
         self,
         *,
         batch_id: str,
+        logical_key: str = "",
         partition_key: str,
         files_meta: list[dict[str, Any]],
         entries: list[dict[str, Any]],
+        extra_observation_entries: list[dict[str, Any]] | None = None,
+        write_journal: bool = True,
     ) -> None:
         """原子提交观察索引、修订索引、batch_files、batch_manifest 与 logical_batches(COMMITTED)。"""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -388,7 +440,7 @@ class PartitionIndexStore:
 
                 row_rev = con.execute(
                     """
-                    SELECT content_hash, first_rx FROM revision_index
+                    SELECT content_hash, first_rx, COALESCE(last_rx, first_rx) FROM revision_index
                     WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?
                     """,
                     [me_key, basis, vnum],
@@ -397,10 +449,10 @@ class PartitionIndexStore:
                     con.execute(
                         """
                         INSERT INTO revision_index
-                        (market_event_key, availability_basis, data_version_num, content_hash, biz_sig_json, first_rx)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (market_event_key, availability_basis, data_version_num, content_hash, biz_sig_json, first_rx, last_rx)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        [me_key, basis, vnum, chash, sig_json, rx_iso],
+                        [me_key, basis, vnum, chash, sig_json, rx_iso, rx_iso],
                     )
                 else:
                     if row_rev[0] != chash:
@@ -408,15 +460,53 @@ class PartitionIndexStore:
                             f"修订索引版本冲突: ({me_key}, {basis}, v{vnum})"
                         )
                     old_first = datetime.fromisoformat(row_rev[1]).astimezone(timezone.utc)
+                    old_last = datetime.fromisoformat(row_rev[2]).astimezone(timezone.utc)
                     new_rx = ent["received_time"].astimezone(timezone.utc)
-                    if new_rx < old_first:
-                        con.execute(
-                            """
-                            UPDATE revision_index SET first_rx = ?
-                            WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?
-                            """,
-                            [new_rx.isoformat(), me_key, basis, vnum],
-                        )
+                    con.execute(
+                        """
+                        UPDATE revision_index SET first_rx = ?, last_rx = ?
+                        WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?
+                        """,
+                        [min(old_first, new_rx).isoformat(), max(old_last, new_rx).isoformat(), me_key, basis, vnum],
+                    )
+
+            for ent in extra_observation_entries or []:
+                oid = ent["observation_id"]
+                me_key = ent["market_event_key"]
+                basis = ent["availability_basis"]
+                rx_dt = ent["received_time"].astimezone(timezone.utc)
+                rx_iso = rx_dt.isoformat()
+                vnum = int(ent["data_version_num"])
+                obs_hash = ent["biz_hash"]
+
+                row_rev = con.execute(
+                    "SELECT first_rx, COALESCE(last_rx, first_rx) FROM revision_index WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?",
+                    [me_key, basis, vnum],
+                ).fetchone()
+                if row_rev is None:
+                    raise DataConflictError(f"观察证据指向不存在的正式修订: ({me_key}, {basis}, v{vnum})")
+                row_obs = con.execute(
+                    "SELECT content_hash FROM observation_index WHERE observation_id = ?",
+                    [oid],
+                ).fetchone()
+                if row_obs is not None:
+                    if row_obs[0] != obs_hash:
+                        raise DataConflictError(f"TD-P2-04 原始观察身份冲突: observation_id={oid[:12]}")
+                else:
+                    con.execute(
+                        """
+                        INSERT INTO observation_index
+                        (observation_id, market_event_key, availability_basis, received_time, data_version_num, content_hash, batch_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [oid, me_key, basis, rx_iso, vnum, obs_hash, batch_id],
+                    )
+                old_first = datetime.fromisoformat(row_rev[0]).astimezone(timezone.utc)
+                old_last = datetime.fromisoformat(row_rev[1]).astimezone(timezone.utc)
+                con.execute(
+                    "UPDATE revision_index SET first_rx = ?, last_rx = ? WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?",
+                    [min(old_first, rx_dt).isoformat(), max(old_last, rx_dt).isoformat(), me_key, basis, vnum],
+                )
 
             total_rows = 0
             for idx, fm in enumerate(files_meta):
@@ -460,12 +550,57 @@ class PartitionIndexStore:
         finally:
             con.close()
 
+        if write_journal:
+            self._append_journal(
+                "BATCH_COMMITTED",
+                {
+                    "batch_id": batch_id,
+                    "logical_key": logical_key,
+                    "partition_key": partition_key,
+                    "files_meta": [
+                        {
+                            "month_key": fm["month_key"],
+                            "parquet_path": str(fm["parquet_path"]),
+                            "row_count": int(fm["row_count"]),
+                            "file_sha256": fm["file_sha256"],
+                        }
+                        for fm in files_meta
+                    ],
+                    "entries": [
+                        {
+                            "observation_id": e["observation_id"],
+                            "market_event_key": e["market_event_key"],
+                            "availability_basis": e["availability_basis"],
+                            "received_time": e["received_time"].astimezone(timezone.utc).isoformat(),
+                            "data_version_num": int(e["data_version_num"]),
+                            "content_hash": e["content_hash"],
+                            "biz_hash": e.get("biz_hash", e["content_hash"]),
+                            "biz_sig": e["biz_sig"],
+                        }
+                        for e in entries
+                    ],
+                    "extra_observation_entries": [
+                        {
+                            "observation_id": e["observation_id"],
+                            "market_event_key": e["market_event_key"],
+                            "availability_basis": e["availability_basis"],
+                            "received_time": e["received_time"].astimezone(timezone.utc).isoformat(),
+                            "data_version_num": int(e["data_version_num"]),
+                            "biz_hash": e["biz_hash"],
+                        }
+                        for e in (extra_observation_entries or [])
+                    ],
+                },
+            )
+
     def record_observation_evidence(
         self,
         *,
+        partition_key: str = "",
         entries: list[dict[str, Any]],
+        write_journal: bool = True,
     ) -> None:
-        """P0-03: 为不产生新版本但属于新观察时刻的有效观察持久化 observation_index 身份。"""
+        """P0-03 / R2-P0-02: 在事务内确认目标正式修订存在后再持久化 observation_index 并写日志。"""
         if not entries:
             return
         con = self._connect()
@@ -475,10 +610,18 @@ class PartitionIndexStore:
                 oid = ent["observation_id"]
                 me_key = ent["market_event_key"]
                 basis = ent["availability_basis"]
-                rx_iso = ent["received_time"].astimezone(timezone.utc).isoformat()
+                rx_dt = ent["received_time"].astimezone(timezone.utc)
+                rx_iso = rx_dt.isoformat()
                 vnum = int(ent["data_version_num"])
                 obs_hash = ent["biz_hash"]
                 batch_id = ent.get("batch_id", "obs_only")
+
+                row_rev = con.execute(
+                    "SELECT first_rx, COALESCE(last_rx, first_rx) FROM revision_index WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?",
+                    [me_key, basis, vnum],
+                ).fetchone()
+                if row_rev is None:
+                    raise DataConflictError(f"观察证据指向不存在的正式修订: ({me_key}, {basis}, v{vnum})")
 
                 row_obs = con.execute(
                     "SELECT content_hash FROM observation_index WHERE observation_id = ?",
@@ -498,12 +641,37 @@ class PartitionIndexStore:
                         """,
                         [oid, me_key, basis, rx_iso, vnum, obs_hash, batch_id],
                     )
+                old_first = datetime.fromisoformat(row_rev[0]).astimezone(timezone.utc)
+                old_last = datetime.fromisoformat(row_rev[1]).astimezone(timezone.utc)
+                con.execute(
+                    "UPDATE revision_index SET first_rx = ?, last_rx = ? WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?",
+                    [min(old_first, rx_dt).isoformat(), max(old_last, rx_dt).isoformat(), me_key, basis, vnum],
+                )
             con.commit()
         except Exception:
             con.rollback()
             raise
         finally:
             con.close()
+
+        if write_journal and partition_key:
+            self._append_journal(
+                "OBS_EVIDENCE",
+                {
+                    "partition_key": partition_key,
+                    "entries": [
+                        {
+                            "observation_id": e["observation_id"],
+                            "market_event_key": e["market_event_key"],
+                            "availability_basis": e["availability_basis"],
+                            "received_time": e["received_time"].astimezone(timezone.utc).isoformat(),
+                            "data_version_num": int(e["data_version_num"]),
+                            "biz_hash": e["biz_hash"],
+                        }
+                        for e in entries
+                    ],
+                },
+            )
 
     def get_observation(self, observation_id: str) -> dict[str, Any] | None:
         con = self._connect()
@@ -532,11 +700,11 @@ class PartitionIndexStore:
 
     def load_versions_for_events(
         self, market_event_keys: list[str]
-    ) -> dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]]:
+    ) -> dict[str, list[tuple[int, tuple[Any, ...], str, datetime, datetime]]]:
         if not market_event_keys:
             return {}
         unique_keys = list(dict.fromkeys(market_event_keys))
-        out: dict[str, list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
+        out: dict[str, list[tuple[int, tuple[Any, ...], str, datetime, datetime]]] = {}
         con = self._connect()
         try:
             for i in range(0, len(unique_keys), 500):
@@ -544,7 +712,7 @@ class PartitionIndexStore:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = con.execute(
                     f"""
-                    SELECT market_event_key, data_version_num, biz_sig_json, availability_basis, first_rx
+                    SELECT market_event_key, data_version_num, biz_sig_json, availability_basis, first_rx, COALESCE(last_rx, first_rx)
                     FROM revision_index
                     WHERE market_event_key IN ({placeholders})
                     ORDER BY data_version_num ASC
@@ -553,8 +721,9 @@ class PartitionIndexStore:
                 ).fetchall()
                 for r in rows:
                     sig = tuple(json.loads(r[2]))
-                    rx = datetime.fromisoformat(r[4]).astimezone(timezone.utc)
-                    out.setdefault(r[0], []).append((int(r[1]), sig, str(r[3]), rx))
+                    rx_first = datetime.fromisoformat(r[4]).astimezone(timezone.utc)
+                    rx_last = datetime.fromisoformat(r[5]).astimezone(timezone.utc)
+                    out.setdefault(r[0], []).append((int(r[1]), sig, str(r[3]), rx_first, rx_last))
             return out
         finally:
             con.close()
@@ -619,6 +788,17 @@ class PartitionIndexStore:
                     )
                 idempotent_ids.add(oid)
         return idempotent_ids
+
+    def has_any_logical_batches(self, partition_key: str) -> bool:
+        con = self._connect()
+        try:
+            row = con.execute(
+                "SELECT 1 FROM logical_batches WHERE partition_key = ? LIMIT 1",
+                [partition_key],
+            ).fetchone()
+            return row is not None
+        finally:
+            con.close()
 
     def list_committed_files(self, partition_key: str) -> list[str]:
         """P0-02: 仅返回属于 COMMITTED 逻辑批次的 Parquet 文件路径。"""

@@ -234,6 +234,7 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
         rows: list[dict[str, Any]],
+        extra_observation_entries: list[dict[str, Any]] | None = None,
     ) -> list[Path]:
         """正式增量行情批次写入（强制完整契约、同版本重复幂等、同版本内容冲突拒绝、不可变月分区）。"""
         if not rows:
@@ -294,6 +295,7 @@ class DuckDBParquetStore:
             seen_in_batch: dict[tuple[Any, ...], str] = {}
             to_write: list[dict[str, Any]] = []
             obs_to_check: list[tuple[str, str, str, datetime, str]] = []
+            batch_extra_obs: list[dict[str, Any]] = []
 
             for rec, obs_item in zip(validated, obs_checks):
                 ev_t, sub = _identity_key(rec)
@@ -320,6 +322,16 @@ class DuckDBParquetStore:
                         raise DataConflictError(
                             f"同批次同版本内容冲突: key={fp_key}"
                         )
+                    # R2-P0-02 问题 C: 同批重复观察（如 [A05, A30] 的 A30）也必须随本批原子持久化其 observation_id
+                    obs_to_check.append(obs_item)
+                    batch_extra_obs.append({
+                        "observation_id": obs_item[0],
+                        "market_event_key": obs_item[1],
+                        "availability_basis": obs_item[2],
+                        "received_time": obs_item[3],
+                        "data_version_num": int(rec["data_version_num"]),
+                        "biz_hash": obs_item[4],
+                    })
                     continue
 
                 seen_in_batch[fp_key] = chash
@@ -328,10 +340,24 @@ class DuckDBParquetStore:
                 obs_to_check.append(obs_item)
 
             # P0-03 / BF-06: 同一 observation_id 不得因 data_version_num 不同绕过冲突校验
-            idempotent_oids = self.index_store.validate_observations_no_conflict(obs_to_check)
-            final_to_write = [
-                rec for rec, obs_item in zip(to_write, obs_to_check) if obs_item[0] not in idempotent_oids
+            all_extra_obs = list(extra_observation_entries or []) + batch_extra_obs
+            extra_obs_checks = [
+                (e["observation_id"], e["market_event_key"], e["availability_basis"], e["received_time"], e["biz_hash"])
+                for e in all_extra_obs
             ]
+            idempotent_oids = self.index_store.validate_observations_no_conflict(obs_to_check + extra_obs_checks)
+            final_to_write = [
+                rec for rec in to_write
+                if compute_observation_id(
+                    market_event_key=compute_market_event_key(
+                        exchange=exchange, market_type=market_type, symbol=symbol,
+                        data_type=data_type, timeframe=timeframe, event_time=_identity_key(rec)[0], subtype=_identity_key(rec)[1],
+                    ),
+                    availability_basis=rec["availability_basis"],
+                    received_time=rec["received_time"],
+                ) not in idempotent_oids
+            ]
+            filtered_extra_obs = [e for e in all_extra_obs if e["observation_id"] not in idempotent_oids]
 
             if not final_to_write:
                 return []
@@ -405,9 +431,11 @@ class DuckDBParquetStore:
 
                 self.index_store.commit_logical_batch(
                     batch_id=batch_id,
+                    logical_key=logical_key,
                     partition_key=partition_key,
                     files_meta=files_meta,
                     entries=entries,
+                    extra_observation_entries=filtered_extra_obs,
                 )
                 return written_paths
             except Exception:
@@ -422,76 +450,177 @@ class DuckDBParquetStore:
         symbol: str,
         data_type: str,
         timeframe: str,
+        mode: str = "normal_recovery",
     ) -> dict[str, Any]:
-        """P0-01: 受控一次性分区索引重建（UNINITIALIZED/INCONSISTENT -> REBUILDING -> READY）。"""
+        """R2-P0-01: 区分 normal_recovery (基于可信不可变日志) 与 legacy_migration (历史旧库一次性迁移)。"""
+        if mode not in {"normal_recovery", "legacy_migration"}:
+            raise DataContractError(f"不支持的索引重建模式: {mode!r}")
         partition_key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
         with self.index_store.partition_lock(partition_key):
             self.index_store.set_partition_state(partition_key, "REBUILDING")
-            if not base_dir.exists():
-                self.index_store.set_partition_state(partition_key, "READY", indexed_batches=0, indexed_rows=0)
-                return {"partition_key": partition_key, "state": "READY", "indexed_batches": 0, "indexed_rows": 0}
-
-            parquet_files = sorted(base_dir.glob("*/part_*.parquet"))
-            total_rows = 0
-            total_batches = 0
-            con = duckdb.connect(str(self.duckdb_path))
             try:
-                con.execute("SET TimeZone='UTC'")
-                for pf in parquet_files:
-                    rel = con.execute("SELECT * FROM read_parquet(?)", [str(pf)])
-                    cols = [d[0] for d in rel.description]
-                    raw_rows = rel.fetchall()
-                    if not raw_rows:
-                        continue
-                    rows = [_normalize_result_row(dict(zip(cols, r))) for r in raw_rows]
-                    file_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
-                    bid = f"rebuild_{hashlib.sha256(str(pf).encode('utf-8')).hexdigest()[:12]}"
-                    ym = pf.parent.name
-                    self.index_store.begin_logical_batch(
-                        batch_id=bid, logical_key=file_sha, partition_key=partition_key, expected_files=1
-                    )
-                    fm = [{"month_key": ym, "parquet_path": pf, "row_count": len(rows), "file_sha256": file_sha}]
-                    self.index_store.mark_batch_files_ready(batch_id=bid, partition_key=partition_key, files_meta=fm)
-                    entries = []
-                    for mr in rows:
-                        ev_t, sub = _identity_key(mr)
-                        mk = compute_market_event_key(
-                            exchange=exchange, market_type=market_type, symbol=symbol,
-                            data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
-                        )
-                        oid = compute_observation_id(
-                            market_event_key=mk,
-                            availability_basis=mr["availability_basis"],
-                            received_time=mr["received_time"],
-                        )
-                        entries.append({
-                            "observation_id": oid,
-                            "market_event_key": mk,
-                            "availability_basis": mr["availability_basis"],
-                            "received_time": mr["received_time"],
-                            "data_version_num": int(mr["data_version_num"]),
-                            "content_hash": str(mr["content_hash"]),
-                            "biz_hash": compute_business_hash(data_type, mr),
-                            "biz_sig": list(compute_business_signature(data_type, mr)),
-                        })
-                    self.index_store.commit_logical_batch(
-                        batch_id=bid, partition_key=partition_key, files_meta=fm, entries=entries
-                    )
-                    total_batches += 1
-                    total_rows += len(rows)
-            finally:
-                con.close()
+                journal_events = self.index_store.read_commit_journal(partition_key)
+                has_disk_files = base_dir.exists() and any(base_dir.glob("*/part_*.parquet"))
 
-            self.index_store.set_partition_state(
-                partition_key, "READY", indexed_batches=total_batches, indexed_rows=total_rows
-            )
-            return {
-                "partition_key": partition_key,
-                "state": "READY",
-                "indexed_batches": total_batches,
-                "indexed_rows": total_rows,
-            }
+                if mode == "normal_recovery":
+                    has_trusted_lineage = bool(journal_events) or self.index_store.has_any_logical_batches(partition_key)
+                    if has_disk_files and not has_trusted_lineage:
+                        raise DataContractError(
+                            f"RECOVERY_REQUIRED: 分区 {partition_key} 存在历史文件但缺少可信 commit_journal，禁止自动将磁盘文件重注册为 COMMITTED"
+                        )
+                    # 清空当前分区索引后仅从可信 commit_journal 幂等重建
+                    self.index_store.reset_partition_state_for_test(partition_key)
+                    self.index_store.set_partition_state(partition_key, "REBUILDING")
+                    total_batches = 0
+                    total_rows = 0
+                    seen_batches: set[str] = set()
+                    for ev in journal_events:
+                        etype = ev["event_type"]
+                        payload = ev["payload"]
+                        if etype == "BATCH_COMMITTED":
+                            bid = payload["batch_id"]
+                            if bid in seen_batches:
+                                continue
+                            seen_batches.add(bid)
+                            fmeta = payload["files_meta"]
+                            for fm in fmeta:
+                                pf = Path(fm["parquet_path"])
+                                if not pf.exists():
+                                    raise DataContractError(f"RECOVERY_REQUIRED: 日志指向的已提交文件缺失 {pf}")
+                                actual_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
+                                if actual_sha != fm["file_sha256"]:
+                                    raise DataContractError(f"RECOVERY_REQUIRED: 文件 SHA-256 校验失败 {pf}")
+                                actual_rows = pq.read_metadata(pf).num_rows
+                                if actual_rows != int(fm["row_count"]):
+                                    raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
+                            self.index_store.begin_logical_batch(
+                                batch_id=bid, logical_key=payload.get("logical_key", ""),
+                                partition_key=partition_key, expected_files=len(fmeta),
+                            )
+                            self.index_store.mark_batch_files_ready(
+                                batch_id=bid, partition_key=partition_key, files_meta=fmeta
+                            )
+                            entries = [
+                                {
+                                    **e,
+                                    "received_time": datetime.fromisoformat(e["received_time"]).astimezone(timezone.utc),
+                                }
+                                for e in payload["entries"]
+                            ]
+                            extra_obs = [
+                                {
+                                    **e,
+                                    "received_time": datetime.fromisoformat(e["received_time"]).astimezone(timezone.utc),
+                                }
+                                for e in payload.get("extra_observation_entries", [])
+                            ]
+                            self.index_store.commit_logical_batch(
+                                batch_id=bid,
+                                logical_key=payload.get("logical_key", ""),
+                                partition_key=partition_key,
+                                files_meta=fmeta,
+                                entries=entries,
+                                extra_observation_entries=extra_obs,
+                                write_journal=False,
+                            )
+                            total_batches += 1
+                            total_rows += sum(int(fm["row_count"]) for fm in fmeta)
+                        elif etype == "OBS_EVIDENCE":
+                            obs_list = [
+                                {
+                                    **e,
+                                    "received_time": datetime.fromisoformat(e["received_time"]).astimezone(timezone.utc),
+                                }
+                                for e in payload["entries"]
+                            ]
+                            self.index_store.record_observation_evidence(
+                                partition_key=partition_key, entries=obs_list, write_journal=False
+                            )
+                    self.index_store.set_partition_state(
+                        partition_key, "READY", indexed_batches=total_batches, indexed_rows=total_rows
+                    )
+                    return {
+                        "partition_key": partition_key,
+                        "state": "READY",
+                        "mode": mode,
+                        "indexed_batches": total_batches,
+                        "indexed_rows": total_rows,
+                    }
+
+                # legacy_migration: 仅限无 commit_journal 的旧版历史行情一次性受控迁移
+                if journal_events:
+                    raise DataContractError(
+                        f"分区 {partition_key} 已存在 commit_journal，禁止使用 legacy_migration"
+                    )
+                if not base_dir.exists():
+                    self.index_store.set_partition_state(partition_key, "READY", indexed_batches=0, indexed_rows=0)
+                    return {"partition_key": partition_key, "state": "READY", "mode": mode, "indexed_batches": 0, "indexed_rows": 0}
+
+                parquet_files = sorted(base_dir.glob("*/part_*.parquet"))
+                total_rows = 0
+                total_batches = 0
+                con = duckdb.connect(str(self.duckdb_path))
+                try:
+                    con.execute("SET TimeZone='UTC'")
+                    for pf in parquet_files:
+                        rel = con.execute("SELECT * FROM read_parquet(?)", [str(pf)])
+                        cols = [d[0] for d in rel.description]
+                        raw_rows = rel.fetchall()
+                        if not raw_rows:
+                            continue
+                        rows = [_normalize_result_row(dict(zip(cols, r))) for r in raw_rows]
+                        file_sha = hashlib.sha256(pf.read_bytes()).hexdigest()
+                        bid = f"legacy_{hashlib.sha256(str(pf).encode('utf-8')).hexdigest()[:12]}"
+                        ym = pf.parent.name
+                        self.index_store.begin_logical_batch(
+                            batch_id=bid, logical_key=file_sha, partition_key=partition_key, expected_files=1
+                        )
+                        fm = [{"month_key": ym, "parquet_path": pf, "row_count": len(rows), "file_sha256": file_sha}]
+                        self.index_store.mark_batch_files_ready(batch_id=bid, partition_key=partition_key, files_meta=fm)
+                        entries = []
+                        for mr in rows:
+                            ev_t, sub = _identity_key(mr)
+                            mk = compute_market_event_key(
+                                exchange=exchange, market_type=market_type, symbol=symbol,
+                                data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
+                            )
+                            oid = compute_observation_id(
+                                market_event_key=mk,
+                                availability_basis=mr["availability_basis"],
+                                received_time=mr["received_time"],
+                            )
+                            entries.append({
+                                "observation_id": oid,
+                                "market_event_key": mk,
+                                "availability_basis": mr["availability_basis"],
+                                "received_time": mr["received_time"],
+                                "data_version_num": int(mr["data_version_num"]),
+                                "content_hash": str(mr["content_hash"]),
+                                "biz_hash": compute_business_hash(data_type, mr),
+                                "biz_sig": list(compute_business_signature(data_type, mr)),
+                            })
+                        self.index_store.commit_logical_batch(
+                            batch_id=bid, logical_key=file_sha, partition_key=partition_key, files_meta=fm, entries=entries
+                        )
+                        total_batches += 1
+                        total_rows += len(rows)
+                finally:
+                    con.close()
+
+                self.index_store.set_partition_state(
+                    partition_key, "READY", indexed_batches=total_batches, indexed_rows=total_rows
+                )
+                return {
+                    "partition_key": partition_key,
+                    "state": "READY",
+                    "mode": mode,
+                    "indexed_batches": total_batches,
+                    "indexed_rows": total_rows,
+                }
+            except Exception as exc:
+                self.index_store.set_partition_state(partition_key, "RECOVERY_REQUIRED", last_error=str(exc))
+                raise
 
     def _committed_parquet_files(
         self,
@@ -502,10 +631,21 @@ class DuckDBParquetStore:
         data_type: str,
         timeframe: str,
     ) -> list[str]:
-        """P0-02: 仅返回属于 COMMITTED 逻辑批次且存在于磁盘的 Parquet 文件路径。"""
+        """R2-P0-01: 严禁静默忽略已知缺失的已提交文件；异常状态必须拒绝返回半批数据。"""
         pkey = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
+        state = self.index_store.get_partition_state(pkey)
+        if state in {"REBUILDING", "INCONSISTENT", "RECOVERY_REQUIRED"}:
+            raise DataContractError(f"分区 {pkey} 处于 {state} 状态，拒绝正式数据读取")
         files = self.index_store.list_committed_files(pkey)
-        return [f for f in files if Path(f).exists()]
+        missing = [f for f in files if not Path(f).exists()]
+        if missing:
+            self.index_store.set_partition_state(
+                pkey, "RECOVERY_REQUIRED", last_error=f"已提交文件缺失: {missing[0]}"
+            )
+            raise DataContractError(
+                f"RECOVERY_REQUIRED: 分区 {pkey} 已提交批次文件缺失 ({missing[0]})，严禁静默返回半批数据"
+            )
+        return files
 
     def write_test_fixture_parquet(
         self,

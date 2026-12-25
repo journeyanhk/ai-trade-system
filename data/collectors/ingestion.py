@@ -162,14 +162,21 @@ class MarketIngestionService:
                 )
             batch_rx_sigs[rk] = bsig
 
+        # R2-P0-02 问题 C: 统一按 (event_time, received_time) 升序处理，确保 [A30, A05] 与 [A05, A30] 顺序无关
+        indexed_candidates = sorted(
+            enumerate(final_candidates),
+            key=lambda item: (item[1]["event_time"], item[1]["received_time"]),
+        )
+        ordered_candidates = [item[1] for item in indexed_candidates]
+        orig_indices = [item[0] for item in indexed_candidates]
+
         partition_key = self.store.resource_key(exchange, norm_mtype, norm_sym, data_type, timeframe)
         base_dir = self.store.parquet_root / exchange / norm_mtype / norm_sym / data_type / timeframe
         with self.store.index_store.partition_lock(partition_key):
             self.store.index_store.ensure_partition_ready_or_fail(partition_key, base_dir=base_dir)
-            # TD-P2-04: 校验完整原始观察身份，防止同观察时间不同内容绕过 MIN(received_time)
             obs_checks: list[tuple[str, str, str, datetime, str]] = []
             me_keys: list[str] = []
-            for rec in final_candidates:
+            for rec in ordered_candidates:
                 sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
                 mk = compute_market_event_key(
                     exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
@@ -184,10 +191,9 @@ class MarketIngestionService:
                 obs_checks.append((oid, mk, rec["availability_basis"], rec["received_time"], compute_business_hash(data_type, rec)))
             idempotent_oids = self.store.index_store.validate_observations_no_conflict(obs_checks)
 
-            # P0-01: READY 分区仅执行 O(batch_size) 增量索引查询，严禁隐式扫描全历史 Parquet
             idx_versions = self.store.index_store.load_versions_for_events(me_keys)
-            existing_map: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
-            for rec, mk in zip(final_candidates, me_keys):
+            existing_map: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime, datetime]]] = {}
+            for rec, mk in zip(ordered_candidates, me_keys):
                 sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
                 id_key = (rec["event_time"], sub)
                 if mk in idx_versions and id_key not in existing_map:
@@ -195,14 +201,14 @@ class MarketIngestionService:
 
             to_append: list[dict[str, Any]] = []
             obs_evidence_entries: list[dict[str, Any]] = []
-            assigned_versions: list[str] = []
+            ordered_assigned: list[str] = []
 
-            for rec, obs_item in zip(final_candidates, obs_checks):
+            for rec, obs_item in zip(ordered_candidates, obs_checks):
                 oid, mk, _, _, biz_hash = obs_item
                 if oid in idempotent_oids:
                     existing_obs = self.store.index_store.get_observation(oid)
                     if existing_obs is not None:
-                        assigned_versions.append(f"v{existing_obs['data_version_num']}")
+                        ordered_assigned.append(f"v{existing_obs['data_version_num']}")
                         continue
 
                 sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
@@ -217,25 +223,24 @@ class MarketIngestionService:
 
                 if not basis_chain:
                     target_ver = global_max + 1
-                    known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
+                    known_all.append((target_ver, biz_sig, rec_basis, rec_rx, rec_rx))
                 else:
                     basis_sorted = sorted(basis_chain, key=lambda x: (x[3], x[0]))
                     exact_match = next((item for item in basis_sorted if item[3] == rec_rx), None)
                     if exact_match is not None:
-                        v_k, sig_k, _, _ = exact_match
+                        v_k, sig_k, _, _, _ = exact_match
                         if sig_k != biz_sig:
                             raise DataConflictError(
                                 f"同一接收时间 ({rec_rx.isoformat()}) 存在不同业务内容冲突（历史版本 v{v_k}）"
                             )
-                        assigned_versions.append(f"v{v_k}")
+                        ordered_assigned.append(f"v{v_k}")
                         continue
 
-                    earliest_ver, earliest_sig, _, earliest_rx = basis_sorted[0]
-                    latest_ver, latest_sig, _, latest_rx = basis_sorted[-1]
+                    earliest_ver, earliest_sig, _, earliest_rx, _ = basis_sorted[0]
+                    latest_ver, latest_sig, _, latest_first_rx, latest_last_rx = basis_sorted[-1]
 
-                    if rec_rx > latest_rx:
+                    if rec_rx > latest_last_rx:
                         if biz_sig == latest_sig:
-                            # P0-03: 虽然不产生新业务版本，但必须持久化新观察时刻的 observation_id
                             obs_evidence_entries.append({
                                 "observation_id": oid,
                                 "market_event_key": mk,
@@ -244,10 +249,14 @@ class MarketIngestionService:
                                 "data_version_num": latest_ver,
                                 "biz_hash": biz_hash,
                             })
-                            assigned_versions.append(f"v{latest_ver}")
+                            for idx, item in enumerate(known_all):
+                                if item[0] == latest_ver:
+                                    known_all[idx] = (latest_ver, latest_sig, rec_basis, latest_first_rx, rec_rx)
+                                    break
+                            ordered_assigned.append(f"v{latest_ver}")
                             continue
                         target_ver = global_max + 1
-                        known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
+                        known_all.append((target_ver, biz_sig, rec_basis, rec_rx, rec_rx))
                     elif rec_rx < earliest_rx:
                         if (
                             len(basis_sorted) == 1
@@ -257,20 +266,21 @@ class MarketIngestionService:
                             target_ver = earliest_ver
                             for idx, item in enumerate(known_all):
                                 if item[0] == earliest_ver:
-                                    known_all[idx] = (earliest_ver, earliest_sig, rec_basis, rec_rx)
+                                    known_all[idx] = (earliest_ver, earliest_sig, rec_basis, rec_rx, max(item[4], rec_rx))
                                     break
                         else:
                             raise DataConflictError(
                                 f"反序导入冲突：新记录 received_time ({rec_rx.isoformat()}) 早于已有历史版本，无法可靠判定修订归属"
                             )
                     else:
+                        # rec_rx 落入 [earliest_rx, latest_last_rx] 区间内
                         owner_item = basis_sorted[0]
                         for item in basis_sorted:
                             if item[3] <= rec_rx:
                                 owner_item = item
                             else:
                                 break
-                        v_i, sig_i, _, _ = owner_item
+                        v_i, sig_i, _, f_i, l_i = owner_item
                         if biz_sig == sig_i:
                             obs_evidence_entries.append({
                                 "observation_id": oid,
@@ -280,10 +290,14 @@ class MarketIngestionService:
                                 "data_version_num": v_i,
                                 "biz_hash": biz_hash,
                             })
-                            assigned_versions.append(f"v{v_i}")
+                            for idx, item in enumerate(known_all):
+                                if item[0] == v_i:
+                                    known_all[idx] = (v_i, sig_i, rec_basis, f_i, max(l_i, rec_rx))
+                                    break
+                            ordered_assigned.append(f"v{v_i}")
                             continue
                         raise DataConflictError(
-                            f"反序导入冲突：received_time ({rec_rx.isoformat()}) 落入历史版本 v{v_i} 区间但业务内容不一致，禁止改写后续版本时间边界"
+                            f"反序导入冲突：received_time ({rec_rx.isoformat()}) 落入历史版本 v{v_i} 已确认观察区间 [{f_i.isoformat()}, {l_i.isoformat()}] 但业务内容不一致"
                         )
 
                 target_ver_str = f"v{target_ver}"
@@ -294,14 +308,21 @@ class MarketIngestionService:
                 clean_row.pop("revision_id", None)
                 normalized = validate_market_row(data_type, clean_row)
                 to_append.append(normalized)
-                assigned_versions.append(target_ver_str)
+                ordered_assigned.append(target_ver_str)
 
-            if obs_evidence_entries:
-                self.store.index_store.record_observation_evidence(entries=obs_evidence_entries)
+            # 恢复与输入顺序一致的 assigned_versions
+            assigned_versions = [""] * len(ordered_assigned)
+            for orig_i, ver_s in zip(orig_indices, ordered_assigned):
+                assigned_versions[orig_i] = ver_s
 
             if not to_append:
+                if obs_evidence_entries:
+                    self.store.index_store.record_observation_evidence(
+                        partition_key=partition_key, entries=obs_evidence_entries
+                    )
                 return {
                     "written_paths": [],
+                    "inserted_rows": 0,
                     "unfinalized_updated": unfinalized_updated,
                     "assigned_versions": assigned_versions,
                 }
@@ -313,9 +334,11 @@ class MarketIngestionService:
                 data_type=data_type,
                 timeframe=timeframe,
                 rows=to_append,
+                extra_observation_entries=obs_evidence_entries,
             )
             return {
                 "written_paths": written_paths,
+                "inserted_rows": len(to_append),
                 "unfinalized_updated": unfinalized_updated,
                 "assigned_versions": assigned_versions,
             }
