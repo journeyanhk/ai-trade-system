@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from datetime import datetime, timezone
@@ -21,6 +22,12 @@ from data.contracts import (
     NotImplementedDataContractError,
     to_arrow_table,
     validate_market_row,
+)
+from data.storage.index_store import (
+    PartitionIndexStore,
+    compute_business_hash,
+    compute_market_event_key,
+    compute_observation_id,
 )
 
 REQUIRED_METADATA_COLUMNS = (
@@ -87,6 +94,7 @@ class DuckDBParquetStore:
         self._registry_frozen: bool = False
         # 正式封存原始数据在 PHASE 2.7 完成前默认关闭，仅测试 Fixture 可显式启用以验证角色矩阵
         self._allow_sealed_holdout_raw_for_tests = allow_sealed_holdout_raw_for_tests
+        self.index_store = PartitionIndexStore(self.parquet_root / "_metadata" / "ingestion_index.db")
 
     @staticmethod
     def resource_key(
@@ -252,64 +260,128 @@ class DuckDBParquetStore:
         # 按 received_time 升序处理，确保同批重复时保留首次可见时间
         validated.sort(key=lambda r: r["received_time"])
 
+        partition_key = self.resource_key(exchange, market_type, symbol, data_type, timeframe)
         base_dir = self.parquet_root / exchange / market_type / symbol / data_type / timeframe
-        existing = self._load_existing_fingerprints(base_dir)
-        seen_in_batch: dict[tuple[Any, ...], str] = {}
-        to_write: list[dict[str, Any]] = []
 
-        for rec in validated:
-            ev_t, sub = _identity_key(rec)
-            fp_key = (ev_t, sub, int(rec["data_version_num"]))
-            chash = str(rec["content_hash"])
-
-            if fp_key in existing:
-                old_hash, first_rx = existing[fp_key]
-                if old_hash != chash:
-                    raise DataConflictError(
-                        f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
+        with self.index_store.partition_lock(partition_key):
+            me_keys: list[str] = []
+            for rec in validated:
+                ev_t, sub = _identity_key(rec)
+                me_keys.append(
+                    compute_market_event_key(
+                        exchange=exchange, market_type=market_type, symbol=symbol,
+                        data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
                     )
-                if rec["received_time"] >= first_rx:
-                    continue  # 接收时间不早于已有首次观察时间，幂等跳过
-                # 仅对可信观察记录追加更早的首次可见时间证据（保持原分片不可变）
-                if rec["availability_basis"] == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value:
+                )
+
+            # TD-P2-03: O(batch_size) 增量指纹查询；仅当索引无记录且存在历史文件时按需回退
+            idx_fps = self.index_store.load_fingerprints_for_events(me_keys)
+            existing: dict[tuple[Any, ...], tuple[str, datetime]] = {}
+            if idx_fps:
+                for rec, me_key in zip(validated, me_keys):
+                    ev_t, sub = _identity_key(rec)
+                    vnum = int(rec["data_version_num"])
+                    if (me_key, vnum) in idx_fps:
+                        existing[(ev_t, sub, vnum)] = idx_fps[(me_key, vnum)]
+            elif base_dir.exists() and list(base_dir.glob("*/part_*.parquet")):
+                existing = self._load_existing_fingerprints(base_dir)
+
+            seen_in_batch: dict[tuple[Any, ...], str] = {}
+            to_write: list[dict[str, Any]] = []
+
+            for rec in validated:
+                ev_t, sub = _identity_key(rec)
+                fp_key = (ev_t, sub, int(rec["data_version_num"]))
+                chash = str(rec["content_hash"])
+
+                if fp_key in existing:
+                    old_hash, first_rx = existing[fp_key]
+                    if old_hash != chash:
+                        raise DataConflictError(
+                            f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
+                        )
+                    if rec["received_time"] >= first_rx:
+                        continue  # 接收时间不早于已有首次观察时间，幂等跳过
+                    if rec["availability_basis"] == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value:
+                        continue
+                    existing[fp_key] = (old_hash, rec["received_time"])
+                    to_write.append(rec)
                     continue
-                existing[fp_key] = (old_hash, rec["received_time"])
+
+                if fp_key in seen_in_batch:
+                    if seen_in_batch[fp_key] != chash:
+                        raise DataConflictError(
+                            f"同批次同版本内容冲突: key={fp_key}"
+                        )
+                    continue
+
+                seen_in_batch[fp_key] = chash
+                existing[fp_key] = (chash, rec["received_time"])
                 to_write.append(rec)
-                continue
 
-            if fp_key in seen_in_batch:
-                if seen_in_batch[fp_key] != chash:
-                    raise DataConflictError(
-                        f"同批次同版本内容冲突: key={fp_key}"
+            if not to_write:
+                return []
+
+            by_month: dict[str, list[dict[str, Any]]] = {}
+            for r in to_write:
+                ym = r["event_time"].strftime("%Y-%m")
+                by_month.setdefault(ym, []).append(r)
+
+            written_paths: list[Path] = []
+            for ym, month_rows in by_month.items():
+                part_dir = base_dir / ym
+                part_dir.mkdir(parents=True, exist_ok=True)
+                batch_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
+                tmp_file = part_dir / f".tmp_part_{batch_id}.parquet"
+                final_file = part_dir / f"part_{batch_id}.parquet"
+
+                table = to_arrow_table(data_type, month_rows)
+                pq.write_table(table, tmp_file)
+                os.replace(tmp_file, final_file)
+
+                file_sha256 = hashlib.sha256(final_file.read_bytes()).hexdigest()
+                entries = []
+                for mr in month_rows:
+                    ev_t, sub = _identity_key(mr)
+                    mk = compute_market_event_key(
+                        exchange=exchange, market_type=market_type, symbol=symbol,
+                        data_type=data_type, timeframe=timeframe, event_time=ev_t, subtype=sub,
                     )
-                continue  # 因 validated 已按 received_time 升序，同批后续重复直接跳过
+                    oid = compute_observation_id(
+                        market_event_key=mk,
+                        availability_basis=mr["availability_basis"],
+                        received_time=mr["received_time"],
+                    )
+                    if data_type == "ohlcv":
+                        bsig = [mr["open"], mr["high"], mr["low"], mr["close"], mr["volume"], mr.get("quote_volume"), mr.get("trade_count"), mr["is_final"]]
+                    elif data_type == "funding_rate":
+                        bsig = [mr["funding_rate"], mr["rate_kind"], mr["is_final"]]
+                    elif data_type == "spread":
+                        bsig = [mr["bid_price"], mr["ask_price"], mr["is_final"]]
+                    else:
+                        bsig = [mr["content_hash"]]
+                    entries.append({
+                        "observation_id": oid,
+                        "market_event_key": mk,
+                        "availability_basis": mr["availability_basis"],
+                        "received_time": mr["received_time"],
+                        "data_version_num": int(mr["data_version_num"]),
+                        "content_hash": str(mr["content_hash"]),
+                        "biz_hash": compute_business_hash(data_type, mr),
+                        "biz_sig": bsig,
+                    })
 
-            seen_in_batch[fp_key] = chash
-            existing[fp_key] = (chash, rec["received_time"])
-            to_write.append(rec)
+                self.index_store.commit_batch_records(
+                    batch_id=batch_id,
+                    partition_key=partition_key,
+                    parquet_path=final_file,
+                    row_count=len(month_rows),
+                    file_sha256=file_sha256,
+                    entries=entries,
+                )
+                written_paths.append(final_file)
 
-        if not to_write:
-            return []
-
-        by_month: dict[str, list[dict[str, Any]]] = {}
-        for r in to_write:
-            ym = r["event_time"].strftime("%Y-%m")
-            by_month.setdefault(ym, []).append(r)
-
-        written_paths: list[Path] = []
-        for ym, month_rows in by_month.items():
-            part_dir = base_dir / ym
-            part_dir.mkdir(parents=True, exist_ok=True)
-            batch_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
-            tmp_file = part_dir / f".tmp_part_{batch_id}.parquet"
-            final_file = part_dir / f"part_{batch_id}.parquet"
-
-            table = to_arrow_table(data_type, month_rows)
-            pq.write_table(table, tmp_file)
-            os.replace(tmp_file, final_file)
-            written_paths.append(final_file)
-
-        return written_paths
+            return written_paths
 
     def write_test_fixture_parquet(
         self,

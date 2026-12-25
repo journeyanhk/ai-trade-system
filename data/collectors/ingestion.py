@@ -12,6 +12,7 @@ import duckdb
 from core.security import ActorRole, SecurityViolationError
 from data.contracts import AvailabilityBasis, DataConflictError, DataContractError, validate_market_row
 from data.storage.duckdb_store import DuckDBParquetStore
+from data.storage.index_store import compute_business_hash, compute_market_event_key, compute_observation_id
 
 _UNFINALIZED_CACHE_ROLES: set[ActorRole] = {
     ActorRole.SYSTEM_CORE,
@@ -169,108 +170,146 @@ class MarketIngestionService:
                 )
             batch_rx_sigs[rk] = bsig
 
-        existing_map = self._load_existing_versions(
-            exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
-            data_type=data_type, timeframe=timeframe,
-        )
-        to_append: list[dict[str, Any]] = []
-        assigned_versions: list[str] = []
+        partition_key = self.store.resource_key(exchange, norm_mtype, norm_sym, data_type, timeframe)
+        with self.store.index_store.partition_lock(partition_key):
+            # TD-P2-04: 校验完整原始观察身份，防止同观察时间不同内容绕过 MIN(received_time)
+            obs_checks: list[tuple[str, str, str, datetime, str]] = []
+            me_keys: list[str] = []
+            for rec in final_candidates:
+                sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
+                mk = compute_market_event_key(
+                    exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
+                    data_type=data_type, timeframe=timeframe, event_time=rec["event_time"], subtype=sub,
+                )
+                me_keys.append(mk)
+                oid = compute_observation_id(
+                    market_event_key=mk,
+                    availability_basis=rec["availability_basis"],
+                    received_time=rec["received_time"],
+                )
+                obs_checks.append((oid, mk, rec["availability_basis"], rec["received_time"], compute_business_hash(data_type, rec)))
+            idempotent_oids = self.store.index_store.validate_observations_no_conflict(obs_checks)
 
-        for rec in final_candidates:
-            sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
-            id_key = (rec["event_time"], sub)
-            biz_sig = self._business_signature(data_type, rec)
-            rec_basis = rec["availability_basis"]
-            rec_rx = rec["received_time"]
-
-            known_all = existing_map.setdefault(id_key, [])
-            global_max = max((item[0] for item in known_all), default=0)
-            basis_chain = [item for item in known_all if item[2] == rec_basis]
-
-            if not basis_chain:
-                target_ver = global_max + 1
-                known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
+            # TD-P2-03: O(batch_size) 增量版本索引查询
+            idx_versions = self.store.index_store.load_versions_for_events(me_keys)
+            existing_map: dict[tuple[Any, ...], list[tuple[int, tuple[Any, ...], str, datetime]]] = {}
+            if idx_versions:
+                for rec, mk in zip(final_candidates, me_keys):
+                    sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
+                    id_key = (rec["event_time"], sub)
+                    if mk in idx_versions and id_key not in existing_map:
+                        existing_map[id_key] = list(idx_versions[mk])
             else:
-                # 按首次观察时间升序确定历史版本时间边界
-                basis_sorted = sorted(basis_chain, key=lambda x: (x[3], x[0]))
-                exact_match = next((item for item in basis_sorted if item[3] == rec_rx), None)
-                if exact_match is not None:
-                    v_k, sig_k, _, _ = exact_match
-                    if sig_k != biz_sig:
-                        raise DataConflictError(
-                            f"同一接收时间 ({rec_rx.isoformat()}) 存在不同业务内容冲突（历史版本 v{v_k}）"
-                        )
-                    assigned_versions.append(f"v{v_k}")
-                    continue
-
-                earliest_ver, earliest_sig, _, earliest_rx = basis_sorted[0]
-                latest_ver, latest_sig, _, latest_rx = basis_sorted[-1]
-
-                if rec_rx > latest_rx:
-                    if biz_sig == latest_sig:
-                        assigned_versions.append(f"v{latest_ver}")
-                        continue
-                    target_ver = global_max + 1
-                    known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
-                elif rec_rx < earliest_rx:
-                    if (
-                        len(basis_sorted) == 1
-                        and biz_sig == earliest_sig
-                        and rec_basis != AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
-                    ):
-                        # 单一版本更早可信观察证据：保留同版本更早 received_time
-                        target_ver = earliest_ver
-                        for idx, item in enumerate(known_all):
-                            if item[0] == earliest_ver:
-                                known_all[idx] = (earliest_ver, earliest_sig, rec_basis, rec_rx)
-                                break
-                    else:
-                        raise DataConflictError(
-                            f"反序导入冲突：新记录 received_time ({rec_rx.isoformat()}) 早于已有历史版本，无法可靠判定修订归属"
-                        )
-                else:
-                    # rec_rx 落入历史区间 [rx_i, rx_{i+1})：仅当与当时生效版本内容一致时视为历史重放幂等
-                    owner_item = basis_sorted[0]
-                    for item in basis_sorted:
-                        if item[3] <= rec_rx:
-                            owner_item = item
-                        else:
-                            break
-                    v_i, sig_i, _, _ = owner_item
-                    if biz_sig == sig_i:
-                        assigned_versions.append(f"v{v_i}")
-                        continue
-                    raise DataConflictError(
-                        f"反序导入冲突：received_time ({rec_rx.isoformat()}) 落入历史版本 v{v_i} 区间但业务内容不一致，禁止改写后续版本时间边界"
+                # 仅在索引尚未建立且存在旧 Parquet 文件时做兼容扫描
+                base_dir = self.store.parquet_root / exchange / norm_mtype / norm_sym / data_type / timeframe
+                if base_dir.exists() and list(base_dir.glob("*/part_*.parquet")):
+                    existing_map = self._load_existing_versions(
+                        exchange=exchange, market_type=norm_mtype, symbol=norm_sym,
+                        data_type=data_type, timeframe=timeframe,
                     )
 
-            target_ver_str = f"v{target_ver}"
-            clean_row = dict(rec)
-            clean_row["data_version"] = target_ver_str
-            clean_row.pop("data_version_num", None)
-            clean_row.pop("content_hash", None)
-            clean_row.pop("revision_id", None)
-            normalized = validate_market_row(data_type, clean_row)
-            to_append.append(normalized)
-            assigned_versions.append(target_ver_str)
+            to_append: list[dict[str, Any]] = []
+            assigned_versions: list[str] = []
 
-        if not to_append:
+            for rec, obs_item in zip(final_candidates, obs_checks):
+                oid = obs_item[0]
+                if oid in idempotent_oids:
+                    existing_obs = self.store.index_store.get_observation(oid)
+                    if existing_obs is not None:
+                        assigned_versions.append(f"v{existing_obs['data_version_num']}")
+                        continue
+
+                sub = rec.get("rate_kind", "") if data_type == "funding_rate" else ""
+                id_key = (rec["event_time"], sub)
+                biz_sig = self._business_signature(data_type, rec)
+                rec_basis = rec["availability_basis"]
+                rec_rx = rec["received_time"]
+
+                known_all = existing_map.setdefault(id_key, [])
+                global_max = max((item[0] for item in known_all), default=0)
+                basis_chain = [item for item in known_all if item[2] == rec_basis]
+
+                if not basis_chain:
+                    target_ver = global_max + 1
+                    known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
+                else:
+                    basis_sorted = sorted(basis_chain, key=lambda x: (x[3], x[0]))
+                    exact_match = next((item for item in basis_sorted if item[3] == rec_rx), None)
+                    if exact_match is not None:
+                        v_k, sig_k, _, _ = exact_match
+                        if sig_k != biz_sig:
+                            raise DataConflictError(
+                                f"同一接收时间 ({rec_rx.isoformat()}) 存在不同业务内容冲突（历史版本 v{v_k}）"
+                            )
+                        assigned_versions.append(f"v{v_k}")
+                        continue
+
+                    earliest_ver, earliest_sig, _, earliest_rx = basis_sorted[0]
+                    latest_ver, latest_sig, _, latest_rx = basis_sorted[-1]
+
+                    if rec_rx > latest_rx:
+                        if biz_sig == latest_sig:
+                            assigned_versions.append(f"v{latest_ver}")
+                            continue
+                        target_ver = global_max + 1
+                        known_all.append((target_ver, biz_sig, rec_basis, rec_rx))
+                    elif rec_rx < earliest_rx:
+                        if (
+                            len(basis_sorted) == 1
+                            and biz_sig == earliest_sig
+                            and rec_basis != AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value
+                        ):
+                            target_ver = earliest_ver
+                            for idx, item in enumerate(known_all):
+                                if item[0] == earliest_ver:
+                                    known_all[idx] = (earliest_ver, earliest_sig, rec_basis, rec_rx)
+                                    break
+                        else:
+                            raise DataConflictError(
+                                f"反序导入冲突：新记录 received_time ({rec_rx.isoformat()}) 早于已有历史版本，无法可靠判定修订归属"
+                            )
+                    else:
+                        owner_item = basis_sorted[0]
+                        for item in basis_sorted:
+                            if item[3] <= rec_rx:
+                                owner_item = item
+                            else:
+                                break
+                        v_i, sig_i, _, _ = owner_item
+                        if biz_sig == sig_i:
+                            assigned_versions.append(f"v{v_i}")
+                            continue
+                        raise DataConflictError(
+                            f"反序导入冲突：received_time ({rec_rx.isoformat()}) 落入历史版本 v{v_i} 区间但业务内容不一致，禁止改写后续版本时间边界"
+                        )
+
+                target_ver_str = f"v{target_ver}"
+                clean_row = dict(rec)
+                clean_row["data_version"] = target_ver_str
+                clean_row.pop("data_version_num", None)
+                clean_row.pop("content_hash", None)
+                clean_row.pop("revision_id", None)
+                normalized = validate_market_row(data_type, clean_row)
+                to_append.append(normalized)
+                assigned_versions.append(target_ver_str)
+
+            if not to_append:
+                return {
+                    "written_paths": [],
+                    "unfinalized_updated": unfinalized_updated,
+                    "assigned_versions": assigned_versions,
+                }
+
+            written_paths = self.store.append_market_data_batch(
+                exchange=exchange,
+                market_type=norm_mtype,
+                symbol=norm_sym,
+                data_type=data_type,
+                timeframe=timeframe,
+                rows=to_append,
+            )
             return {
-                "written_paths": [],
+                "written_paths": written_paths,
                 "unfinalized_updated": unfinalized_updated,
                 "assigned_versions": assigned_versions,
             }
-
-        written_paths = self.store.append_market_data_batch(
-            exchange=exchange,
-            market_type=market_type,
-            symbol=symbol,
-            data_type=data_type,
-            timeframe=timeframe,
-            rows=to_append,
-        )
-        return {
-            "written_paths": written_paths,
-            "unfinalized_updated": unfinalized_updated,
-            "assigned_versions": assigned_versions,
-        }
