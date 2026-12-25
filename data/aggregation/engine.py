@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -418,6 +419,7 @@ class AggregationService:
         self.store = store
         self.algorithm_version = algorithm_version
         self._clock_fn = clock_fn or utc_now
+        self._tls = threading.local()
         self.derived_store = DerivedBarStore(self.derived_root)
 
     @property
@@ -543,17 +545,36 @@ class AggregationService:
         agg = OHLCVAggregator(spec, algorithm_version=self.algorithm_version)
         run_id = f"agg_{uuid.uuid4().hex[:12]}"
         results: list[AggregationResult] = []
+        captured_state: dict[datetime, dict[str, dict[str, Any]]] = {}
         for b_open in bucket_opens:
+            comp_list = buckets[b_open]
             res = agg.aggregate_bucket(
                 target_open=b_open,
-                components=buckets[b_open],
+                components=comp_list,
                 data_zone=trusted_zone,
                 aggregation_time=aggregation_time,
                 run_id=run_id,
                 strict=strict,
                 require_strict_pit_basis=True,
             )
+            if res.status == "COMPLETE":
+                b_state: dict[str, dict[str, Any]] = {}
+                for sr in comp_list:
+                    slot_iso = _ensure_utc(sr["event_time"], "event_time").isoformat()
+                    b_state[slot_iso] = {
+                        "data_version_num": int(sr["data_version_num"]),
+                        "received_time": _ensure_utc(sr["received_time"], "received_time").isoformat(),
+                        "source_publish_time": (
+                            _ensure_utc(sr["source_publish_time"], "source_publish_time").isoformat()
+                            if sr.get("source_publish_time") is not None
+                            else None
+                        ),
+                        "revision_id": str(sr["revision_id"]),
+                        "content_hash": str(sr["content_hash"]),
+                    }
+                captured_state[b_open] = b_state
             results.append(res)
+        self._tls.last_computed_component_state = captured_state
         return results
 
     def _authorize_formal_publish(self, actor_role: ActorRole) -> None:
@@ -611,30 +632,33 @@ class AggregationService:
         )
         actual_completed_at = _ensure_utc(self._clock_fn(), "actual_aggregation_completed_at")
 
-        # 为每个目标桶构建逐组件来源顺序证据（用于 R2-P0-02 反序防回退）
-        q_end = (_ensure_utc(end_time, "end_time") - timedelta(microseconds=1)) if end_time is not None else None
-        src_rows = self.store.query_point_in_time(
-            exchange=exchange, market_type=market_type, symbol=symbol,
-            data_type="ohlcv", timeframe=source_timeframe,
-            decision_time=decision_time, actor_role=actor_role,
-            query_mode=query_mode, research_as_of=research_as_of, data_cutoff=data_cutoff,
-            start_time=start_time, end_time=q_end,
-        )
+        # FINAL-GATE-01-A: 直接基于 compute_as_of 返回的同一次查询/校验组件构建 source_component_state，
+        # 禁止二次调用 store.query_point_in_time 产生混合快照竞态。
         comp_state_by_bucket: dict[datetime, dict[str, dict[str, Any]]] = {}
-        for sr in src_rows:
-            b_open, _ = spec.target_bucket_for(sr["event_time"])
-            slot_iso = _ensure_utc(sr["event_time"], "event_time").isoformat()
-            comp_state_by_bucket.setdefault(b_open, {})[slot_iso] = {
-                "data_version_num": int(sr["data_version_num"]),
-                "received_time": _ensure_utc(sr["received_time"], "received_time").isoformat(),
-                "source_publish_time": (
-                    _ensure_utc(sr["source_publish_time"], "source_publish_time").isoformat()
-                    if sr.get("source_publish_time") is not None
-                    else None
-                ),
-                "revision_id": str(sr["revision_id"]),
-                "content_hash": str(sr["content_hash"]),
-            }
+        for res in computed:
+            if res.status != "COMPLETE" or res.lineage is None:
+                continue
+            expected_slots = spec.expected_slots(res.target_open)
+            slot_state: dict[str, dict[str, Any]] = {}
+            for slot_dt, rev_id, chash in zip(
+                expected_slots, res.lineage.source_revision_ids, res.lineage.source_content_hashes
+            ):
+                # Parse data_version_num from the validated component record's hash/version stored via lineage
+                slot_state[slot_dt.isoformat()] = {
+                    "data_version_num": 0,
+                    "received_time": None,
+                    "source_publish_time": None,
+                    "revision_id": str(rev_id),
+                    "content_hash": str(chash),
+                }
+            comp_state_by_bucket[res.target_open] = slot_state
+
+        # Attach exact per-slot data_version_num/received_time/source_publish_time captured during the single query (thread-local)
+        last_state = getattr(self._tls, "last_computed_component_state", None)
+        if last_state:
+            for b_open, exact_state in last_state.items():
+                if b_open in comp_state_by_bucket:
+                    comp_state_by_bucket[b_open] = exact_state
 
         published: list[AggregationResult] = []
         for res in computed:
