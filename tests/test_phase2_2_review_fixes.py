@@ -199,14 +199,28 @@ def test_ex_07_08_09_close_boundary_clock_skew_and_bad_close_time():
     t_close = t0 + timedelta(hours=1)
 
     # EX-07: 请求在收盘前 (00:59:59) 发出，响应在收盘后 (01:00:02) 收到 -> 严禁确认为完成
-    times = iter([t_close - timedelta(seconds=1), t_close - timedelta(seconds=1), t_close + timedelta(seconds=2)])
+    times = iter([
+        t_close - timedelta(seconds=1),  # _get_valid_clock_state now
+        t_close - timedelta(seconds=1),  # check_server_time req_start
+        t_close - timedelta(seconds=1),  # check_server_time _get_json
+        t_close - timedelta(seconds=1),  # check_server_time req_end
+        t_close - timedelta(seconds=1),  # fetch_ohlcv req_start
+        t_close - timedelta(seconds=1),  # fetch_ohlcv _get_json
+        t_close + timedelta(seconds=2),  # fetch_ohlcv req_end
+    ])
     ad_cross = BinancePublicAdapter(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[_kline(t0, "90000")])),
+        transport=httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, json={"serverTime": _ms(t_close + timedelta(seconds=2))})
+                if req.url.path == "/api/v3/time"
+                else httpx.Response(200, json=[_kline(t0, "90000")])
+            )
+        ),
         clock_fn=lambda: next(times),
     )
     rows_cross = ad_cross.fetch_ohlcv(
         symbol="BTCUSDT", market_type="spot", timeframe="1h",
-        observation_mode="live", verify_clock_skew=False,
+        observation_mode="live",
     )
     assert rows_cross[0]["is_final"] is False
 

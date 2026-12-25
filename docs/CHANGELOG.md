@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-dev] - 2026-12-25 (PHASE 2.3 历史行情下载与增量补齐)
+- 新增 `data/storage/index_store.py` (`PartitionIndexStore`)：建立四重身份（`market_event_key`、`observation_id`、`revision_index`、`batch_manifest`）增量索引与可重入单分区并发互斥锁（`RLock` + `fcntl.flock`），正式关闭 `TD-P2-03` 与 `TD-P2-04`。
+- 新增 `data/collectors/rate_limiter.py` (`SharedWeightRateLimiter`)：多任务共享请求权重滑动窗口、响应头权重对齐与冷却同步。
+- 新增 `data/historical/downloader.py` (`BackfillCheckpointStore`、`HistoricalBackfillDownloader`)：受控时间区间分页、限流/异常断点续传、幂等重放、缺失检测与定向增量补齐（严禁静默填补）及 SHA-256 归档完整性校验。
+- 落地 `R3-P1-01`：`BinancePublicAdapter` 禁止正式 `live` 入口关闭时钟保护，历史回补近收盘边界采用保守安全截止。
+- 新增 `tests/test_phase2_3_historical_backfill.py`，全量 `115 passed`（91% 覆盖率）。
+
 ## [0.2.2-accepted] - 2026-12-25 (PHASE 2.2 正式验收 & PHASE 2.3 授权)
 - PHASE 2.2 独立第四次增量源码 Review 结论：`APPROVED WITH NON-BLOCKING COMMENTS`（基线 `2d7790c4fed222d4db5586fb4656872cc17fd33b`，CI Run `51709571812`）。
 - 正式授权进入 PHASE 2.3（历史行情下载与增量补齐），并纳入 `TD-P2-04` 完整原始观察身份受控索引强制前置要求。
