@@ -372,8 +372,9 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("FundingRateRecord 仅适用于 perp 永续合约市场")
         if self.rate_kind == "SETTLED" and self.available_time < self.event_time:
             raise DataContractError("SETTLED 资金费率不得早于结算时间 event_time 对外可用")
+        # R3-P1-02: 严禁仅根据 timeframe 隐式生成 CONFIRMED；缺省一律保守标为 UNKNOWN
         if self.funding_interval_status is None:
-            self.funding_interval_status = "UNKNOWN" if self.timeframe == "unknown" else "CONFIRMED"
+            self.funding_interval_status = "UNKNOWN"
         else:
             norm_st = self.funding_interval_status.strip().upper()
             if norm_st not in {"CONFIRMED", "ESTIMATED", "UNKNOWN"}:
@@ -383,6 +384,18 @@ class FundingRateRecord(BaseMarketRecord):
             raise DataContractError("timeframe='unknown' 时 funding_interval_status 必须为 UNKNOWN")
         if self.funding_interval_status == "UNKNOWN" and self.funding_interval_hours is not None:
             raise DataContractError("未知周期不得保留非空 funding_interval_hours")
+        if self.funding_interval_status == "CONFIRMED" and self.funding_interval_hours is None:
+            raise DataContractError("CONFIRMED 周期必须显式提供 funding_interval_hours")
+        if (
+            self.timeframe != "unknown"
+            and self.timeframe.endswith("h")
+            and self.timeframe[:-1].isdigit()
+            and self.funding_interval_hours is not None
+            and f"{self.funding_interval_hours}h" != self.timeframe
+        ):
+            raise DataContractError(
+                f"timeframe ({self.timeframe}) 与 funding_interval_hours ({self.funding_interval_hours}) 冲突"
+            )
         _finalize_derived_identity(self)
         return self
 
@@ -522,7 +535,15 @@ def compute_business_signature(data_type: str, rec: dict[str, Any]) -> tuple[Any
             rec["is_final"],
         )
     if dtype == "funding_rate":
-        return (rec["funding_rate"], rec["rate_kind"], rec["is_final"])
+        return (
+            rec["funding_rate"],
+            rec["rate_kind"],
+            rec["is_final"],
+            rec.get("next_funding_time"),
+            rec.get("funding_interval_hours"),
+            rec.get("funding_interval_status"),
+            rec.get("timeframe"),
+        )
     if dtype == "spread":
         return (rec["bid_price"], rec["ask_price"], rec["is_final"])
     return (rec["content_hash"],)
