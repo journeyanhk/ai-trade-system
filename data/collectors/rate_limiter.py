@@ -126,11 +126,19 @@ class SharedWeightRateLimiter:
             wait_sec = 0.0
             with self._lock:
                 now = self._clock_fn()
-                cd = self._cooldowns.get(scope)
+                cd_sc = self._cooldowns.get(scope)
+                cd_glob = self._cooldowns.get("__ip_global__")
+                if cd_sc is None:
+                    cd = cd_glob
+                elif cd_glob is None:
+                    cd = cd_sc
+                else:
+                    cd = max(cd_sc, cd_glob)
                 if cd is not None and now < cd:
                     rem = (cd - now).total_seconds()
+                    reason = "全局 IP 冷却" if (cd_glob is not None and cd == cd_glob) else f"[{scope}] 局部冷却"
                     raise SharedRateLimitExceededError(
-                        f"共享限频器 [{scope}] 处于冷却状态至 {cd.isoformat()} (剩余 {rem:.1f}s)"
+                        f"共享限频器处于 {reason} 状态至 {cd.isoformat()} (剩余 {rem:.1f}s)"
                     )
                 now_ts = now.timestamp()
                 cur_bucket = int(now_ts // self.window_seconds)

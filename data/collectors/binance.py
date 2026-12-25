@@ -192,7 +192,7 @@ class BinancePublicAdapter(ExchangeAdapter):
                     until_dt = self._clock_fn() + timedelta(seconds=cooldown_sec)
                     self.cooldown_until = until_dt
                     if self._rate_limiter is not None:
-                        self._rate_limiter.set_cooldown(until_dt, scope=scope)
+                        self._rate_limiter.set_cooldown(until_dt, scope=scope, ip_global=True)
                     raise ExchangeRateLimitError(
                         f"Binance 触发 HTTP 418 IP 封禁预警，进入 {cooldown_sec}s 冷却受限状态: {path}"
                     )
