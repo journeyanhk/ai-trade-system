@@ -47,6 +47,40 @@ class FundingCostEligibility(str, Enum):
     FUTURE_REFERENCE_PRICE = "FUTURE_REFERENCE_PRICE"
     INELIGIBLE_SOURCE = "INELIGIBLE_SOURCE"
     UNTRUSTED_REFERENCE_PRICE_SOURCE = "UNTRUSTED_REFERENCE_PRICE_SOURCE"
+    MISSING_POSITION_IDENTITY = "MISSING_POSITION_IDENTITY"
+    STALE_REFERENCE_PRICE = "STALE_REFERENCE_PRICE"
+    BAD_DATA_QUALITY = "BAD_DATA_QUALITY"
+
+
+INVALID_DATA_QUALITIES = frozenset({"CORRUPT", "INCOMPLETE", "FAILED", "INVALID", "BAD"})
+VALID_POSITION_SIDES = frozenset({"LONG", "SHORT", "FLAT"})
+
+
+def _require_strict_positive_int(val: Any, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise DataContractError(
+            f"R3-P0-02: {field_name} 必须为严格正整数（拒绝 bool/float/Decimal/str），收到 {val!r}"
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class OpeningFlatProof:
+    """R3-P0-03-C: 受控初始空仓证明对象（禁止仅凭无来源布尔值假造 verified_opening_flat）。"""
+
+    proof_id: str
+    exchange: str
+    market_type: str
+    symbol: str
+    effective_from: datetime
+    source: str
+
+    def __post_init__(self) -> None:
+        if not self.proof_id.strip() or not self.source.strip():
+            raise DataContractError("R3-P0-03: OpeningFlatProof 必须包含非空 proof_id 与 source")
+        if not self.exchange.strip() or not self.market_type.strip() or not self.symbol.strip():
+            raise DataContractError("R3-P0-03: OpeningFlatProof 必须绑定完整 exchange/market_type/symbol")
+        object.__setattr__(self, "effective_from", _require_utc(self.effective_from, "effective_from"))
 
 
 @dataclass(frozen=True)
@@ -76,8 +110,7 @@ class FundingSettlementEvent:
         object.__setattr__(self, "information_available_time", _require_utc(self.information_available_time, "information_available_time"))
         if self.settlement_price_time is not None:
             object.__setattr__(self, "settlement_price_time", _require_utc(self.settlement_price_time, "settlement_price_time"))
-        if self.funding_revision_num < 1:
-            raise DataContractError(f"funding_revision_num 必须为正整数: {self.funding_revision_num}")
+        _require_strict_positive_int(self.funding_revision_num, "funding_revision_num")
         object.__setattr__(self, "settled_funding_rate", to_decimal(self.settled_funding_rate, field_name="settled_funding_rate"))
         if self.settlement_reference_price is not None:
             object.__setattr__(
@@ -111,6 +144,8 @@ class FundingPositionSnapshot:
             raise DataContractError(f"当前线性 USDT 永续仅支持 BASE 数量单位，拒绝 {self.quantity_unit!r}")
         if self.position_side is not None:
             side = self.position_side.strip().upper()
+            if side not in VALID_POSITION_SIDES:
+                raise DataContractError(f"R3-P0-03: 非法 position_side={self.position_side!r}，仅允许 LONG/SHORT/FLAT 或 None")
             if (side == "LONG" and qty < Decimal("0")) or (side == "SHORT" and qty > Decimal("0")) or (side == "FLAT" and qty != Decimal("0")):
                 raise ValueError(f"position_side={side} 与 signed_quantity={qty} 方向冲突")
             object.__setattr__(self, "position_side", side)
@@ -242,6 +277,7 @@ class FundingCashflowCalculator:
         position: FundingPositionSnapshot,
         accounting_recorded_time: datetime | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
+        max_price_age_seconds: float | None = None,
     ) -> FundingCostResult:
         mode = str(calculation_mode).strip().upper()
         if mode not in VALID_CALCULATION_MODES:
@@ -286,11 +322,20 @@ class FundingCashflowCalculator:
         allowed_bases = ALLOWED_BASES_BY_MODE[mode]
         if event.availability_basis not in allowed_bases:
             return _reject(FundingCostEligibility.INELIGIBLE_SOURCE)
-        if position.exchange is not None and position.exchange.strip().lower() != event.exchange.strip().lower():
+        if str(event.data_quality).strip().upper() in INVALID_DATA_QUALITIES:
+            return _reject(FundingCostEligibility.BAD_DATA_QUALITY)
+        if (
+            not position.exchange
+            or not position.market_type
+            or not position.symbol
+            or not position.position_snapshot_identity
+        ):
+            return _reject(FundingCostEligibility.MISSING_POSITION_IDENTITY)
+        if position.exchange.strip().lower() != event.exchange.strip().lower():
             return _reject(FundingCostEligibility.INSTRUMENT_MISMATCH)
-        if position.market_type is not None and position.market_type.strip().lower() != event.market_type.strip().lower():
+        if position.market_type.strip().lower() != event.market_type.strip().lower():
             return _reject(FundingCostEligibility.INSTRUMENT_MISMATCH)
-        if position.symbol is not None and position.symbol.strip().upper() != event.symbol.strip().upper():
+        if position.symbol.strip().upper() != event.symbol.strip().upper():
             return _reject(FundingCostEligibility.INSTRUMENT_MISMATCH)
         if position.snapshot_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_POSITION)
@@ -312,6 +357,10 @@ class FundingCashflowCalculator:
             return _reject(FundingCostEligibility.UNTRUSTED_REFERENCE_PRICE_SOURCE)
         if event.settlement_price_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_REFERENCE_PRICE)
+        if max_price_age_seconds is not None:
+            age_sec = (event.settlement_time - event.settlement_price_time).total_seconds()
+            if age_sec > max_price_age_seconds:
+                return _reject(FundingCostEligibility.STALE_REFERENCE_PRICE)
 
         # 精确 Decimal 公式：不重复乘杠杆，不重复乘周期小时数
         notional = abs(position.signed_quantity) * event.settlement_reference_price
@@ -408,6 +457,7 @@ class FundingCashflowCalculator:
         events: Sequence[FundingSettlementEvent],
         position_snapshots: Sequence[FundingPositionSnapshot],
         opening_position_flat: bool = False,
+        opening_flat_proof: OpeningFlatProof | None = None,
         calculation_mode: str = "OBSERVED_SETTLEMENT",
         context_id: str = "default",
     ) -> list[tuple[FundingCostResult, Decimal]]:
@@ -420,17 +470,27 @@ class FundingCashflowCalculator:
         sorted_pos = sorted(position_snapshots, key=lambda p: p.snapshot_time)
         out: list[tuple[FundingCostResult, Decimal]] = []
         for ev in sorted_events:
-            # 仅匹配同标的持仓快照（若快照携带标的身份字段）
+            # 仅匹配同标的持仓快照（严禁通配符持仓应用于任意交易对）
             candidates = [
                 p
                 for p in sorted_pos
                 if p.snapshot_time <= ev.settlement_time
-                and (p.exchange is None or p.exchange.strip().lower() == ev.exchange.strip().lower())
-                and (p.market_type is None or p.market_type.strip().lower() == ev.market_type.strip().lower())
-                and (p.symbol is None or p.symbol.strip().upper() == ev.symbol.strip().upper())
+                and p.exchange is not None
+                and p.market_type is not None
+                and p.symbol is not None
+                and p.exchange.strip().lower() == ev.exchange.strip().lower()
+                and p.market_type.strip().lower() == ev.market_type.strip().lower()
+                and p.symbol.strip().upper() == ev.symbol.strip().upper()
             ]
             if not candidates:
-                if not opening_position_flat:
+                proof_matches = (
+                    opening_flat_proof is not None
+                    and opening_flat_proof.exchange.strip().lower() == ev.exchange.strip().lower()
+                    and opening_flat_proof.market_type.strip().lower() == ev.market_type.strip().lower()
+                    and opening_flat_proof.symbol.strip().upper() == ev.symbol.strip().upper()
+                    and opening_flat_proof.effective_from <= ev.settlement_time
+                )
+                if not proof_matches:
                     missing_res = FundingCostResult(
                         calculation_status=FundingCostEligibility.MISSING_POSITION_EVIDENCE,
                         funding_cashflow=None,
@@ -455,20 +515,32 @@ class FundingCashflowCalculator:
                     out.append((missing_res, Decimal("0")))
                     continue
                 pos = FundingPositionSnapshot(
-                    position_snapshot_identity="verified_opening_flat",
+                    position_snapshot_identity=f"opening_flat:{opening_flat_proof.proof_id}",
                     snapshot_time=ev.settlement_time,
                     signed_quantity=Decimal("0"),
                     position_side="FLAT",
                     boundary_order_verified=True,
+                    exchange=ev.exchange,
+                    market_type=ev.market_type,
+                    symbol=ev.symbol,
                 )
             else:
                 latest_ts = candidates[-1].snapshot_time
                 same_ts = [p for p in candidates if p.snapshot_time == latest_ts]
                 if len(same_ts) > 1:
-                    distinct_states = {(p.signed_quantity, p.position_side) for p in same_ts}
+                    # R3-P0-03-E: 顺序无关冲突检测（包含数量、方向、边界顺序验证标记）
+                    distinct_states = {
+                        (
+                            p.signed_quantity,
+                            p.position_side,
+                            p.boundary_order_verified,
+                            p.is_boundary_ambiguous,
+                        )
+                        for p in same_ts
+                    }
                     if len(distinct_states) > 1:
                         raise DataConflictError(
-                            f"R2-P0-03: 同一结算事件 {ev.funding_event_identity} 在 {latest_ts.isoformat()} 存在冲突的同刻持仓快照"
+                            f"R3-P0-03: 同一结算事件 {ev.funding_event_identity} 在 {latest_ts.isoformat()} 存在冲突的同刻持仓快照"
                         )
                 pos = same_ts[-1]
             out.append(

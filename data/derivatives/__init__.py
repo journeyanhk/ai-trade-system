@@ -9,6 +9,7 @@ from data.derivatives.cashflow import (
     FundingPositionSnapshot,
     FundingSettlementEvent,
     FundingSettlementEventFactory,
+    OpeningFlatProof,
     TRUSTED_SETTLEMENT_PRICE_SOURCES,
     VALID_CALCULATION_MODES,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "MarkPriceSnapshotRecord",
     "OIGapStatus",
     "OpenInterestRecord",
+    "OpeningFlatProof",
     "PremiumIndexRecord",
     "PriceReferenceBarRecord",
     "TRUSTED_SETTLEMENT_PRICE_SOURCES",
