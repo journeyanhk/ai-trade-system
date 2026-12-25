@@ -8,6 +8,6 @@
 | **PHASE 2.1**：数据契约及 Point-in-Time | **APPROVED** (`2c89d5a`) | 2026-12-22 | CI Run `51053845764` 全绿，`87 passed` |
 | **PHASE 2.2**：交易所公开行情适配器 | **APPROVED WITH NON-BLOCKING COMMENTS** (`2d7790c`) | 2026-12-25 | CI Run `51709571812` 全绿，`110 passed`（92%） |
 | **PHASE 2.3**：历史行情下载与增量补齐 | **APPROVED WITH NON-BLOCKING COMMENTS (`2f695ce`)** | 2026-12-25 | CI Run `51736996837` 全绿，`140 passed`（90%） |
-| **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **已完成二次审查限定整改（待第三次独立增量 Review）** | 2026-12-25 | `MTF-R2-01`~`12` 全绿，全量 `161 passed`（90%） |
+| **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **已完成最终关闭门槛 (`FINAL-GATE-01/02`，待最终复核)** | 2026-12-25 | `MTF-FINAL-01`~`06` 全绿，全量 `167 passed`（90%） |
 | **PHASE 2.5–2.7**：数据中心后续子阶段 | 未开始 | — | 等待阶段审批 |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |

@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.4-final-gates] - 2026-12-25 (PHASE 2.4 最终关闭门槛)
+- `FINAL-GATE-01-A`：`materialize_derived_bars()` 通过 `threading.local()` 复用单次来源快照（消除二次查询竞态）；`DerivedBarStore._validate_source_component_state()` 严格校验槽位数、`revision_id`/`content_hash` 与重算 `source_digest`。
+- `FINAL-GATE-01-B`：旧库缺失 `source_state_json` 保守拒绝（`MIGRATION_REQUIRED`），候选槽位缺失/不一致及同来源版本异值（无论早/同/晚）一律拒绝。
+- `FINAL-GATE-02`：`published_at` 移至文件锁 + SQLite `BEGIN IMMEDIATE` + 冲突预检查完成后取得（事务内最终发布准备时刻），真实锁与写事务竞争均验证不可倒填。
+- 新增 `MTF-FINAL-01`~`06` 并补强 `MTF-R2-05`（子进程重启精确逐字段比对）与 `MTF-R2-06`（血缘表零新增断言），登记 `TD-P2-05`；全量 `167 passed`（90% 覆盖率）。
+
 ## [0.2.4-patch2] - 2026-12-25 (PHASE 2.4 二次独立审查限定整改)
 - `R2-P0-01`：纠正 `materialize_derived_bars()` 取时顺序（先计算后取 `actual_completed_at`，获取发布锁后再取 `published_at`），禁止锁等待期间倒填可用时间。
 - `R2-P0-02`：持久化逐组成 `source_state_json`，拦截反序物化回退权威来源状态（同时兼容 `A1→B→A2` 及精确重放幂等）。

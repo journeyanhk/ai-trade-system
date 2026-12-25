@@ -29,7 +29,7 @@
 ## 三、SECOND INDEPENDENT SOURCE REVIEW (R2 限定整改)
 
 - **二次审查基线**：`5fe39914a491df0c0545f3556a07fb8065fb04cf`
-- **复现测试提交**：`tests/test_phase2_4_second_review.py`（修复前 `MTF-R2-01`~`12`：**11 failed, 1 passed**）
+- **复现测试提交**：`tests/test_phase2_4_second_review.py`（Commit `639e06a318824f8133a241fbb81ac2de6aabb8b4`，修复前 `MTF-R2-01`~`12`：**11 failed, 1 passed**）
 
 | 编号 | 核心整改内容 | 对应测试断言 | 状态 |
 | :--- | :--- | :--- | :--- |
@@ -45,3 +45,24 @@
 - **FAIL / SKIPPED**：`0` / `0`（PG16 由 GitHub Actions CI 零跳过执行）。
 - **NOT RUN**：`100,000` / `1,000,000` 根规模离线压测（正式全量归档前门槛）；多年实盘历史全量下载；跨进程共享 HTTP 权重预算。
 - **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.4 第三次独立增量源码 Review 复核。
+
+## 四、THIRD INDEPENDENT SOURCE REVIEW (FINAL LIMITED ACCEPTANCE GATES)
+
+- **三次审查基线**：`fba91dbda32237341156a15a70019231ed67d943`
+- **复现测试提交**：`tests/test_phase2_4_final_gates.py`（修复前 `MTF-FINAL-01`~`06`：**5 failed, 1 passed in 1.34s**）
+
+| 编号 | 核心整改内容 | 对应测试断言 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **FINAL-GATE-01-A** | `materialize_derived_bars()` 消除二次 `store.query_point_in_time()` 调用，改为经 `threading.local()` 复用单次查询/校验组件构造 `source_component_state`；`DerivedBarStore._validate_source_component_state()` 在事务前严格校验槽位数、`revision_id`/`content_hash` 列表及重算 `source_digest` | `MTF-FINAL-01`（T1 计算 A 后补入同截止 B，T2 发布 B 后 T1 抛 `DataConflictError`，权威 `source_state_json` 与 B 血缘一致）, `MTF-FINAL-02`（缺失/缺槽/错 revision_id/错 content_hash/错 digest 均抛 `DataContractError` 且零写入） | PASS |
+| **FINAL-GATE-01-B** | `_assert_not_regressing_source_state()` 移除缺证据跳过逻辑：候选证据缺失抛 `DataContractError`，旧库已有版本缺 `source_state_json` 保守抛 `DataConflictError("MIGRATION_REQUIRED: ...")`，槽位集合不一致抛 `DataConflictError`，同组件同版本号但 `content_hash`/`revision_id` 不同无论时间早/同/晚均抛 `DataConflictError` | `MTF-FINAL-03`（模拟旧库 `source_state_json=NULL` 重启两次均抛 `MIGRATION_REQUIRED` 且原 B 保留）, `MTF-FINAL-04`（早/同/晚均抛 `DataConflictError`） | PASS |
+| **FINAL-GATE-02** | `DerivedBarStore.publish_revision()` 将 `published_at` 取时严格移至文件锁 + SQLite `BEGIN IMMEDIATE` + 冲突预检查全部完成之后（`published_at` 明确定义为**事务内最终发布准备时刻**，而非数据库提交完成后的时刻） | `MTF-FINAL-05`（真实文件锁竞争推进时钟至 05:00:40，05:00:20 不可见）, `MTF-FINAL-06`（真实独立 SQLite `BEGIN IMMEDIATE` 写事务阻塞推进时钟至 05:00:50，05:00:30 不可见、05:00:50 可见） | PASS |
+
+### 加强现有测试证据
+- **`MTF-R2-05`**：全新 Python 子进程重启后逐版本精确比对 `(data_version, business_hash, source_digest, source_revision_ids, source_content_hashes, high)`。
+- **`MTF-R2-06`**：拒绝 4 类 AI 研究角色发布后额外断言 `derived_lineage_events` 记录数仍为 0。
+
+### FINAL 严格测试状态分类
+- **PASS**：本地全量单元与 SQLite 测试 **`167 passed, 0 failed, 0 skipped`（`24.72s`，`90 warnings`，覆盖率 `TOTAL 4747 460 90%`）**；`MTF-01`~`22`、`MTF-R1-01`~`20`、`MTF-R2-01`~`12` 与 `MTF-FINAL-01`~`06` 全部通过。
+- **FAIL / SKIPPED**：`0` / `0`（PG16 由 GitHub Actions CI 零跳过执行）。
+- **NOT RUN**：`100,000` / `1,000,000` 根规模离线压测（正式全量归档前门槛）；多年实盘历史全量下载；跨进程共享 HTTP 权重预算。
+- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.4 最终关闭复核。
