@@ -90,4 +90,19 @@
 | **FINAL-P1** | `backfill_jobs` 持久化 `attempt_inserted_rows`、`duplicate_hit_rows`、`pre_existing_events`、`job_committed_rows`、`archive_unique_events`；旧任务缺少 `pre_existing_events` 时明确返回 `"UNKNOWN"` | 子进程提交 3 条后在更新检查点前 `os._exit(9)`，新进程恢复后：即时返回、`get_job()`、重开 `BackfillCheckpointStore`、重复 `resume_job()` 四路径统计完全一致（`rows_written=0`, `attempt_inserted_rows=0`, `duplicate_hit_rows=3`, `job_committed_rows=3`, `archive_unique_events=3`, `cursor_time=t3`）；遗留无基线任务 `job_committed_rows == "UNKNOWN"` |
 
 - **全量验证结果**：**`137 passed, 0 failed, 0 skipped` (`21.86s`), `85 warnings`, 覆盖率 `TOTAL 4053 419 90%`**
-- **明确 `NOT RUN`**：`100,000` / `1,000,000` 规模离线压测；跨进程共享 HTTP 请求权重预算（已由 `FINAL-GATE-02` 单一正式调度进程锁替代）；多年实盘历史全量下载。
+- **明确 `NOT RUN`**：`100,000` / `1,000,000` 规模离线压测；跨进程共享 HTTP 请求权重预算（已由 `FINAL-GATE-02` / `CLOSE-02` 单一正式调度进程锁替代）；多年实盘历史全量下载。
+
+## 七、FINAL CLOSURE (CLOSE-01 / CLOSE-02 两个剩余执行路径关闭)
+
+- **固定审查基线**：`dfabdb63ccf2798e386cd954d30488c4988652c7`
+- **回归测试文件**：`tests/test_phase2_3_closure.py`
+
+| 编号 | 核心整改内容 | 具体故障场景实际断言 |
+| :--- | :--- | :--- |
+| **CLOSE-01** | `PartitionIndexStore` 新增 `get_partition_last_error()`；`rebuild_partition_index()` 在启动重建时持久化 `REBUILD_INCOMPLETE: rebuild in progress` 并在异常捕获时保留 `REBUILD_INCOMPLETE:` 前缀，确保重复调用 `normal_recovery` 或进程重启后，无完整 `commit_journal` 均持续保持 `RECOVERY_REQUIRED` 拒绝 `READY`（同时保留完好索引无 journal 不清空行为） | **`CLOSE-01-A`**：无 journal 且 `REBUILDING` 状态下连续 3 次恢复及重实例化 Store 后第 4 次恢复均抛 `RECOVERY_REQUIRED`，每次均断言 `state == "RECOVERY_REQUIRED"`、`last_error` 以 `REBUILD_INCOMPLETE:` 开头、正式 PIT 读取阻断、正式写入阻断。<br>**`CLOSE-01-B`**：独立子进程重建 Batch A+B 在 A 提交后、`os._exit(9)` 注入崩溃并移除 journal，新进程连续 2 次恢复均拒绝且正式 PIT 阻断；恢复 journal 后完整恢复 2 批 2 行 |
+| **CLOSE-02** | `FormalSchedulerLock` 写入真实 `os.getpid()` 并支持同线程重入；新增 `trusted_scheduler_lock_path(store)` 统一锁路径；`run_formal_backfill_job` 拒绝任意 `lock_path` 覆盖；`HistoricalBackfillDownloader.run_backfill()` 与 `resume_job()` 直接调用时强制获取部署级 OS 互斥锁，无 `test_mode` 绕过 | **`CLOSE-02-A`**：子进程持锁时（校验 `pid=<真实PID>`），另一调用直接执行 `run_backfill()` 与 `resume_job()` 均抛 `SchedulerAlreadyRunningError` 且 `http_calls == []`。<br>**`CLOSE-02-B`**：传入异路径 `lock_path` 被抛 `SchedulerAlreadyRunningError` 拒绝且 `http_calls == []`；持锁进程 `SIGKILL` 退出后新任务正常完成 |
+
+### 非阻断技术债务登记（延期）
+- 实时采集与历史回补并发写入时，后续通过 `job_id` 与正式批次建立精确任务归属（当前无可信基线的历史任务 `job_committed_rows` 继续明确 `"UNKNOWN"`）。
+- 正式全量归档前重新执行 `100,000` / `1,000,000` 根 Fixture 压测，统计新版本 Outbox、SQLite WAL、Journal、Parquet 及进程 RSS（`NOT RUN`）。
+- 完整快照及独立研究资格仍留待 PHASE 2.7。

@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.3-final-closure] - 2026-12-25 (PHASE 2.3 CLOSE-01/02 最终关闭)
+- `CLOSE-01`：持久化 `REBUILD_INCOMPLETE:` 标记，确保无 journal 重建中断后重复调用 `normal_recovery` 及进程重启均持续 `RECOVERY_REQUIRED` 拒绝 `READY` 与正式读写（`CLOSE-01-A`/`B`）。
+- `CLOSE-02`：`FormalSchedulerLock` 写入真实 `os.getpid()` 且支持同线程重入；`run_formal_backfill_job` 拒绝异路径 `lock_path` 覆盖；`run_backfill`/`resume_job` 直接调用同样强制获取部署级 OS 互斥锁（`CLOSE-02-A`/`B`）；全量 `140 passed`（90%）。
+
 ## [0.2.3-final-gates] - 2026-12-25 (PHASE 2.3 最终验收门槛关闭)
 - `FINAL-GATE-01`：`normal_recovery` 强制预校验 `commit_journal` 全部批次并基于稳定 `event_id` 执行 at-least-once 幂等消费，严禁半恢复误标 `READY` 或在 `REBUILDING` 中断后误信部分索引；`verify_archive_integrity()` 对已提交正式文件真实损坏持久化锁定 `RECOVERY_REQUIRED` 阻断正式读写（与孤儿/临时文件区分）。
 - `FINAL-GATE-02`：新增 `FormalSchedulerLock` 与统一正式入口 `run_formal_backfill_job`，第二调度进程在发出首个 HTTP 请求前被 OS 级非阻塞 `flock` 拒绝。
