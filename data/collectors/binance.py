@@ -15,6 +15,7 @@ import httpx
 from core.security import SecurityViolationError
 from core.time_utils import utc_now
 from data.collectors.base import ExchangeAdapter, ExchangeAdapterError, ExchangeRateLimitError
+from data.collectors.rate_limiter import SharedRateLimitExceededError, SharedWeightRateLimiter
 from data.contracts import (
     AvailabilityBasis,
     DataContractError,
@@ -79,6 +80,7 @@ class BinancePublicAdapter(ExchangeAdapter):
         close_safety_window_seconds: float = 2.0,
         proxy_url: str | None = None,
         transport: httpx.BaseTransport | None = None,
+        rate_limiter: SharedWeightRateLimiter | None = None,
         clock_fn=utc_now,
         sleep_fn=time.sleep,
         api_key: str | None = None,
@@ -95,6 +97,7 @@ class BinancePublicAdapter(ExchangeAdapter):
         self.close_safety_window_seconds = close_safety_window_seconds
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
+        self._rate_limiter = rate_limiter
         self.cooldown_until: datetime | None = None
         self.last_clock_offset_seconds: float | None = None
         self._clock_cache: dict[str, dict[str, Any]] = {}
@@ -125,7 +128,7 @@ class BinancePublicAdapter(ExchangeAdapter):
         except (ValueError, TypeError):
             return fallback
 
-    def _get_json(self, base_url: str, path: str, params: dict[str, Any] | None = None) -> Any:
+    def _get_json(self, base_url: str, path: str, params: dict[str, Any] | None = None, *, weight: int = 1) -> Any:
         now = self._clock_fn()
         if self.cooldown_until is not None and now < self.cooldown_until:
             raise ExchangeRateLimitError(
@@ -136,12 +139,22 @@ class BinancePublicAdapter(ExchangeAdapter):
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
+                if self._rate_limiter is not None:
+                    try:
+                        self._rate_limiter.acquire(weight)
+                    except SharedRateLimitExceededError as exc:
+                        raise ExchangeRateLimitError(str(exc)) from exc
                 resp = self._client.get(url, params=params)
+                if self._rate_limiter is not None:
+                    self._rate_limiter.update_from_headers(resp.headers)
                 if resp.status_code == 418:
                     cooldown_sec = self._parse_retry_after(
                         resp.headers.get("Retry-After"), self.default_418_cooldown_seconds
                     )
-                    self.cooldown_until = self._clock_fn() + timedelta(seconds=cooldown_sec)
+                    until_dt = self._clock_fn() + timedelta(seconds=cooldown_sec)
+                    self.cooldown_until = until_dt
+                    if self._rate_limiter is not None:
+                        self._rate_limiter.set_cooldown(until_dt)
                     raise ExchangeRateLimitError(
                         f"Binance 触发 HTTP 418 IP 封禁预警，进入 {cooldown_sec}s 冷却受限状态: {path}"
                     )
@@ -151,7 +164,10 @@ class BinancePublicAdapter(ExchangeAdapter):
                         self.backoff_base_seconds * (2**attempt),
                     )
                     if delay > self.max_retry_wait_seconds:
-                        self.cooldown_until = self._clock_fn() + timedelta(seconds=delay)
+                        until_dt = self._clock_fn() + timedelta(seconds=delay)
+                        self.cooldown_until = until_dt
+                        if self._rate_limiter is not None:
+                            self._rate_limiter.set_cooldown(until_dt)
                         raise ExchangeRateLimitError(
                             f"Binance HTTP 429 Retry-After ({delay}s) 超过最大等待阈值 {self.max_retry_wait_seconds}s，进入非阻塞冷却: {path}"
                         )
@@ -273,6 +289,8 @@ class BinancePublicAdapter(ExchangeAdapter):
         if start_time is not None and end_time is not None and start_time > end_time:
             raise DataContractError("start_time 不得晚于 end_time")
 
+        if observation_mode == "live" and verify_clock_skew is False:
+            raise SecurityViolationError("R3-P1-01 安全拦截：正式 live 入口禁止关闭交易所时钟保护")
         should_verify_clock = (observation_mode == "live") if verify_clock_skew is None else verify_clock_skew
         clock_trusted = True
         clock_offset = 0.0
@@ -312,23 +330,23 @@ class BinancePublicAdapter(ExchangeAdapter):
 
             # 保守完成确认：结合本地请求区间、修正后的交易所可信时间与收盘安全窗口
             if observation_mode == "live":
-                if should_verify_clock:
-                    est_server_start = req_start + timedelta(seconds=clock_offset - clock_rtt / 2.0)
-                    est_server_end = req_end + timedelta(seconds=clock_offset - clock_rtt / 2.0)
-                    safe_close = close_time + timedelta(seconds=self.close_safety_window_seconds)
-                    is_final = bool(
-                        clock_trusted
-                        and req_start >= close_time
-                        and req_end >= close_time
-                        and est_server_start >= safe_close
-                        and est_server_end >= safe_close
-                    )
-                else:
-                    is_final = bool(req_start >= close_time and req_end >= close_time)
+                est_server_start = req_start + timedelta(seconds=clock_offset - clock_rtt / 2.0)
+                est_server_end = req_end + timedelta(seconds=clock_offset - clock_rtt / 2.0)
+                safe_close = close_time + timedelta(seconds=self.close_safety_window_seconds)
+                is_final = bool(
+                    clock_trusted
+                    and req_start >= close_time
+                    and req_end >= close_time
+                    and est_server_start >= safe_close
+                    and est_server_end >= safe_close
+                )
             else:
-                # 历史回补：明显远离收盘边界 (>1h) 按历史保守完成处理；临近边界仍严格校验
+                # R3-P1-01 历史回补：明显远离收盘边界 (>1h) 按历史保守完成；临近边界采用保守安全截止
                 far_from_close = (req_start - close_time) > timedelta(hours=1)
-                is_final = bool(far_from_close or (req_start >= close_time and req_end >= close_time))
+                conservative_cutoff = close_time + timedelta(
+                    seconds=max(self.close_safety_window_seconds, self.max_clock_skew_seconds)
+                )
+                is_final = bool(far_from_close or (req_start >= conservative_cutoff and req_end >= conservative_cutoff))
 
             if not is_final:
                 basis = AvailabilityBasis.OBSERVED_LIVE.value
