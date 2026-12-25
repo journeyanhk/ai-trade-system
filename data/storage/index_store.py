@@ -142,12 +142,44 @@ class PartitionIndexStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_batch_partition
                     ON batch_manifest(partition_key, status);
+
+                CREATE TABLE IF NOT EXISTS journal_outbox (
+                    outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    exported INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_exported
+                    ON journal_outbox(exported, outbox_id);
                 """
             )
             cols = {r[1] for r in con.execute("PRAGMA table_info(revision_index)").fetchall()}
             if "last_rx" not in cols:
                 con.execute("ALTER TABLE revision_index ADD COLUMN last_rx TEXT")
-                con.execute("UPDATE revision_index SET last_rx = first_rx WHERE last_rx IS NULL")
+                # R3-P0-02: 从已有 observation_index 聚合恢复每个修订的真实 MIN/MAX received_time
+                con.execute(
+                    """
+                    UPDATE revision_index
+                    SET first_rx = COALESCE(
+                        (SELECT MIN(o.received_time) FROM observation_index o
+                         WHERE o.market_event_key = revision_index.market_event_key
+                           AND o.availability_basis = revision_index.availability_basis
+                           AND o.data_version_num = revision_index.data_version_num),
+                        first_rx
+                    ),
+                    last_rx = COALESCE(
+                        (SELECT MAX(o.received_time) FROM observation_index o
+                         WHERE o.market_event_key = revision_index.market_event_key
+                           AND o.availability_basis = revision_index.availability_basis
+                           AND o.data_version_num = revision_index.data_version_num),
+                        first_rx
+                    )
+                    WHERE last_rx IS NULL
+                    """
+                )
             con.commit()
         finally:
             con.close()
@@ -361,11 +393,63 @@ class PartitionIndexStore:
         raw_body = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
         digest = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
         line = json.dumps({"body": record, "sha256": digest}, separators=(",", ":"))
+        lock_file = self._lock_dir / "_journal.lock"
         with self._journal_lock:
-            with open(self.journal_path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            with open(lock_file, "a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    with open(self.journal_path, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+    def _enqueue_outbox(self, con: sqlite3.Connection, event_type: str, partition_key: str, payload: dict[str, Any]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        record = {"event_type": event_type, "ts": now_iso, "payload": payload}
+        raw_body = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+        digest = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
+        con.execute(
+            """
+            INSERT INTO journal_outbox (event_type, partition_key, payload_json, sha256, exported, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            """,
+            [event_type, partition_key, raw_body, digest, now_iso],
+        )
+
+    def flush_journal_outbox(self) -> int:
+        """幂等导出 SQLite 同事务持久化的待导出恢复事件至 commit_journal.jsonl。"""
+        exported = 0
+        con = self._connect()
+        try:
+            rows = con.execute(
+                "SELECT outbox_id, event_type, payload_json FROM journal_outbox WHERE exported = 0 ORDER BY outbox_id ASC"
+            ).fetchall()
+        finally:
+            con.close()
+        for oid, etype, pjson in rows:
+            body = json.loads(pjson)
+            self._append_journal(etype, body["payload"])
+            con2 = self._connect()
+            try:
+                con2.execute("UPDATE journal_outbox SET exported = 1 WHERE outbox_id = ?", [oid])
+                con2.commit()
+            finally:
+                con2.close()
+            exported += 1
+        return exported
+
+    def has_committed_batches(self, partition_key: str) -> bool:
+        con = self._connect()
+        try:
+            row = con.execute(
+                "SELECT 1 FROM logical_batches WHERE partition_key = ? AND status = 'COMMITTED' LIMIT 1",
+                [partition_key],
+            ).fetchone()
+            return row is not None
+        finally:
+            con.close()
 
     def read_commit_journal(self, partition_key: str) -> list[dict[str, Any]]:
         if not self.journal_path.exists():
@@ -543,17 +627,9 @@ class PartitionIndexStore:
                 """,
                 [total_rows, now_iso, partition_key],
             )
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        finally:
-            con.close()
-
-        if write_journal:
-            self._append_journal(
-                "BATCH_COMMITTED",
-                {
+            journal_payload = None
+            if write_journal:
+                journal_payload = {
                     "batch_id": batch_id,
                     "logical_key": logical_key,
                     "partition_key": partition_key,
@@ -590,8 +666,17 @@ class PartitionIndexStore:
                         }
                         for e in (extra_observation_entries or [])
                     ],
-                },
-            )
+                }
+                self._enqueue_outbox(con, "BATCH_COMMITTED", partition_key, journal_payload)
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+        if write_journal and journal_payload is not None:
+            self.flush_journal_outbox()
 
     def record_observation_evidence(
         self,
@@ -647,17 +732,9 @@ class PartitionIndexStore:
                     "UPDATE revision_index SET first_rx = ?, last_rx = ? WHERE market_event_key = ? AND availability_basis = ? AND data_version_num = ?",
                     [min(old_first, rx_dt).isoformat(), max(old_last, rx_dt).isoformat(), me_key, basis, vnum],
                 )
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        finally:
-            con.close()
-
-        if write_journal and partition_key:
-            self._append_journal(
-                "OBS_EVIDENCE",
-                {
+            obs_journal_payload = None
+            if write_journal and partition_key:
+                obs_journal_payload = {
                     "partition_key": partition_key,
                     "entries": [
                         {
@@ -670,8 +747,17 @@ class PartitionIndexStore:
                         }
                         for e in entries
                     ],
-                },
-            )
+                }
+                self._enqueue_outbox(con, "OBS_EVIDENCE", partition_key, obs_journal_payload)
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+        if write_journal and partition_key and obs_journal_payload is not None:
+            self.flush_journal_outbox()
 
     def get_observation(self, observation_id: str) -> dict[str, Any] | None:
         con = self._connect()

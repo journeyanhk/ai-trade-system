@@ -309,6 +309,16 @@ class DuckDBParquetStore:
                             f"同版本内容冲突（历史已存在不同内容）: key={fp_key}, existing={old_hash[:12]}, new={chash[:12]}"
                         )
                     if rec["received_time"] >= first_rx:
+                        # R3-P0-02: 正式修订已存在时不重复写 Parquet，但必须持久化新观察身份
+                        obs_to_check.append(obs_item)
+                        batch_extra_obs.append({
+                            "observation_id": obs_item[0],
+                            "market_event_key": obs_item[1],
+                            "availability_basis": obs_item[2],
+                            "received_time": obs_item[3],
+                            "data_version_num": int(rec["data_version_num"]),
+                            "biz_hash": obs_item[4],
+                        })
                         continue
                     if rec["availability_basis"] == AvailabilityBasis.UNVERIFIED_FINAL_ONLY.value:
                         continue
@@ -360,6 +370,10 @@ class DuckDBParquetStore:
             filtered_extra_obs = [e for e in all_extra_obs if e["observation_id"] not in idempotent_oids]
 
             if not final_to_write:
+                if filtered_extra_obs:
+                    self.index_store.record_observation_evidence(
+                        partition_key=partition_key, entries=filtered_extra_obs
+                    )
                 return []
 
             by_month: dict[str, list[dict[str, Any]]] = {}
@@ -464,14 +478,44 @@ class DuckDBParquetStore:
                 has_disk_files = base_dir.exists() and any(base_dir.glob("*/part_*.parquet"))
 
                 if mode == "normal_recovery":
+                    # R3-P0-01: 先尝试幂等刷新 SQLite journal_outbox，严禁调用 reset_partition_state_for_test 清空完好 SQLite 索引
+                    try:
+                        self.index_store.flush_journal_outbox()
+                    except OSError:
+                        pass
+
+                    has_sqlite_committed = self.index_store.has_committed_batches(partition_key)
+                    if has_sqlite_committed:
+                        # SQLite 权威元数据仍完好：仅校验已提交文件存在/Hash/行数，绝不清空既有索引
+                        batches = self.index_store.list_committed_batches(partition_key)
+                        total_rows = 0
+                        for b in batches:
+                            pf = Path(b["parquet_path"])
+                            if not pf.exists():
+                                raise DataContractError(f"RECOVERY_REQUIRED: 已提交文件缺失 {pf}")
+                            if hashlib.sha256(pf.read_bytes()).hexdigest() != b["file_sha256"]:
+                                raise DataContractError(f"RECOVERY_REQUIRED: 文件 SHA-256 校验失败 {pf}")
+                            actual_rows = pq.read_metadata(pf).num_rows
+                            if actual_rows != int(b["row_count"]):
+                                raise DataContractError(f"RECOVERY_REQUIRED: 文件行数不一致 {pf}")
+                            total_rows += actual_rows
+                        self.index_store.set_partition_state(
+                            partition_key, "READY", indexed_batches=len(batches), indexed_rows=total_rows
+                        )
+                        return {
+                            "partition_key": partition_key,
+                            "state": "READY",
+                            "mode": mode,
+                            "indexed_batches": len(batches),
+                            "indexed_rows": total_rows,
+                        }
+
                     has_trusted_lineage = bool(journal_events) or self.index_store.has_any_logical_batches(partition_key)
                     if has_disk_files and not has_trusted_lineage:
                         raise DataContractError(
                             f"RECOVERY_REQUIRED: 分区 {partition_key} 存在历史文件但缺少可信 commit_journal，禁止自动将磁盘文件重注册为 COMMITTED"
                         )
-                    # 清空当前分区索引后仅从可信 commit_journal 幂等重建
-                    self.index_store.reset_partition_state_for_test(partition_key)
-                    self.index_store.set_partition_state(partition_key, "REBUILDING")
+                    # 仅从可信 commit_journal 幂等重放恢复（不清空已有完好索引）
                     total_batches = 0
                     total_rows = 0
                     seen_batches: set[str] = set()
