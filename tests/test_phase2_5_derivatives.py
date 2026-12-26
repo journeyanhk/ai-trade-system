@@ -161,13 +161,17 @@ def test_deriv_07_to_15_funding_semantics_pit_and_signatures(tmp_path: Path) -> 
     assert v_ind["rate_kind"] == "INDICATIVE" and v_ind["next_funding_time"] is None
 
     # DERIV-10/11: 08:00 SETTLED received at 08:00:05 not visible at 08:00:00
-    st.index_store.record_funding_schedule_proof(
-        interval_evidence_id="ev_off_001", exchange="binance", symbol="BTCUSDT",
-        interval_hours=8, source="binance_fapi_fundingInfo", evidence_type="EXCHANGE_OFFICIAL_SCHEDULE",
-        effective_from=t_settle - timedelta(days=30), effective_to=None,
-        verified_at=t_settle, schedule_version_id="sched_v1",
-    )
+    res_8h = FundingScheduleResolver([
+        FundingScheduleRecord(
+            exchange="binance", symbol="BTCUSDT", interval_hours=8,
+            effective_from=t_settle - timedelta(days=30), effective_to=None,
+            source="binance_fapi_fundingInfo", verified_at=t_settle, schedule_version_id="sched_v1",
+        )
+    ])
+    res_8h.persist_to_index_store(st.index_store)
+    ev_8h = res_8h.resolve_as_of(exchange="binance", symbol="BTCUSDT", settlement_time=t_settle, decision_time=t_settle)
     s_rec = _funding_row(t_settle, rate="0.0001", rate_kind="SETTLED", timeframe="8h", interval_hours=8, interval_status="CONFIRMED", avail=t_settle, rx=t_settle + timedelta(seconds=5), basis="OBSERVED_LIVE")
+    s_rec["interval_evidence_id"] = ev_8h.interval_evidence_id
     ing.ingest_records(exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h", records=[s_rec])
     assert st.query_point_in_time(
         exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
@@ -182,6 +186,7 @@ def test_deriv_07_to_15_funding_semantics_pit_and_signatures(tmp_path: Path) -> 
     t_unv = datetime(2026, 12, 2, 8, 0, tzinfo=timezone.utc)
     u_rec = _funding_row(t_unv, rate="0.0003", rate_kind="SETTLED", timeframe="8h", interval_hours=8, interval_status="CONFIRMED", basis="UNVERIFIED_FINAL_ONLY", pub=None, rx=datetime(2026, 12, 3, tzinfo=timezone.utc))
     u_rec["interval_verified_at"] = t_settle
+    u_rec["interval_evidence_id"] = ev_8h.interval_evidence_id
     ing.ingest_records(exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h", records=[u_rec])
     assert st.query_point_in_time(
         exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="funding_rate", timeframe="8h",
