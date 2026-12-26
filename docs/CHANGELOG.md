@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-final-patch3] - 2026-12-26 (PHASE 2.5 第六次独立增量审查定向关闭整改)
+- `FINAL-P0-02`：`MarketIngestionService` 将 `pending_proof_links` 延迟至全部校验与正式批次/观察提交成功后写入，消除失败批次/冲突观察残留孤立 proof link。
+- `FINAL-P0-04`：`fetch_funding_rate_history()` 拒绝全部越界及混合越界满页（`out_of_range_count > 0 and (not records or len(settled_list) >= eff_lim)`）。
+- `FINAL-P0-03`：`calculate_single()` 与 `calculate_series()` 统一使用规范化 `canonical_event_id`；`OpeningFlatProof` 强制非空 `effective_to`。
+- `FINAL-P1-01/02`：`get_shared_rate_limiter()` 默认启用 `max_requests_per_minute=120`；补齐原始 OI Parquet 重开直读、三重事前 Funding 观察 PIT 及跨日月逐字段重算；单次完整全量测试：**`244 passed, 0 failed, 0 skipped`（`27.61s`，`TOTAL 6051 593 90%`）**。
+
 ## [0.2.5-final-patch2] - 2026-12-26 (PHASE 2.5 第五次独立审查最小最终关闭整改)
 - 恢复 `260c86e` 原始 Mock HTTP 第 8 项越界回归并保留服务层补充测试；`fetch_funding_rate_history()` 非空全部越界抛 `DataContractError`；`DerivativesBackfillService` 仅恢复时继承 `UNKNOWN` 并在多次恢复中持续保留、透传 `schedule_resolver`、补齐 `PARTIAL_PENDING_FINAL` 恢复完成。
 - `apply_or_adjust()` 强制重算规范化 `compute_funding_economic_event_id()` 防止伪造 ID 双重收费；拒绝非零持仓 `max_price_age_seconds=None`；`OpeningFlatProof` 支持 `effective_to`；工厂移除无证据 `px_time=settle_time`。
