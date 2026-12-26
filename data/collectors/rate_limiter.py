@@ -180,15 +180,22 @@ _SHARED_LIMITERS: dict[str, SharedWeightRateLimiter] = {}
 def get_shared_rate_limiter(
     exchange_key: str = "binance",
     *,
+    max_weight_per_minute: int = 600,
+    max_requests_per_minute: int = 120,
     clock_fn: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SharedWeightRateLimiter:
-    """R3-P0-03: 可信运行时共享预算协调器工厂（同一受限范围默认共享同一实例）。"""
+    """R3-P0-03 / FINAL-P1-01: 可信运行时共享预算协调器工厂（默认同时启用权重与请求次数双重预算）。"""
     key = exchange_key.strip().lower()
     with _SHARED_LIMITERS_LOCK:
         lim = _SHARED_LIMITERS.get(key)
         if lim is None:
-            lim = SharedWeightRateLimiter(clock_fn=clock_fn, sleep_fn=sleep_fn)
+            lim = SharedWeightRateLimiter(
+                max_weight_per_minute=max_weight_per_minute,
+                max_requests_per_minute=max_requests_per_minute,
+                clock_fn=clock_fn,
+                sleep_fn=sleep_fn,
+            )
             _SHARED_LIMITERS[key] = lim
         return lim
 
