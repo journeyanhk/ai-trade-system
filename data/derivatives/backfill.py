@@ -317,8 +317,8 @@ class DerivativesBackfillService:
                 attempt_inserted = int(job["attempt_inserted_rows"])
                 duplicate_hits = int(job["duplicate_hit_rows"])
                 last_cursor = cursor
-                # FINAL-P0-04: 跨多次恢复持续保留 UNKNOWN 状态，不得被后续页或合法空页覆盖
-                attribution_uncertain = (job["job_committed_rows"] == "UNKNOWN") or (is_resume and rows_written == 0)
+                # FINAL-P0-04: 仅恢复任务时继承已持久化的 UNKNOWN 或无基线状态；新建任务初始为确定归属
+                attribution_uncertain = is_resume and (job["job_committed_rows"] == "UNKNOWN" or rows_written == 0)
 
                 for _ in range(max_pages):
                     if cursor >= e_dt:

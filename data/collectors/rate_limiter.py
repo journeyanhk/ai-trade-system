@@ -20,6 +20,7 @@ class SharedWeightRateLimiter:
         self,
         *,
         max_weight_per_minute: int = 600,
+        max_requests_per_minute: int | None = None,
         window_seconds: float = 60.0,
         max_block_seconds: float = 30.0,
         clock_fn: Callable[[], datetime] | None = None,
@@ -27,7 +28,10 @@ class SharedWeightRateLimiter:
     ) -> None:
         if max_weight_per_minute <= 0:
             raise ValueError("max_weight_per_minute 必须为正整数")
+        if max_requests_per_minute is not None and max_requests_per_minute <= 0:
+            raise ValueError("max_requests_per_minute 必须为正整数")
         self.max_weight_per_minute = max_weight_per_minute
+        self.max_requests_per_minute = max_requests_per_minute
         self.window_seconds = window_seconds
         self.max_block_seconds = max_block_seconds
         self._clock_fn = clock_fn or (lambda: datetime.now(timezone.utc))
@@ -143,8 +147,10 @@ class SharedWeightRateLimiter:
                 now_ts = now.timestamp()
                 cur_bucket = int(now_ts // self.window_seconds)
                 effective_used = self._effective_used(scope, now_ts)
+                req_count = len(self._events.get(scope, ()))
+                count_ok = self.max_requests_per_minute is None or (req_count + 1 <= self.max_requests_per_minute)
 
-                if effective_used + weight <= self.max_weight_per_minute:
+                if effective_used + weight <= self.max_weight_per_minute and count_ok:
                     self._seq_counter += 1
                     seq = self._seq_counter
                     self._events.setdefault(scope, deque()).append((now_ts, weight))
