@@ -204,15 +204,34 @@ def test_final_fail_07_unfinalized_reference_kline_must_not_advance_checkpoint(t
 
 
 def test_final_fail_08_all_out_of_range_short_page_must_not_complete(tmp_path: Path) -> None:
-    """FINAL-P0-04-B: 适配器返回全部位于区间外的短页响应时不得冒充合法空页标记 COMPLETED。"""
+    """FINAL-P0-04-B: 全部位于区间外的短页响应不得冒充合法空页标记 COMPLETED。"""
     t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
     t_end = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+    ms = lambda d: int(d.timestamp() * 1000)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/fapi/v1/fundingRate":
+            # Returned row is strictly AFTER end_time (08:00)
+            return httpx.Response(200, json=[{"symbol": "BTCUSDT", "fundingRate": "0.0001", "fundingTime": ms(t_end + timedelta(hours=8))}])
+        return httpx.Response(404)
 
     st, ing = _setup(tmp_path, "ff08")
     cp = BackfillCheckpointStore(tmp_path / "cp.sqlite")
+    ad = BinancePublicAdapter(transport=httpx.MockTransport(handler), clock_fn=lambda: t_end + timedelta(days=1))
+    svc = DerivativesBackfillService(adapter=ad, ingestion=ing, checkpoint_store=cp)
+    with pytest.raises(DataContractError):
+        svc.run_funding_backfill(symbol="BTCUSDT", start_time=t0, end_time=t_end, page_limit=10)
+
+
+def test_final_supp_08_service_layer_out_of_range_guard(tmp_path: Path) -> None:
+    """FINAL-P0-04-B 补充：服务层直接拦截适配器返回的越界短页响应。"""
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    t_end = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+
+    st, ing = _setup(tmp_path, "ff08_supp")
+    cp = BackfillCheckpointStore(tmp_path / "cp.sqlite")
     ad = BinancePublicAdapter(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[])), clock_fn=lambda: t_end + timedelta(days=1))
     svc = DerivativesBackfillService(adapter=ad, ingestion=ing, checkpoint_store=cp)
-    # Bypass adapter pre-filter to verify service-layer guard on out-of-range short page
     svc._fetch_page = lambda **kw: [  # type: ignore[method-assign]
         {
             "exchange": "binance",
