@@ -208,6 +208,19 @@ class MarketIngestionService:
                             raise DataContractError(
                                 "FINAL-P0-02: 观察模式禁止使用晚于 available_time 才验证的未来周期证明"
                             )
+                        ev_mk = compute_market_event_key(
+                            exchange=exchange,
+                            market_type=norm_mtype,
+                            symbol=norm_sym,
+                            data_type=data_type,
+                            timeframe=timeframe,
+                            event_time=ev_t,
+                            subtype=rec.get("rate_kind", ""),
+                        )
+                        self.store.index_store.link_funding_event_proof(
+                            market_event_key=ev_mk,
+                            interval_evidence_id=str(ev_id),
+                        )
 
             obs_checks: list[tuple[str, str, str, datetime, str]] = []
             me_keys: list[str] = []

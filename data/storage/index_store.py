@@ -170,6 +170,13 @@ class PartitionIndexStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_fsp_instrument
                     ON funding_schedule_proofs(exchange, symbol, schedule_version_id);
+
+                CREATE TABLE IF NOT EXISTS funding_event_proof_links (
+                    market_event_key TEXT NOT NULL,
+                    interval_evidence_id TEXT NOT NULL,
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (market_event_key, interval_evidence_id)
+                );
                 """
             )
             cols = {r[1] for r in con.execute("PRAGMA table_info(revision_index)").fetchall()}
@@ -299,11 +306,49 @@ class PartitionIndexStore:
         verified_at: datetime,
         schedule_version_id: str,
     ) -> None:
-        """R3-P0-01: 持久化不可变 Funding 周期证明记录（重新打开 Store 后仍可反查）。"""
+        """R3-P0-01 / FINAL-P0-02-A: 持久化不可变 Funding 周期证明（强制 UTC 与规范化 ID 重算校验）。"""
+        for fname, dt_val in (("effective_from", effective_from), ("verified_at", verified_at)):
+            if not isinstance(dt_val, datetime) or dt_val.tzinfo is None or dt_val.utcoffset() is None:
+                raise DataContractError(f"FINAL-P0-02: {fname} 必须为带时区 UTC datetime（拒绝 naive）")
+        if effective_to is not None and (
+            not isinstance(effective_to, datetime) or effective_to.tzinfo is None or effective_to.utcoffset() is None
+        ):
+            raise DataContractError("FINAL-P0-02: effective_to 必须为带时区 UTC datetime（拒绝 naive）")
+
+        ex_norm = exchange.strip().lower()
+        sym_norm = symbol.strip().upper()
+        src_norm = source.strip()
+        et_norm = evidence_type.strip().upper()
+        sv_norm = schedule_version_id.strip()
+        ef_utc = effective_from.astimezone(timezone.utc)
+        et_utc = effective_to.astimezone(timezone.utc) if effective_to is not None else None
+        va_utc = verified_at.astimezone(timezone.utc)
+
+        # 使用与 FundingIntervalEvidence.interval_evidence_id 完全相同的规范化 SHA-256 公式重算
+        raw_id = "|".join(
+            [
+                ex_norm,
+                sym_norm,
+                "CONFIRMED" if et_norm == "EXCHANGE_OFFICIAL_SCHEDULE" else "ESTIMATED",
+                str(int(interval_hours)),
+                et_norm,
+                src_norm,
+                ef_utc.isoformat(),
+                et_utc.isoformat() if et_utc is not None else "",
+                va_utc.isoformat(),
+                sv_norm,
+            ]
+        )
+        expected_id = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:24]
+        if interval_evidence_id != expected_id:
+            raise DataContractError(
+                f"FINAL-P0-02: Funding 证明 ID 不匹配：传入={interval_evidence_id!r} != 规范化重算={expected_id!r}"
+            )
+
         now_iso = datetime.now(timezone.utc).isoformat()
-        ef_iso = effective_from.astimezone(timezone.utc).isoformat()
-        et_iso = effective_to.astimezone(timezone.utc).isoformat() if effective_to is not None else None
-        va_iso = verified_at.astimezone(timezone.utc).isoformat()
+        ef_iso = ef_utc.isoformat()
+        et_iso = et_utc.isoformat() if et_utc is not None else None
+        va_iso = va_utc.isoformat()
         con = self._connect()
         try:
             existing = con.execute(
@@ -312,23 +357,23 @@ class PartitionIndexStore:
                        effective_from, effective_to, verified_at, schedule_version_id
                 FROM funding_schedule_proofs WHERE interval_evidence_id = ?
                 """,
-                [interval_evidence_id],
+                [expected_id],
             ).fetchone()
             new_tuple = (
-                exchange.strip().lower(),
-                symbol.strip().upper(),
+                ex_norm,
+                sym_norm,
                 int(interval_hours),
-                source.strip(),
-                evidence_type.strip().upper(),
+                src_norm,
+                et_norm,
                 ef_iso,
                 et_iso,
                 va_iso,
-                schedule_version_id.strip(),
+                sv_norm,
             )
             if existing is not None:
                 if tuple(existing) != new_tuple:
                     raise DataConflictError(
-                        f"R3-P0-01: Funding 证明 ID {interval_evidence_id!r} 已存在但内容冲突"
+                        f"R3-P0-01: Funding 证明 ID {expected_id!r} 已存在但内容冲突"
                     )
                 return
             con.execute(
@@ -338,9 +383,49 @@ class PartitionIndexStore:
                  effective_from, effective_to, verified_at, schedule_version_id, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [interval_evidence_id, *new_tuple, now_iso],
+                [expected_id, *new_tuple, now_iso],
             )
             con.commit()
+        finally:
+            con.close()
+
+    def link_funding_event_proof(self, *, market_event_key: str, interval_evidence_id: str) -> None:
+        """FINAL-P0-02-D: 记录经济事件与权威周期证明的不可变关联血缘（支持证明 A->B 升级审计）。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        con = self._connect()
+        try:
+            con.execute(
+                """
+                INSERT OR IGNORE INTO funding_event_proof_links
+                (market_event_key, interval_evidence_id, linked_at)
+                VALUES (?, ?, ?)
+                """,
+                [market_event_key, interval_evidence_id, now_iso],
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def list_funding_event_proofs(self, market_event_key: str) -> list[dict[str, Any]]:
+        con = self._connect()
+        try:
+            rows = con.execute(
+                """
+                SELECT market_event_key, interval_evidence_id, linked_at
+                FROM funding_event_proof_links
+                WHERE market_event_key = ?
+                ORDER BY linked_at ASC, interval_evidence_id ASC
+                """,
+                [market_event_key],
+            ).fetchall()
+            return [
+                {
+                    "market_event_key": r[0],
+                    "interval_evidence_id": r[1],
+                    "linked_at": datetime.fromisoformat(r[2]).astimezone(timezone.utc),
+                }
+                for r in rows
+            ]
         finally:
             con.close()
 
