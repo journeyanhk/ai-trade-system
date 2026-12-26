@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -75,13 +76,20 @@ class OpeningFlatProof:
     symbol: str
     effective_from: datetime
     source: str
+    effective_to: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.proof_id.strip() or not self.source.strip():
             raise DataContractError("R3-P0-03: OpeningFlatProof 必须包含非空 proof_id 与 source")
         if not self.exchange.strip() or not self.market_type.strip() or not self.symbol.strip():
             raise DataContractError("R3-P0-03: OpeningFlatProof 必须绑定完整 exchange/market_type/symbol")
-        object.__setattr__(self, "effective_from", _require_utc(self.effective_from, "effective_from"))
+        ef = _require_utc(self.effective_from, "effective_from")
+        object.__setattr__(self, "effective_from", ef)
+        if self.effective_to is not None:
+            et = _require_utc(self.effective_to, "effective_to")
+            if et <= ef:
+                raise DataContractError("FINAL-P0-03: OpeningFlatProof effective_to 必须严格晚于 effective_from")
+            object.__setattr__(self, "effective_to", et)
 
 
 @dataclass(frozen=True)
@@ -244,7 +252,6 @@ class FundingSettlementEventFactory:
         px_time = settlement_price_time
         if px_src is None and ref_px is not None and record.get("mark_price") is not None:
             px_src = "mark_price"
-            px_time = px_time or settle_time
 
         return FundingSettlementEvent(
             exchange=exchange,
@@ -363,9 +370,18 @@ class FundingCashflowCalculator:
             return _reject(FundingCostEligibility.UNTRUSTED_REFERENCE_PRICE_SOURCE)
         if event.settlement_price_time > event.settlement_time:
             return _reject(FundingCostEligibility.FUTURE_REFERENCE_PRICE)
-        if position.signed_quantity != Decimal("0") and max_price_age_seconds is not None:
+        if position.signed_quantity != Decimal("0"):
+            if (
+                max_price_age_seconds is None
+                or isinstance(max_price_age_seconds, bool)
+                or not math.isfinite(float(max_price_age_seconds))
+                or float(max_price_age_seconds) < 0.0
+            ):
+                raise DataContractError(
+                    f"FINAL-P0-03: 正式非零持仓费用计算禁止关闭价格时效保护或传入非法阈值: {max_price_age_seconds!r}"
+                )
             age_sec = (event.settlement_time - event.settlement_price_time).total_seconds()
-            if age_sec > max_price_age_seconds:
+            if age_sec > float(max_price_age_seconds):
                 return _reject(FundingCostEligibility.STALE_REFERENCE_PRICE)
 
         # 精确 Decimal 公式：不重复乘杠杆，不重复乘周期小时数
@@ -415,7 +431,15 @@ class FundingCashflowCalculator:
         )
         if res.calculation_status != FundingCostEligibility.COMPUTABLE or res.funding_cashflow is None:
             return res, Decimal("0")
-        key = (mode, str(context_id), event.funding_event_identity)
+        # FINAL-P0-03-A: 正式累计入口强制重算规范化经济事件身份，禁止外部伪造 ID 重复收费
+        canonical_event_id = compute_funding_economic_event_id(
+            exchange=event.exchange,
+            market_type=event.market_type,
+            symbol=event.symbol,
+            settlement_time=event.settlement_time,
+            economic_event_kind=event.rate_kind,
+        )
+        key = (mode, str(context_id), canonical_event_id)
         prev = self._applied.get(key)
         if prev is None:
             self._applied[key] = res
@@ -498,6 +522,7 @@ class FundingCashflowCalculator:
                     and opening_flat_proof.market_type.strip().lower() == ev.market_type.strip().lower()
                     and opening_flat_proof.symbol.strip().upper() == ev.symbol.strip().upper()
                     and opening_flat_proof.effective_from <= ev.settlement_time
+                    and (opening_flat_proof.effective_to is None or ev.settlement_time < opening_flat_proof.effective_to)
                 )
                 if not proof_matches:
                     missing_res = FundingCostResult(
