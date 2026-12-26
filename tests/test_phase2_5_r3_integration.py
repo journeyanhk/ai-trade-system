@@ -101,7 +101,11 @@ def test_r3_int_02_strict_revision_num_and_cashflow_gates() -> None:
     assert out_no_proof[0][0].calculation_status == FundingCostEligibility.MISSING_POSITION_EVIDENCE
 
     # With controlled OpeningFlatProof -> COMPUTABLE 0
-    proof = OpeningFlatProof("pf_01", "binance", "perp", "BTCUSDT", t0 - timedelta(days=1), "ledger_genesis")
+    proof = OpeningFlatProof(
+        "pf_01", "binance", "perp", "BTCUSDT",
+        t0 - timedelta(days=1), "ledger_genesis",
+        effective_to=t0 + timedelta(hours=1),
+    )
     out_ok = calc.calculate_series(events=[ev], position_snapshots=[], opening_flat_proof=proof)
     assert out_ok[0][0].calculation_status == FundingCostEligibility.COMPUTABLE
     assert out_ok[0][0].funding_cashflow == Decimal("0")

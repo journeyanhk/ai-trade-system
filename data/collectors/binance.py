@@ -560,9 +560,10 @@ class BinancePublicAdapter(ExchangeAdapter):
                 "source_field": "fundingRate",
             }
             records.append(validate_market_row("funding_rate", row))
-        if out_of_range_count > 0:
+        eff_lim = int(params["limit"])
+        if out_of_range_count > 0 and (not records or len(settled_list) >= eff_lim):
             raise DataContractError(
-                f"FINAL-P0-04: 交易所返回异常越界 Funding 响应 (总={len(settled_list)}, 越界={out_of_range_count})，拒绝假短页或静默推进游标"
+                f"FINAL-P0-04: 交易所返回异常越界 Funding 响应 (总={len(settled_list)}, 越界={out_of_range_count}, limit={eff_lim})，拒绝假短页或静默推进游标"
             )
         return records
 
