@@ -85,11 +85,14 @@ class OpeningFlatProof:
             raise DataContractError("R3-P0-03: OpeningFlatProof 必须绑定完整 exchange/market_type/symbol")
         ef = _require_utc(self.effective_from, "effective_from")
         object.__setattr__(self, "effective_from", ef)
-        if self.effective_to is not None:
-            et = _require_utc(self.effective_to, "effective_to")
-            if et <= ef:
-                raise DataContractError("FINAL-P0-03: OpeningFlatProof effective_to 必须严格晚于 effective_from")
-            object.__setattr__(self, "effective_to", et)
+        if self.effective_to is None:
+            raise DataContractError(
+                "FINAL-P0-03: OpeningFlatProof 必须提供明确 effective_to 结束边界（禁止无限覆盖未来）"
+            )
+        et = _require_utc(self.effective_to, "effective_to")
+        if et <= ef:
+            raise DataContractError("FINAL-P0-03: OpeningFlatProof effective_to 必须严格晚于 effective_from")
+        object.__setattr__(self, "effective_to", et)
 
 
 @dataclass(frozen=True)
@@ -304,6 +307,14 @@ class FundingCashflowCalculator:
         if event.availability_basis == "UNVERIFIED_FINAL_ONLY":
             flags.append("POST_HOC_UNVERIFIED_COST_RECONSTRUCTION")
 
+        canonical_event_id = compute_funding_economic_event_id(
+            exchange=event.exchange,
+            market_type=event.market_type,
+            symbol=event.symbol,
+            settlement_time=event.settlement_time,
+            economic_event_kind=event.rate_kind,
+        )
+
         def _reject(status: FundingCostEligibility) -> FundingCostResult:
             return FundingCostResult(
                 calculation_status=status,
@@ -311,7 +322,7 @@ class FundingCashflowCalculator:
                 settlement_time=event.settlement_time,
                 information_available_time=event.information_available_time,
                 accounting_recorded_time=rec_time,
-                funding_event_id=event.funding_event_identity,
+                funding_event_id=canonical_event_id,
                 funding_revision_id=event.funding_revision_id,
                 settlement_reference_price=event.settlement_reference_price,
                 signed_quantity=position.signed_quantity,
@@ -393,7 +404,7 @@ class FundingCashflowCalculator:
             settlement_time=event.settlement_time,
             information_available_time=event.information_available_time,
             accounting_recorded_time=rec_time,
-            funding_event_id=event.funding_event_identity,
+            funding_event_id=canonical_event_id,
             funding_revision_id=event.funding_revision_id,
             settlement_reference_price=event.settlement_reference_price,
             signed_quantity=position.signed_quantity,
@@ -498,7 +509,17 @@ class FundingCashflowCalculator:
         mode = str(calculation_mode).strip().upper()
         sorted_events = sorted(
             events,
-            key=lambda e: (e.settlement_time, e.funding_event_identity, e.funding_revision_num),
+            key=lambda e: (
+                e.settlement_time,
+                compute_funding_economic_event_id(
+                    exchange=e.exchange,
+                    market_type=e.market_type,
+                    symbol=e.symbol,
+                    settlement_time=e.settlement_time,
+                    economic_event_kind=e.rate_kind,
+                ),
+                e.funding_revision_num,
+            ),
         )
         sorted_pos = sorted(position_snapshots, key=lambda p: p.snapshot_time)
         out: list[tuple[FundingCostResult, Decimal]] = []
