@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-final-patch2] - 2026-12-26 (PHASE 2.5 第五次独立审查最小最终关闭整改)
+- 恢复 `260c86e` 原始 Mock HTTP 第 8 项越界回归并保留服务层补充测试；`fetch_funding_rate_history()` 非空全部越界抛 `DataContractError`；`DerivativesBackfillService` 仅恢复时继承 `UNKNOWN` 并在多次恢复中持续保留、透传 `schedule_resolver`、补齐 `PARTIAL_PENDING_FINAL` 恢复完成。
+- `apply_or_adjust()` 强制重算规范化 `compute_funding_economic_event_id()` 防止伪造 ID 双重收费；拒绝非零持仓 `max_price_age_seconds=None`；`OpeningFlatProof` 支持 `effective_to`；工厂移除无证据 `px_time=settle_time`。
+- `record_funding_schedule_proof()` 强制 UTC-aware 与规范化 ID 重算校验；新增 `funding_event_proof_links` 表保留证明 A→B 升级关联；`SharedWeightRateLimiter` 新增可选 `max_requests_per_minute` 二维预算。
+- 单次完整全量测试：**`234 passed, 0 failed, 0 skipped`（`28.35s`，`TOTAL 6043 598 90%`）**。
+
 ## [0.2.5-final-closure] - 2026-12-25 (PHASE 2.5 第四次独立增量审查 FINAL CLOSURE PATCH)
 - `FINAL-P0-01`：`_fetch_reference_klines()` 默认执行 `_get_valid_clock_state(market_type="perp")` 并使用真实 `self.close_safety_window_seconds`。
 - `FINAL-P0-02`：`MarketIngestionService` 写入 `CONFIRMED` Funding 前强制校验 `funding_schedule_proofs` 权威表及未来证明拒绝。
