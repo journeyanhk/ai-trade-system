@@ -176,6 +176,8 @@ class MarketIngestionService:
         with self.store.index_store.partition_lock(partition_key):
             self.store.index_store.ensure_partition_ready_or_fail(partition_key, base_dir=base_dir)
             # FINAL-P0-02: 正式 CONFIRMED Funding 记录写入前强制校验 SQLite 权威证明表
+            # 预检查阶段仅收集 pending_proof_links，严禁在冲突校验与正式提交前提前写入证明关联
+            pending_proof_links: list[tuple[str, str]] = []
             if data_type == "funding_rate":
                 for rec in ordered_candidates:
                     if rec.get("funding_interval_status") == "CONFIRMED":
@@ -217,10 +219,7 @@ class MarketIngestionService:
                             event_time=ev_t,
                             subtype=rec.get("rate_kind", ""),
                         )
-                        self.store.index_store.link_funding_event_proof(
-                            market_event_key=ev_mk,
-                            interval_evidence_id=str(ev_id),
-                        )
+                        pending_proof_links.append((ev_mk, str(ev_id)))
 
             obs_checks: list[tuple[str, str, str, datetime, str]] = []
             me_keys: list[str] = []
@@ -383,6 +382,11 @@ class MarketIngestionService:
                     self.store.index_store.record_observation_evidence(
                         partition_key=partition_key, entries=obs_evidence_entries
                     )
+                for ev_mk, ev_id in pending_proof_links:
+                    self.store.index_store.link_funding_event_proof(
+                        market_event_key=ev_mk,
+                        interval_evidence_id=ev_id,
+                    )
                 return {
                     "written_paths": [],
                     "inserted_rows": 0,
@@ -399,6 +403,11 @@ class MarketIngestionService:
                 rows=to_append,
                 extra_observation_entries=obs_evidence_entries,
             )
+            for ev_mk, ev_id in pending_proof_links:
+                self.store.index_store.link_funding_event_proof(
+                    market_event_key=ev_mk,
+                    interval_evidence_id=ev_id,
+                )
             return {
                 "written_paths": written_paths,
                 "inserted_rows": len(to_append),
