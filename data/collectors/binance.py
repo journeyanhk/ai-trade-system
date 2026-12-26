@@ -481,6 +481,7 @@ class BinancePublicAdapter(ExchangeAdapter):
             inferred_ev = FundingScheduleResolver.infer_from_settlement_times(valid_fts, tolerance_seconds=5)
 
         records: list[dict[str, Any]] = []
+        out_of_range_count = 0
         for item in settled_list:
             if not isinstance(item, dict):
                 raise ExchangeAdapterError(f"fundingRate 元素格式非法: {item!r}")
@@ -489,8 +490,10 @@ class BinancePublicAdapter(ExchangeAdapter):
                 raise ExchangeAdapterError(f"响应 symbol ({ret_sym}) 与请求 ({sym}) 不一致")
             ft = _ms_to_utc(item["fundingTime"])
             if start_time is not None and ft < start_time:
+                out_of_range_count += 1
                 continue
             if end_time is not None and ft > end_time:
+                out_of_range_count += 1
                 continue
 
             if schedule_resolver is not None:
@@ -557,6 +560,10 @@ class BinancePublicAdapter(ExchangeAdapter):
                 "source_field": "fundingRate",
             }
             records.append(validate_market_row("funding_rate", row))
+        if settled_list and not records and out_of_range_count == len(settled_list):
+            raise DataContractError(
+                f"FINAL-P0-04: 交易所返回非空全部越界 Funding 响应 ({out_of_range_count} 条)，拒绝静默为空页"
+            )
         return records
 
     def fetch_current_funding_snapshot(

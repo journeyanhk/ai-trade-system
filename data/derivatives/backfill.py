@@ -46,10 +46,12 @@ class DerivativesBackfillService:
         adapter: BinancePublicAdapter,
         ingestion: MarketIngestionService,
         checkpoint_store: BackfillCheckpointStore,
+        schedule_resolver: Any | None = None,
     ) -> None:
         self.adapter = adapter
         self.ingestion = ingestion
         self.checkpoint_store = checkpoint_store
+        self.schedule_resolver = schedule_resolver
         # FINAL-P1-01-A: 正式回补任务禁止无共享限频器运行
         if getattr(self.adapter, "_rate_limiter", None) is None:
             self.adapter._rate_limiter = get_shared_rate_limiter(self.adapter.exchange_name)
@@ -222,6 +224,7 @@ class DerivativesBackfillService:
                 start_time=cursor,
                 end_time=req_end_inclusive,
                 limit=effective_limit,
+                schedule_resolver=self.schedule_resolver,
             )
         if data_type == "open_interest":
             return self.adapter.fetch_open_interest_hist(
@@ -314,8 +317,8 @@ class DerivativesBackfillService:
                 attempt_inserted = int(job["attempt_inserted_rows"])
                 duplicate_hits = int(job["duplicate_hit_rows"])
                 last_cursor = cursor
-                # 崩溃恢复且出现重复命中时，不能将本次 inserted_rows 冒充为历史总 job_committed_rows
-                attribution_uncertain = is_resume and rows_written == 0
+                # FINAL-P0-04: 跨多次恢复持续保留 UNKNOWN 状态，不得被后续页或合法空页覆盖
+                attribution_uncertain = (job["job_committed_rows"] == "UNKNOWN") or (is_resume and rows_written == 0)
 
                 for _ in range(max_pages):
                     if cursor >= e_dt:
@@ -332,14 +335,29 @@ class DerivativesBackfillService:
                         )
                         return self.checkpoint_store.get_job(job_id) or {}
 
-                    rows = self._fetch_page(
-                        data_type=data_type,
-                        symbol=sym,
-                        timeframe=timeframe,
-                        cursor=cursor,
-                        req_end_inclusive=req_end_inclusive,
-                        effective_limit=effective_limit,
-                    )
+                    try:
+                        rows = self._fetch_page(
+                            data_type=data_type,
+                            symbol=sym,
+                            timeframe=timeframe,
+                            cursor=cursor,
+                            req_end_inclusive=req_end_inclusive,
+                            effective_limit=effective_limit,
+                        )
+                    except DataContractError:
+                        self.checkpoint_store.update_checkpoint(
+                            job_id,
+                            cursor_time=last_cursor,
+                            status="FAILED",
+                            pages_fetched=pages_fetched,
+                            rows_written=rows_written,
+                            attempt_inserted_rows=attempt_inserted,
+                            duplicate_hit_rows=duplicate_hits,
+                            job_committed_rows=None if attribution_uncertain else rows_written,
+                            mark_job_committed_unknown=attribution_uncertain,
+                            error_message="OUT_OF_RANGE_RESPONSE_NO_PROGRESS",
+                        )
+                        raise
                     pages_fetched += 1
                     if not rows:
                         committed_val = None if attribution_uncertain else rows_written
@@ -399,7 +417,7 @@ class DerivativesBackfillService:
                             rows_written += inserted
                             attempt_inserted += inserted
                             duplicate_hits += dups
-                            if is_resume and dups > 0 and inserted == 0:
+                            if is_resume and dups > 0:
                                 attribution_uncertain = True
 
                     if unfinalized_rows:
