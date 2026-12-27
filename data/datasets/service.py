@@ -430,7 +430,14 @@ class DatasetService:
                                 reg_zone = self.market_store.resolve_trusted_zone(
                                     exchange=ex, market_type=mt, symbol=sym, data_type=dt_name, timeframe=tf
                                 )
-                                if reg_zone != data_zone:
+                                # 受控允许：实时 snapshot 资源（如 mark_price snapshot）归档进入 Historical Research 冻结快照；
+                                # 严禁反向降级或任意跨区域冲突（如 Historical Research 冒充 Live Observation 或 Sealed Holdout 外泄）
+                                allowed_snapshot_archive = (
+                                    reg_zone == DataZone.LIVE_OBSERVATION
+                                    and data_zone == DataZone.HISTORICAL_RESEARCH
+                                    and tf == "snapshot"
+                                )
+                                if reg_zone != data_zone and not allowed_snapshot_archive:
                                     raise SecurityViolationError(
                                         f"DSV-R2-05: 冻结声明区域 ({data_zone.value!r}) 与市场正式注册区域 ({reg_zone.value!r}) 冲突"
                                     )
