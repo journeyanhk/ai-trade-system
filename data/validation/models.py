@@ -22,12 +22,17 @@ class AnomalyType(str, Enum):
     DUPLICATE_EVENT = "DUPLICATE_EVENT"
     LATE_ARRIVAL = "LATE_ARRIVAL"
     REVISION_DETECTED = "REVISION_DETECTED"
+    CONFLICTING_VERSION = "CONFLICTING_VERSION"
     OHLC_INTEGRITY = "OHLC_INTEGRITY"
     PRICE_JUMP = "PRICE_JUMP"
     ZERO_VOLUME_STALE = "ZERO_VOLUME_STALE"
     TIMESTAMP_MISALIGNED = "TIMESTAMP_MISALIGNED"
     NEGATIVE_OR_INVALID_VALUE = "NEGATIVE_OR_INVALID_VALUE"
     CLOCK_SKEW = "CLOCK_SKEW"
+    STALE_MARKET_DATA = "STALE_MARKET_DATA"
+    HEARTBEAT_TIMEOUT = "HEARTBEAT_TIMEOUT"
+    ABNORMAL_SPREAD = "ABNORMAL_SPREAD"
+    IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 
 
 class AnomalySeverity(str, Enum):
@@ -102,9 +107,17 @@ class DataQualityReport:
     revision_count: int
     critical_count: int
     warning_count: int
-    completeness_ratio: Decimal | None  # expected_slots == 0 时保持 None，禁止静默填 0
+    completeness_ratio: Decimal | None  # due_slots == 0 时保持 None，禁止静默填 0
     anomalies: tuple[DataAnomalyEvent, ...] = field(default_factory=tuple)
     report_id: str = ""
+    theoretical_slots: int = 0
+    due_slots: int = 0
+    pending_slots: int = 0
+    detector_version: str = "dq_v2"
+    decision_time: datetime | None = None
+    research_as_of: datetime | None = None
+    data_cutoff: datetime | None = None
+    effective_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
         ws = require_utc(self.window_start, "window_start")
@@ -115,6 +128,14 @@ class DataQualityReport:
         object.__setattr__(self, "window_start", ws)
         object.__setattr__(self, "window_end", we)
         object.__setattr__(self, "evaluated_at", ea)
+        if self.decision_time is not None:
+            object.__setattr__(self, "decision_time", require_utc(self.decision_time, "decision_time"))
+        if self.research_as_of is not None:
+            object.__setattr__(self, "research_as_of", require_utc(self.research_as_of, "research_as_of"))
+        if self.data_cutoff is not None:
+            object.__setattr__(self, "data_cutoff", require_utc(self.data_cutoff, "data_cutoff"))
+        if self.effective_cutoff is not None:
+            object.__setattr__(self, "effective_cutoff", require_utc(self.effective_cutoff, "effective_cutoff"))
         if not self.report_id:
             raw = "|".join([
                 self.exchange.strip().lower(),
@@ -128,5 +149,7 @@ class DataQualityReport:
                 self.status.value,
                 str(self.observed_slots),
                 str(self.missing_slots),
+                self.detector_version,
+                self.effective_cutoff.isoformat() if self.effective_cutoff else "",
             ])
             object.__setattr__(self, "report_id", f"dqr_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]}")

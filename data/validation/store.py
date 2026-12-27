@@ -1,4 +1,4 @@
-"""PHASE 2.6 数据质量报告与异常事件持久化存储（SQLite WAL，单事务原子写入，保留全部失败与异常历史）。"""
+"""PHASE 2.6 数据质量报告与异常事件持久化存储（SQLite WAL，复合主键保留多报告重复异常，严禁静默覆盖）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from data.contracts import DataConflictError
 from data.validation.models import (
     AnomalySeverity,
     AnomalyType,
@@ -18,7 +19,7 @@ from data.validation.models import (
 
 
 class DataQualityStore:
-    """持久化全部数据质量评估报告与异常事件（禁止静默删除）。"""
+    """持久化全部数据质量评估报告与异常事件（禁止静默覆盖与删除）。"""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -54,14 +55,22 @@ class DataQualityStore:
                     revision_count INTEGER NOT NULL,
                     critical_count INTEGER NOT NULL,
                     warning_count INTEGER NOT NULL,
-                    completeness_ratio TEXT
+                    completeness_ratio TEXT,
+                    theoretical_slots INTEGER NOT NULL DEFAULT 0,
+                    due_slots INTEGER NOT NULL DEFAULT 0,
+                    pending_slots INTEGER NOT NULL DEFAULT 0,
+                    detector_version TEXT NOT NULL DEFAULT 'dq_v2',
+                    decision_time TEXT,
+                    research_as_of TEXT,
+                    data_cutoff TEXT,
+                    effective_cutoff TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_qr_lookup
                     ON quality_reports(exchange, market_type, symbol, data_type, timeframe, evaluated_at);
 
                 CREATE TABLE IF NOT EXISTS quality_anomalies (
-                    anomaly_id TEXT PRIMARY KEY,
                     report_id TEXT NOT NULL,
+                    anomaly_id TEXT NOT NULL,
                     anomaly_type TEXT NOT NULL,
                     severity TEXT NOT NULL,
                     exchange TEXT NOT NULL,
@@ -73,7 +82,8 @@ class DataQualityStore:
                     detected_at TEXT NOT NULL,
                     details TEXT NOT NULL,
                     metric_value TEXT,
-                    threshold TEXT
+                    threshold TEXT,
+                    PRIMARY KEY (report_id, anomaly_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_qa_report
                     ON quality_anomalies(report_id);
@@ -85,54 +95,87 @@ class DataQualityStore:
         finally:
             con.close()
 
+    def _report_row_tuple(self, report: DataQualityReport) -> tuple[Any, ...]:
+        return (
+            report.exchange,
+            report.market_type,
+            report.symbol,
+            report.data_type,
+            report.timeframe,
+            report.window_start.astimezone(timezone.utc).isoformat(),
+            report.window_end.astimezone(timezone.utc).isoformat(),
+            report.evaluated_at.astimezone(timezone.utc).isoformat(),
+            report.status.value,
+            int(report.expected_slots),
+            int(report.observed_slots),
+            int(report.missing_slots),
+            int(report.duplicate_count),
+            int(report.late_count),
+            int(report.revision_count),
+            int(report.critical_count),
+            int(report.warning_count),
+            str(report.completeness_ratio) if report.completeness_ratio is not None else None,
+            int(report.theoretical_slots),
+            int(report.due_slots),
+            int(report.pending_slots),
+            str(report.detector_version),
+            report.decision_time.astimezone(timezone.utc).isoformat() if report.decision_time else None,
+            report.research_as_of.astimezone(timezone.utc).isoformat() if report.research_as_of else None,
+            report.data_cutoff.astimezone(timezone.utc).isoformat() if report.data_cutoff else None,
+            report.effective_cutoff.astimezone(timezone.utc).isoformat() if report.effective_cutoff else None,
+        )
+
     def record_report(self, report: DataQualityReport) -> None:
-        """在同一 SQLite 事务内原子持久化报告与其全部异常事件。"""
+        """P26-P0-01: 同一 SQLite 事务原子写入报告及异常；精确重放幂等，同 ID 异值抛 DataConflictError。"""
+        row_tuple = self._report_row_tuple(report)
         con = self._connect()
         try:
             con.execute("BEGIN IMMEDIATE")
+            existing = con.execute(
+                """
+                SELECT exchange, market_type, symbol, data_type, timeframe,
+                       window_start, window_end, evaluated_at, status,
+                       expected_slots, observed_slots, missing_slots, duplicate_count,
+                       late_count, revision_count, critical_count, warning_count, completeness_ratio,
+                       theoretical_slots, due_slots, pending_slots, detector_version,
+                       decision_time, research_as_of, data_cutoff, effective_cutoff
+                FROM quality_reports WHERE report_id = ?
+                """,
+                [report.report_id],
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) != row_tuple:
+                    raise DataConflictError(
+                        f"P26-P0-01: 报告 ID {report.report_id!r} 已存在但内容冲突，拒绝静默覆盖"
+                    )
+                con.commit()
+                return
+
             con.execute(
                 """
-                INSERT OR REPLACE INTO quality_reports
+                INSERT INTO quality_reports
                 (report_id, exchange, market_type, symbol, data_type, timeframe,
                  window_start, window_end, evaluated_at, status,
                  expected_slots, observed_slots, missing_slots, duplicate_count,
-                 late_count, revision_count, critical_count, warning_count, completeness_ratio)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 late_count, revision_count, critical_count, warning_count, completeness_ratio,
+                 theoretical_slots, due_slots, pending_slots, detector_version,
+                 decision_time, research_as_of, data_cutoff, effective_cutoff)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [
-                    report.report_id,
-                    report.exchange,
-                    report.market_type,
-                    report.symbol,
-                    report.data_type,
-                    report.timeframe,
-                    report.window_start.astimezone(timezone.utc).isoformat(),
-                    report.window_end.astimezone(timezone.utc).isoformat(),
-                    report.evaluated_at.astimezone(timezone.utc).isoformat(),
-                    report.status.value,
-                    int(report.expected_slots),
-                    int(report.observed_slots),
-                    int(report.missing_slots),
-                    int(report.duplicate_count),
-                    int(report.late_count),
-                    int(report.revision_count),
-                    int(report.critical_count),
-                    int(report.warning_count),
-                    str(report.completeness_ratio) if report.completeness_ratio is not None else None,
-                ],
+                [report.report_id, *row_tuple],
             )
             for a in report.anomalies:
                 con.execute(
                     """
                     INSERT OR IGNORE INTO quality_anomalies
-                    (anomaly_id, report_id, anomaly_type, severity, exchange, market_type,
+                    (report_id, anomaly_id, anomaly_type, severity, exchange, market_type,
                      symbol, data_type, timeframe, event_time, detected_at, details,
                      metric_value, threshold)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        a.anomaly_id,
                         report.report_id,
+                        a.anomaly_id,
                         a.anomaly_type.value,
                         a.severity.value,
                         a.exchange,
@@ -162,7 +205,9 @@ class DataQualityStore:
                 SELECT report_id, exchange, market_type, symbol, data_type, timeframe,
                        window_start, window_end, evaluated_at, status,
                        expected_slots, observed_slots, missing_slots, duplicate_count,
-                       late_count, revision_count, critical_count, warning_count, completeness_ratio
+                       late_count, revision_count, critical_count, warning_count, completeness_ratio,
+                       theoretical_slots, due_slots, pending_slots, detector_version,
+                       decision_time, research_as_of, data_cutoff, effective_cutoff
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report_id],
@@ -216,6 +261,14 @@ class DataQualityStore:
                 warning_count=int(r[17]),
                 completeness_ratio=Decimal(r[18]) if r[18] is not None else None,
                 anomalies=anomalies,
+                theoretical_slots=int(r[19]),
+                due_slots=int(r[20]),
+                pending_slots=int(r[21]),
+                detector_version=str(r[22]),
+                decision_time=datetime.fromisoformat(r[23]).astimezone(timezone.utc) if r[23] else None,
+                research_as_of=datetime.fromisoformat(r[24]).astimezone(timezone.utc) if r[24] else None,
+                data_cutoff=datetime.fromisoformat(r[25]).astimezone(timezone.utc) if r[25] else None,
+                effective_cutoff=datetime.fromisoformat(r[26]).astimezone(timezone.utc) if r[26] else None,
             )
         finally:
             con.close()
@@ -226,6 +279,7 @@ class DataQualityStore:
         symbol: str | None = None,
         anomaly_type: AnomalyType | None = None,
         severity: AnomalySeverity | None = None,
+        report_id: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -238,6 +292,9 @@ class DataQualityStore:
         if severity is not None:
             clauses.append("severity = ?")
             params.append(severity.value)
+        if report_id is not None:
+            clauses.append("report_id = ?")
+            params.append(report_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         con = self._connect()
         try:
