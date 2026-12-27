@@ -34,6 +34,13 @@ class DataQualityStore:
     def _init_schema(self) -> None:
         con = self._connect()
         try:
+            # P26-P0-01: 先检测旧版单主键 quality_anomalies 表，避免建索引前报错或静默误操作
+            qa_info = con.execute("PRAGMA table_info(quality_anomalies)").fetchall()
+            pk_cols = [r[1] for r in qa_info if int(r[5]) > 0]
+            if qa_info and "report_id" not in pk_cols:
+                raise DataContractError(
+                    "MIGRATION_REQUIRED: 检测到旧版单主键 quality_anomalies Schema，禁止静默覆盖或丢弃重复异常"
+                )
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS quality_reports (
@@ -95,13 +102,6 @@ class DataQualityStore:
                 """
             )
             con.commit()
-            # P26-P0-01: 检测旧版单主键 quality_anomalies 表，要求显式 MIGRATION_REQUIRED（禁止清库）
-            qa_info = con.execute("PRAGMA table_info(quality_anomalies)").fetchall()
-            pk_cols = [r[1] for r in qa_info if int(r[5]) > 0]
-            if qa_info and "report_id" not in pk_cols:
-                raise DataContractError(
-                    "MIGRATION_REQUIRED: 检测到旧版单主键 quality_anomalies Schema，禁止静默覆盖或丢弃重复异常"
-                )
         finally:
             con.close()
 
