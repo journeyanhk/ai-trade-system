@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-final-patch4] - 2026-12-27 (PHASE 2.5 第七次独立审查两大最终阻断项关闭)
+- `FINAL-P0-02`：将 `proof_links` 正式传入 `commit_logical_batch()` 与 `record_observation_evidence()`，在同一 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务内原子提交；真实触发器故障注入验证整批回滚及恢复重放幂等。
+- `FINAL-P0-03`：增加 `physical_chain_id` 与权威 `economic_revision_num`（跨物理链不同经济内容缺少权威顺序抛 `DataConflictError`，具备权威顺序时按差额调整 `-0.50`）；新增不可变 `SettlementPriceEvidence` 支持独立价格修订差额 `-0.01`、防外部篡改与防回退；`test_r6_ev_04` 补齐离线确定性预期 `Decimal("-18.10")`。
+- 单次完整全量测试：**`250 passed, 0 failed, 0 skipped`（`29.67s`，`TOTAL 6154 607 90%`）**。
+
 ## [0.2.5-final-patch3] - 2026-12-26 (PHASE 2.5 第六次独立增量审查定向关闭整改)
 - `FINAL-P0-02`：`MarketIngestionService` 将 `pending_proof_links` 延迟至全部校验与正式批次/观察提交成功后写入，消除失败批次/冲突观察残留孤立 proof link。
 - `FINAL-P0-04`：`fetch_funding_rate_history()` 拒绝全部越界及混合越界满页（`out_of_range_count > 0 and (not records or len(settled_list) >= eff_lim)`）。
