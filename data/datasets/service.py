@@ -61,17 +61,28 @@ def _deserialize_payload(raw_json: str) -> dict[str, Any]:
     return _dec(json.loads(raw_json))
 
 
-def _map_revision_to_parquet_files(committed_files: Sequence[str]) -> dict[str, str]:
-    """P27-P1-01: 通过 DuckDB filename=true 精确建立 revision_id -> 实际来源 Parquet 文件映射。"""
+def _map_revision_to_parquet_files(committed_files: Sequence[str]) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+    """R2-P1-01: 通过 DuckDB filename=true 建立 (revision_id, received_time) 与 revision_id -> 实际 Parquet 文件映射。"""
     if not committed_files:
-        return {}
+        return {}, {}
     con = duckdb.connect()
     try:
         rel = con.execute(
-            "SELECT DISTINCT revision_id, filename FROM read_parquet(?, filename=true)",
+            "SELECT DISTINCT revision_id, received_time, filename FROM read_parquet(?, filename=true)",
             [list(committed_files)],
         )
-        return {str(r[0]): str(r[1]) for r in rel.fetchall()}
+        by_obs: dict[tuple[str, str], str] = {}
+        by_rev: dict[str, str] = {}
+        for rev_id, rx_t, fname in rel.fetchall():
+            r_str = str(rev_id)
+            f_str = str(fname)
+            if isinstance(rx_t, datetime):
+                rx_key = rx_t.astimezone(timezone.utc).isoformat(timespec="microseconds")
+            else:
+                rx_key = str(rx_t or "")
+            by_obs[(r_str, rx_key)] = f_str
+            by_rev.setdefault(r_str, f_str)
+        return by_obs, by_rev
     finally:
         con.close()
 
@@ -106,6 +117,7 @@ class DatasetService:
         eff_cutoff: datetime,
         query_mode: PITQueryMode,
         data_zone: DataZone,
+        data_qualification: DataQualification,
         specs: Sequence[DatasetSeriesSpec],
     ) -> QualityReportBinding:
         """P27-P0-04: 严格核验质量报告市场身份、窗口、查询模式、可信区域及知识截止。"""
@@ -133,6 +145,13 @@ class DatasetService:
                 f"DSV-16: 质量报告 {report_id!r} 时间窗口 [{rep.window_start.isoformat()}, {rep.window_end.isoformat()}) "
                 f"未完整覆盖数据集窗口 [{window_start.isoformat()}, {window_end.isoformat()})"
             )
+        # R2-P0-03 / DSV-R2-11: VERIFIED_PIT 严禁接受缺失来源/模式/知识截止的手工报告
+        if data_qualification == DataQualification.VERIFIED_PIT:
+            if rep.query_mode is None or rep.trusted_data_zone is None or rep.effective_cutoff is None:
+                raise DataContractError(
+                    f"DSV-R2-11: VERIFIED_PIT 质量报告 {report_id!r} 缺少必需来源字段 "
+                    "(query_mode / trusted_data_zone / effective_cutoff)"
+                )
         # P27-P0-04 / DSV-R1-15: 禁止离线手工诊断报告或错误来源/区域冒充正式证明
         if rep.query_mode in _DISALLOWED_DIAGNOSTIC_QUERY_MODES or (
             rep.query_mode is not None and rep.query_mode != query_mode.value
@@ -214,18 +233,37 @@ class DatasetService:
             )
         return expected_key
 
-    def _capture_native_watermarks(self, specs: Sequence[DatasetSeriesSpec]) -> dict[str, tuple[str, ...]]:
-        watermarks: dict[str, tuple[str, ...]] = {}
+    def _capture_source_watermarks(
+        self,
+        specs: Sequence[DatasetSeriesSpec],
+        derived_key_map: Mapping[tuple[str, str, str, str], str],
+        query_mode: PITQueryMode,
+        data_zone: DataZone,
+    ) -> dict[str, Any]:
+        """R2-P0-02: 同时捕获原生已提交文件水位与派生业务修订/血缘水位。"""
+        watermarks: dict[str, Any] = {}
         for spec in specs:
+            ex = spec.exchange.strip().lower()
+            mt = spec.market_type.strip().lower()
+            sym = spec.symbol.strip().upper()
+            dt_name = spec.data_type.strip().lower()
+            tf = spec.timeframe.strip()
             if spec.origin_type == DatasetOriginType.EXCHANGE_NATIVE:
-                pkey = self.market_store.resource_key(
-                    spec.exchange.strip().lower(),
-                    spec.market_type.strip().lower(),
-                    spec.symbol.strip().upper(),
-                    spec.data_type.strip().lower(),
-                    spec.timeframe.strip(),
+                pkey = self.market_store.resource_key(ex, mt, sym, dt_name, tf)
+                watermarks[f"native:{pkey}"] = tuple(sorted(self.market_store.index_store.list_committed_files(pkey)))
+            elif self.derived_store is not None and query_mode != PITQueryMode.EXPLORATORY_ESTIMATED:
+                supplied_skey = derived_key_map.get((ex, mt, sym, tf))
+                skey = self._validate_and_resolve_derived_key(
+                    spec=spec,
+                    query_mode=query_mode,
+                    data_zone=data_zone,
+                    supplied_key=supplied_skey,
                 )
-                watermarks[pkey] = tuple(sorted(self.market_store.index_store.list_committed_files(pkey)))
+                revs = self.derived_store.query_revision_audit(series_key=skey)
+                lins = self.derived_store.query_lineage_audit(series_key=skey)
+                max_ver = max((parse_data_version_num(str(r[0].get("data_version") or "v1")) for r in revs), default=0)
+                last_lin = lins[-1]["lineage_version_id"] if lins else ""
+                watermarks[f"derived:{skey}"] = (len(revs), max_ver, len(lins), last_lin)
         return watermarks
 
     def freeze_dataset(
@@ -279,54 +317,6 @@ class DatasetService:
             derived_series_keys=derived_series_keys,
             latency_model=latency_model,
             parent_dataset_version_id=parent_dataset_version_id,
-            created_at=created_at,
-        )
-
-    def freeze_sealed_holdout_fixture_only(
-        self,
-        *,
-        dataset_version_id: str,
-        dataset_name: str,
-        dataset_purpose: str,
-        data_qualification: DataQualification,
-        query_mode: PITQueryMode,
-        research_as_of: datetime,
-        data_cutoff: datetime,
-        window_start: datetime,
-        window_end: datetime,
-        series_specs: Sequence[DatasetSeriesSpec],
-        actor_role: ActorRole,
-        actor_identity: str,
-        source_identity: str = "offline_holdout_fixture",
-        algorithm_version: str = "dataset_v2.7",
-        assumption_version: str = "default_v1",
-        asset_universe_version_id: str | None = None,
-        quality_report_ids: Sequence[str] = (),
-        created_at: datetime | None = None,
-    ) -> DatasetVersionRecord:
-        """隔离测试 Fixture 专用封存构建入口（禁止暴露于 PlatformDataService 或 ReadOnlyResearchDataView）。"""
-        return self._freeze_internal(
-            dataset_version_id=dataset_version_id,
-            dataset_name=dataset_name,
-            dataset_purpose=dataset_purpose,
-            data_qualification=data_qualification,
-            data_zone=DataZone.SEALED_HOLDOUT,
-            query_mode=query_mode,
-            research_as_of=research_as_of,
-            data_cutoff=data_cutoff,
-            window_start=window_start,
-            window_end=window_end,
-            series_specs=series_specs,
-            actor_role=actor_role,
-            actor_identity=actor_identity,
-            source_identity=source_identity,
-            algorithm_version=algorithm_version,
-            assumption_version=assumption_version,
-            asset_universe_version_id=asset_universe_version_id,
-            quality_report_ids=quality_report_ids,
-            derived_series_keys=None,
-            latency_model=None,
-            parent_dataset_version_id=None,
             created_at=created_at,
         )
 
@@ -421,7 +411,7 @@ class DatasetService:
                 for attempt in range(max_attempts):
                     manifest_records.clear()
                     file_ref_map.clear()
-                    wm_before = self._capture_native_watermarks(series_specs)
+                    wm_before = self._capture_source_watermarks(series_specs, derived_key_map, query_mode, data_zone)
 
                     for spec in series_specs:
                         ex = spec.exchange.strip().lower()
@@ -454,12 +444,18 @@ class DatasetService:
                             for fp in committed_files:
                                 if not Path(fp).is_file():
                                     raise DataContractError(f"DSV-11: 冻结引用的已提交文件缺失: {fp}")
-                            rev_to_file = _map_revision_to_parquet_files(committed_files)
+                            rev_by_obs, rev_to_file = _map_revision_to_parquet_files(committed_files)
                             referenced_files: set[str] = set()
 
                             for r in rows:
                                 rev_id = str(r["revision_id"])
-                                exact_fp = rev_to_file.get(rev_id)
+                                rx_val = r.get("received_time")
+                                rx_key = (
+                                    rx_val.astimezone(timezone.utc).isoformat(timespec="microseconds")
+                                    if isinstance(rx_val, datetime)
+                                    else str(rx_val or "")
+                                )
+                                exact_fp = rev_by_obs.get((rev_id, rx_key)) or rev_to_file.get(rev_id)
                                 if exact_fp is not None:
                                     referenced_files.add(exact_fp)
                                 subtype = str(r.get("rate_kind") or "").strip().upper() if dt_name == "funding_rate" else ""
@@ -589,7 +585,7 @@ class DatasetService:
                                     )
                                 )
 
-                    wm_after = self._capture_native_watermarks(series_specs)
+                    wm_after = self._capture_source_watermarks(series_specs, derived_key_map, query_mode, data_zone)
                     if wm_after == wm_before:
                         break
                     if attempt == max_attempts - 1:
@@ -603,6 +599,7 @@ class DatasetService:
                         eff_cutoff=eff_cutoff,
                         query_mode=query_mode,
                         data_zone=data_zone,
+                        data_qualification=data_qualification,
                         specs=series_specs,
                     )
                     for rid in quality_report_ids
@@ -611,11 +608,13 @@ class DatasetService:
                     (q.exchange.strip().lower(), q.market_type.strip().lower(), q.symbol.strip().upper(), q.data_type.strip().lower(), q.timeframe.strip())
                     for q in q_bindings
                 }
+                # R2-P0-03 / DSV-R2-13: 区分 origin_type，原生报告不得覆盖派生质量资格
                 unverified_keys = tuple(
                     sorted(
-                        f"{s.exchange.strip().lower()}|{s.market_type.strip().lower()}|{s.symbol.strip().upper()}|{s.data_type.strip().lower()}|{s.timeframe.strip()}"
+                        f"{s.origin_type.value}|{s.exchange.strip().lower()}|{s.market_type.strip().lower()}|{s.symbol.strip().upper()}|{s.data_type.strip().lower()}|{s.timeframe.strip()}"
                         for s in series_specs
-                        if (s.exchange.strip().lower(), s.market_type.strip().lower(), s.symbol.strip().upper(), s.data_type.strip().lower(), s.timeframe.strip())
+                        if s.origin_type == DatasetOriginType.DERIVED_AGGREGATION
+                        or (s.exchange.strip().lower(), s.market_type.strip().lower(), s.symbol.strip().upper(), s.data_type.strip().lower(), s.timeframe.strip())
                         not in covered_keys
                     )
                 )
@@ -726,6 +725,7 @@ class DatasetService:
         _, manifest = self.version_store.load_verified_manifest(
             dataset_version_id,
             verify_files=verify_files,
+            verify_quality_store=self.quality_store,
         )
         eff = min(dt, manifest.research_as_of, manifest.data_cutoff)
         if research_as_of is not None:
@@ -769,19 +769,14 @@ class DatasetService:
                 entry.subtype,
             )
             prev = chosen.get(k)
-            cand_rank = (
-                entry.data_version_num,
-                entry.available_time,
-                entry.received_time or entry.available_time,
-            )
+            # R2-P1-01: 统一正式 PIT 规则：data_version_num DESC, received_time ASC（更早首次观察优先）
+            cand_rx = entry.received_time or entry.available_time
+            cand_rank = (entry.data_version_num, -cand_rx.timestamp())
             if prev is None:
                 chosen[k] = entry
             else:
-                prev_rank = (
-                    prev.data_version_num,
-                    prev.available_time,
-                    prev.received_time or prev.available_time,
-                )
+                prev_rx = prev.received_time or prev.available_time
+                prev_rank = (prev.data_version_num, -prev_rx.timestamp())
                 if cand_rank > prev_rank:
                     chosen[k] = entry
 
@@ -830,22 +825,37 @@ class DatasetService:
         dataset_version_id: str,
         as_of_time: datetime,
         decision_time: datetime | None = None,
+        actor_role: ActorRole | None = None,
+        actor_identity: str | None = None,
     ) -> list[AssetUniverseEntry]:
-        """P27-P1-02 / DSV-R1-21: 仅允许读取冻结数据集本身绑定的资产池版本（禁止外部偷换）。"""
+        """R2-P0-01 / R2-P0-04: 统一封存授权、强制知识截止 <= min(dt, research_as_of, data_cutoff) 并校验条目完整性。"""
         if self.universe_registry is None:
             raise DataContractError("PHASE 2.7: 未配置 universe_registry")
+        rec = self.version_store.get_version(dataset_version_id)
+        if rec.data_zone == DataZone.SEALED_HOLDOUT:
+            if actor_role is None or actor_identity is None:
+                raise SecurityViolationError("DSV-R2-03: 封存数据集绑定资产池查询必须提供可信调用身份")
+            self._authorize_and_audit(
+                rec=rec,
+                actor_role=actor_role,
+                actor_identity=actor_identity,
+                purpose="query_bound_universe_as_of",
+                simulated_decision_time=decision_time or as_of_time,
+            )
         _, manifest = self.version_store.load_verified_manifest(dataset_version_id, verify_files=False)
         if not manifest.asset_universe_version_id:
             raise DataContractError(f"DSV-R1-21: 数据集 {dataset_version_id!r} 未绑定资产池版本")
-        cur_digest, _ = self.universe_registry.get_version_meta(manifest.asset_universe_version_id)
-        if manifest.asset_universe_digest and cur_digest != manifest.asset_universe_digest:
-            raise DataConflictError(
-                f"DSV-R1-21: 绑定资产池 {manifest.asset_universe_version_id!r} 摘要已被修改"
-            )
+        self.universe_registry.verify_version_integrity(
+            manifest.asset_universe_version_id,
+            expected_digest=manifest.asset_universe_digest,
+        )
+        eff_dt = min(manifest.research_as_of, manifest.data_cutoff)
+        if decision_time is not None:
+            eff_dt = min(eff_dt, require_utc(decision_time, "decision_time"))
         return self.universe_registry.query_universe_as_of(
             asset_universe_version_id=manifest.asset_universe_version_id,
             as_of_time=as_of_time,
-            decision_time=decision_time,
+            decision_time=eff_dt,
         )
 
 
@@ -920,7 +930,7 @@ class ReadOnlyResearchDataView:
         timeframe: str | None = None,
     ) -> list[dict[str, Any]]:
         # P27-P1-01: 正式只读消费者强制 verify_files=True，不得关闭完整性校验
-        return self._service.query_dataset_as_of(
+        rows = self._service.query_dataset_as_of(
             dataset_version_id=dataset_version_id,
             decision_time=decision_time,
             actor_role=self._actor_role,
@@ -933,6 +943,10 @@ class ReadOnlyResearchDataView:
             purpose="readonly_research_query",
             verify_files=True,
         )
+        # R2-P0-01: 普通研究输出不暴露底层物理文件路径
+        for r in rows:
+            r.pop("source_file_path", None)
+        return rows
 
     def query_bound_universe_as_of(
         self,
@@ -945,4 +959,6 @@ class ReadOnlyResearchDataView:
             dataset_version_id=dataset_version_id,
             as_of_time=as_of_time,
             decision_time=decision_time,
+            actor_role=self._actor_role,
+            actor_identity=self._actor_identity,
         )

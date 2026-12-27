@@ -22,9 +22,16 @@ class DataServiceUnavailableError(RuntimeError):
 class PlatformDataService:
     """正式运行期受控数据服务：持有冻结的 DuckDBParquetStore 与只读研究接口。"""
 
-    def __init__(self, store: DuckDBParquetStore, *, config_version_id: str) -> None:
+    def __init__(
+        self,
+        store: DuckDBParquetStore,
+        *,
+        config_version_id: str,
+        dataset_service: Any | None = None,
+    ) -> None:
         self._store = store
         self.config_version_id = config_version_id
+        self._dataset_service = dataset_service
 
     @classmethod
     def initialize_from_runtime(
@@ -104,15 +111,18 @@ class PlatformDataService:
     def create_dataset_research_view(
         self,
         *,
-        dataset_service: Any,
         actor_identity: str,
         actor_role: ActorRole,
+        dataset_service: Any | None = None,
     ) -> Any:
-        """P27-P0-03 / DSV-R1-10: 将正式数据集只读视图与 PlatformDataService 运行时服务接线。"""
+        """R2-P0-01: 优先使用 PlatformDataService 已绑定的受信任 dataset_service，返回固定身份只读视图。"""
         from data.datasets.service import ReadOnlyResearchDataView as DatasetReadOnlyView
 
+        svc = self._dataset_service if self._dataset_service is not None else dataset_service
+        if svc is None:
+            raise ValueError("PlatformDataService 未绑定 dataset_service")
         return DatasetReadOnlyView(
-            dataset_service=dataset_service,
+            dataset_service=svc,
             actor_identity=actor_identity,
             actor_role=actor_role,
         )

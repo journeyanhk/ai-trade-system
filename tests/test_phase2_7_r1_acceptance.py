@@ -78,13 +78,17 @@ def test_dsv_r1_10_11_12_13_runtime_wiring_audit_times_and_trigger_fail_closed(t
     t0 = datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc)
     t1 = t0 + timedelta(hours=1)
     _ingest_ohlcv(ing, event_time=t0, close="90100", rx=t1 + timedelta(seconds=5))
-    svc.freeze_sealed_holdout_fixture_only(
+    svc._freeze_internal(
         dataset_version_id="dsv_ho_r1", dataset_name="ho", dataset_purpose="eval",
-        data_qualification=DataQualification.VERIFIED_PIT, query_mode=PITQueryMode.OBSERVED_AS_OF,
+        data_qualification=DataQualification.VERIFIED_PIT, data_zone=DataZone.SEALED_HOLDOUT,
+        query_mode=PITQueryMode.OBSERVED_AS_OF,
         research_as_of=t1 + timedelta(minutes=10), data_cutoff=t1 + timedelta(minutes=10),
         window_start=t0, window_end=t1,
         series_specs=[DatasetSeriesSpec("binance", "perp", "BTCUSDT", "ohlcv", "1h")],
         actor_role=ActorRole.SYSTEM_CORE, actor_identity="sys",
+        source_identity="offline_holdout_fixture", algorithm_version="dataset_v2.7",
+        assumption_version="default_v1", asset_universe_version_id=None, quality_report_ids=(),
+        derived_series_keys=None, latency_model=None, parent_dataset_version_id=None, created_at=None,
     )
 
     # DSV-R1-10: 通过 PlatformDataService 获取绑定身份的只读视图
