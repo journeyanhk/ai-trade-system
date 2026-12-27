@@ -181,6 +181,7 @@ def test_p26_05_store_integration_and_sqlite_persistence_reopen(tmp_path: Path) 
         data_type="ohlcv", timeframe="1h",
         window_start=t0, window_end=t0 + timedelta(hours=2),
         decision_time=t0 + timedelta(hours=3),
+        actor_role=ActorRole.SYSTEM_CORE,
         quality_store=qstore,
     )
     assert rep.expected_slots == 2 and rep.observed_slots == 1 and rep.missing_slots == 1
