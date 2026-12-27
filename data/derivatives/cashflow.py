@@ -675,6 +675,18 @@ class FundingCashflowCalculator:
             raise DataConflictError(
                 "FINAL-P0-03-B: 禁止使用缺少价格修订证据的结果覆盖已绑定可信价格修订的权威状态"
             )
+        if prev.price_event_key is not None and res.price_event_key is None:
+            raise DataConflictError(
+                f"P2.5 P0: 禁止使用缺少价格事件身份的结果覆盖已绑定价格事件 ({prev.price_event_key!r}) 的权威状态"
+            )
+        if (
+            prev.price_event_key is not None
+            and res.price_event_key is not None
+            and prev.price_event_key != res.price_event_key
+        ):
+            raise DataConflictError(
+                f"P2.5 P0: 不可比较的不同价格事件链 ({prev.price_event_key!r} vs {res.price_event_key!r})，禁止按局部版本号比较或覆盖"
+            )
 
         # FINAL-P0-03-A: 跨物理分区修订链协调（严禁直接比较不同分区的局部版本号）
         cross_chain = (
@@ -744,14 +756,6 @@ class FundingCashflowCalculator:
                 and prev.price_revision_num is not None
                 and res.price_revision_num is not None
             ):
-                if (
-                    prev.price_event_key is not None
-                    and res.price_event_key is not None
-                    and prev.price_event_key != res.price_event_key
-                ):
-                    raise DataConflictError(
-                        f"P2.5 P0: 不可比较的不同价格事件链 ({prev.price_event_key!r} vs {res.price_event_key!r})，禁止按局部版本号覆盖"
-                    )
                 if res.price_revision_num < prev.price_revision_num:
                     return prev, Decimal("0")
                 if res.price_revision_num > prev.price_revision_num:
