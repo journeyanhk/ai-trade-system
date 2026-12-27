@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -96,6 +97,95 @@ class OpeningFlatProof:
 
 
 @dataclass(frozen=True)
+class SettlementPriceEvidence:
+    """FINAL-P0-03-B/C: 正式不可变结算参考价格证据（绑定工具、来源、适用时间、可见时间与价格修订身份）。"""
+
+    exchange: str
+    market_type: str
+    symbol: str
+    price_source: str
+    settlement_reference_price: Decimal
+    price_time: datetime
+    information_available_time: datetime
+    price_revision_id: str
+    price_revision_num: int = 1
+    data_quality: str = "OK"
+    price_evidence_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.exchange.strip() or not self.market_type.strip() or not self.symbol.strip():
+            raise DataContractError("FINAL-P0-03: SettlementPriceEvidence 必须绑定完整 exchange/market_type/symbol")
+        if self.price_source.strip().lower() not in TRUSTED_SETTLEMENT_PRICE_SOURCES:
+            raise DataContractError(f"FINAL-P0-03: 不可信价格来源: {self.price_source!r}")
+        if not self.price_revision_id.strip():
+            raise DataContractError("FINAL-P0-03: SettlementPriceEvidence 必须提供非空 price_revision_id")
+        _require_strict_positive_int(self.price_revision_num, "price_revision_num")
+        px = to_decimal(self.settlement_reference_price, field_name="settlement_reference_price")
+        if not px.is_finite() or px <= Decimal("0"):
+            raise DataContractError(f"FINAL-P0-03: 结算参考价格必须为有限正数: {self.settlement_reference_price!r}")
+        pt = _require_utc(self.price_time, "price_time")
+        avail = _require_utc(self.information_available_time, "information_available_time")
+        if avail < pt:
+            raise DataContractError("FINAL-P0-03: 价格信息可见时间不得早于价格适用时间")
+        if str(self.data_quality).strip().upper() in INVALID_DATA_QUALITIES:
+            raise DataContractError(f"FINAL-P0-03: 不可用价格数据质量: {self.data_quality!r}")
+        object.__setattr__(self, "settlement_reference_price", px)
+        object.__setattr__(self, "price_time", pt)
+        object.__setattr__(self, "information_available_time", avail)
+        raw = "|".join([
+            self.exchange.strip().lower(),
+            self.market_type.strip().lower(),
+            self.symbol.strip().upper(),
+            self.price_source.strip().lower(),
+            str(px),
+            pt.isoformat(),
+            avail.isoformat(),
+            self.price_revision_id.strip(),
+            str(self.price_revision_num),
+        ])
+        recomputed = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        if self.price_evidence_id and self.price_evidence_id != recomputed:
+            raise DataContractError(
+                f"FINAL-P0-03: price_evidence_id 不匹配: 传入={self.price_evidence_id!r} != 重算={recomputed!r}"
+            )
+        object.__setattr__(self, "price_evidence_id", recomputed)
+
+    @classmethod
+    def from_mark_price_record(
+        cls,
+        record: Mapping[str, Any],
+        *,
+        price_revision_num: int | None = None,
+    ) -> "SettlementPriceEvidence":
+        px = record.get("mark_price")
+        if px is None:
+            raise DataContractError("FINAL-P0-03: Mark 价格记录缺失 mark_price")
+        ver_str = str(record.get("data_version") or "").strip().lower()
+        if price_revision_num is None:
+            if not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
+                raise DataContractError(f"FINAL-P0-03: 非法 Mark 价格 data_version={record.get('data_version')!r}")
+            price_revision_num = int(ver_str[1:])
+        else:
+            _require_strict_positive_int(price_revision_num, "price_revision_num")
+        pt = record.get("close_time") or record.get("event_time")
+        avail = record.get("available_time") or record.get("received_time")
+        if not isinstance(pt, datetime) or not isinstance(avail, datetime):
+            raise DataContractError("FINAL-P0-03: Mark 价格记录缺少有效适用时间或可见时间")
+        return cls(
+            exchange=str(record["exchange"]),
+            market_type=str(record["market_type"]),
+            symbol=str(record["symbol"]),
+            price_source="mark_price",
+            settlement_reference_price=to_decimal(px, field_name="mark_price"),
+            price_time=pt,
+            information_available_time=avail,
+            price_revision_id=str(record.get("revision_id") or f"mark:{ver_str}"),
+            price_revision_num=price_revision_num,
+            data_quality=str(record.get("data_quality") or "OK"),
+        )
+
+
+@dataclass(frozen=True)
 class FundingSettlementEvent:
     """单次资金费用结算经济事件。"""
 
@@ -116,6 +206,9 @@ class FundingSettlementEvent:
     funding_revision_num: int = 1
     funding_interval_status: str = "UNKNOWN"
     data_quality: str = "OK"
+    physical_chain_id: str | None = None
+    economic_revision_num: int | None = None
+    price_evidence: SettlementPriceEvidence | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "settlement_time", _require_utc(self.settlement_time, "settlement_time"))
@@ -123,8 +216,26 @@ class FundingSettlementEvent:
         if self.settlement_price_time is not None:
             object.__setattr__(self, "settlement_price_time", _require_utc(self.settlement_price_time, "settlement_price_time"))
         _require_strict_positive_int(self.funding_revision_num, "funding_revision_num")
+        if self.economic_revision_num is not None:
+            _require_strict_positive_int(self.economic_revision_num, "economic_revision_num")
+        if self.physical_chain_id is None and ":" in self.funding_revision_id:
+            prefix = self.funding_revision_id.split(":", 1)[0].strip().lower()
+            if prefix:
+                object.__setattr__(self, "physical_chain_id", prefix)
         object.__setattr__(self, "settled_funding_rate", to_decimal(self.settled_funding_rate, field_name="settled_funding_rate"))
-        if self.settlement_reference_price is not None:
+        if self.price_evidence is not None:
+            if (
+                self.price_evidence.exchange.strip().lower() != self.exchange.strip().lower()
+                or self.price_evidence.market_type.strip().lower() != self.market_type.strip().lower()
+                or self.price_evidence.symbol.strip().upper() != self.symbol.strip().upper()
+            ):
+                raise DataContractError("FINAL-P0-03: price_evidence 标的工具与 FundingSettlementEvent 不一致")
+            if self.settlement_reference_price is not None and to_decimal(self.settlement_reference_price, field_name="settlement_reference_price") != self.price_evidence.settlement_reference_price:
+                raise DataContractError("FINAL-P0-03: 严禁外部价格覆盖已绑定的 price_evidence")
+            object.__setattr__(self, "settlement_reference_price", self.price_evidence.settlement_reference_price)
+            object.__setattr__(self, "settlement_price_source", self.price_evidence.price_source)
+            object.__setattr__(self, "settlement_price_time", self.price_evidence.price_time)
+        elif self.settlement_reference_price is not None:
             object.__setattr__(
                 self,
                 "settlement_reference_price",
@@ -187,6 +298,11 @@ class FundingCostResult:
     settlement_price_source: str | None = None
     settlement_price_time: datetime | None = None
     calculation_mode: str = "OBSERVED_SETTLEMENT"
+    physical_chain_id: str | None = None
+    economic_revision_num: int | None = None
+    price_evidence_id: str | None = None
+    price_revision_id: str | None = None
+    price_revision_num: int | None = None
 
 
 class FundingSettlementEventFactory:
@@ -419,6 +535,11 @@ class FundingCashflowCalculator:
             settlement_price_source=event.settlement_price_source,
             settlement_price_time=event.settlement_price_time,
             calculation_mode=mode,
+            physical_chain_id=event.physical_chain_id,
+            economic_revision_num=event.economic_revision_num,
+            price_evidence_id=event.price_evidence.price_evidence_id if event.price_evidence else None,
+            price_revision_id=event.price_evidence.price_revision_id if event.price_evidence else None,
+            price_revision_num=event.price_evidence.price_revision_num if event.price_evidence else None,
         )
 
     def apply_or_adjust(
@@ -456,21 +577,59 @@ class FundingCashflowCalculator:
             self._applied[key] = res
             return res, res.funding_cashflow
 
-        # 数值比较修订号（禁止字符串 'v2' vs 'v10' 错序）
-        if res.funding_revision_num < prev.funding_revision_num:
+        # FINAL-P0-03-A: 跨物理分区修订链协调（严禁直接比较不同分区的局部版本号）
+        cross_chain = (
+            prev.physical_chain_id is not None
+            and res.physical_chain_id is not None
+            and prev.physical_chain_id != res.physical_chain_id
+        )
+        same_economic_content = (
+            prev.funding_rate == res.funding_rate
+            and prev.settlement_reference_price == res.settlement_reference_price
+            and prev.signed_quantity == res.signed_quantity
+        )
+        if cross_chain:
+            if same_economic_content:
+                return prev, Decimal("0")
+            if prev.economic_revision_num is not None and res.economic_revision_num is not None:
+                if res.economic_revision_num < prev.economic_revision_num:
+                    return prev, Decimal("0")
+                if res.economic_revision_num > prev.economic_revision_num:
+                    delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
+                    self._applied[key] = res
+                    return res, delta
+                raise DataConflictError(
+                    f"FINAL-P0-03: 跨物理分区同经济修订号 e{res.economic_revision_num} 内容冲突 ({canonical_event_id})"
+                )
+            raise DataConflictError(
+                f"FINAL-P0-03: 跨物理分区 ({prev.physical_chain_id!r} vs {res.physical_chain_id!r}) "
+                f"不同经济内容缺少权威 economic_revision_num，拒绝按局部版本号猜测顺序"
+            )
+
+        # 同链优先使用权威 economic_revision_num（若双方均提供），否则使用同链数值 funding_revision_num
+        prev_ord = prev.economic_revision_num if (prev.economic_revision_num is not None and res.economic_revision_num is not None) else prev.funding_revision_num
+        curr_ord = res.economic_revision_num if (prev.economic_revision_num is not None and res.economic_revision_num is not None) else res.funding_revision_num
+        if curr_ord < prev_ord:
             # 反序重放旧修订 -> 不得回退权威费用，返回当前权威结果及 delta=0
             return prev, Decimal("0")
-        if res.funding_revision_num == prev.funding_revision_num:
-            # FINAL-P0-03-B: 经济内容相同（含跨物理分区 unknown:v1 -> 8h:v1 证明升级）不得误报冲突或重复扣费
-            same_economic_content = (
+        if curr_ord == prev_ord:
+            # FINAL-P0-03-C: Funding 修订号相同且存在独立价格修订证据时，按 price_revision_num 差额调整
+            if (
                 prev.funding_rate == res.funding_rate
-                and prev.settlement_reference_price == res.settlement_reference_price
                 and prev.signed_quantity == res.signed_quantity
-            )
+                and prev.price_revision_num is not None
+                and res.price_revision_num is not None
+            ):
+                if res.price_revision_num < prev.price_revision_num:
+                    return prev, Decimal("0")
+                if res.price_revision_num > prev.price_revision_num:
+                    delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
+                    self._applied[key] = res
+                    return res, delta
             if same_economic_content:
                 return prev, Decimal("0")
             raise DataConflictError(
-                f"P0-04: 相同资金费用事件 ({event.funding_event_identity}) 同修订 v{res.funding_revision_num} 经济内容冲突"
+                f"P0-04: 相同资金费用事件 ({canonical_event_id}) 同修订 v{curr_ord} 经济内容冲突"
             )
         delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
         self._applied[key] = res

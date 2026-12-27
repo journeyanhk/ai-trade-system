@@ -10,6 +10,7 @@ from data.derivatives.cashflow import (
     FundingSettlementEvent,
     FundingSettlementEventFactory,
     OpeningFlatProof,
+    SettlementPriceEvidence,
     TRUSTED_SETTLEMENT_PRICE_SOURCES,
     VALID_CALCULATION_MODES,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "OpeningFlatProof",
     "PremiumIndexRecord",
     "PriceReferenceBarRecord",
+    "SettlementPriceEvidence",
     "TRUSTED_SETTLEMENT_PRICE_SOURCES",
     "VALID_CALCULATION_MODES",
     "compute_mark_index_basis",
