@@ -1,0 +1,132 @@
+"""PHASE 2.6 数据质量与异常监控数据模型（不可变、UTC 带时区、精确 Decimal）。"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from enum import Enum
+
+from data.contracts import DataContractError
+
+
+def require_utc(dt: datetime, field_name: str) -> datetime:
+    if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
+        raise DataContractError(f"PHASE 2.6: 时间字段 {field_name!r} 必须为带时区 UTC datetime")
+    return dt.astimezone(timezone.utc)
+
+
+class AnomalyType(str, Enum):
+    MISSING_SLOT = "MISSING_SLOT"
+    DUPLICATE_EVENT = "DUPLICATE_EVENT"
+    LATE_ARRIVAL = "LATE_ARRIVAL"
+    REVISION_DETECTED = "REVISION_DETECTED"
+    OHLC_INTEGRITY = "OHLC_INTEGRITY"
+    PRICE_JUMP = "PRICE_JUMP"
+    ZERO_VOLUME_STALE = "ZERO_VOLUME_STALE"
+    TIMESTAMP_MISALIGNED = "TIMESTAMP_MISALIGNED"
+    NEGATIVE_OR_INVALID_VALUE = "NEGATIVE_OR_INVALID_VALUE"
+    CLOCK_SKEW = "CLOCK_SKEW"
+
+
+class AnomalySeverity(str, Enum):
+    INFO = "INFO"
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+
+
+class DataQualityStatus(str, Enum):
+    HEALTHY = "HEALTHY"
+    DEGRADED = "DEGRADED"
+    UNHEALTHY = "UNHEALTHY"
+    NO_DATA = "NO_DATA"
+
+
+@dataclass(frozen=True)
+class DataAnomalyEvent:
+    """单条确定性数据质量异常事件（持久化保留，禁止静默删除）。"""
+
+    anomaly_type: AnomalyType
+    severity: AnomalySeverity
+    exchange: str
+    market_type: str
+    symbol: str
+    data_type: str
+    timeframe: str
+    event_time: datetime
+    detected_at: datetime
+    details: str
+    metric_value: Decimal | None = None
+    threshold: Decimal | None = None
+    anomaly_id: str = ""
+
+    def __post_init__(self) -> None:
+        ev = require_utc(self.event_time, "event_time")
+        det = require_utc(self.detected_at, "detected_at")
+        object.__setattr__(self, "event_time", ev)
+        object.__setattr__(self, "detected_at", det)
+        if not self.anomaly_id:
+            raw = "|".join([
+                self.anomaly_type.value,
+                self.severity.value,
+                self.exchange.strip().lower(),
+                self.market_type.strip().lower(),
+                self.symbol.strip().upper(),
+                self.data_type.strip().lower(),
+                self.timeframe.strip(),
+                ev.isoformat(),
+                self.details,
+            ])
+            object.__setattr__(self, "anomaly_id", f"anom_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]}")
+
+
+@dataclass(frozen=True)
+class DataQualityReport:
+    """单分区单时间窗的数据质量评估报告。"""
+
+    exchange: str
+    market_type: str
+    symbol: str
+    data_type: str
+    timeframe: str
+    window_start: datetime
+    window_end: datetime
+    evaluated_at: datetime
+    status: DataQualityStatus
+    expected_slots: int
+    observed_slots: int
+    missing_slots: int
+    duplicate_count: int
+    late_count: int
+    revision_count: int
+    critical_count: int
+    warning_count: int
+    completeness_ratio: Decimal | None  # expected_slots == 0 时保持 None，禁止静默填 0
+    anomalies: tuple[DataAnomalyEvent, ...] = field(default_factory=tuple)
+    report_id: str = ""
+
+    def __post_init__(self) -> None:
+        ws = require_utc(self.window_start, "window_start")
+        we = require_utc(self.window_end, "window_end")
+        ea = require_utc(self.evaluated_at, "evaluated_at")
+        if we <= ws:
+            raise DataContractError("PHASE 2.6: window_end 必须严格晚于 window_start")
+        object.__setattr__(self, "window_start", ws)
+        object.__setattr__(self, "window_end", we)
+        object.__setattr__(self, "evaluated_at", ea)
+        if not self.report_id:
+            raw = "|".join([
+                self.exchange.strip().lower(),
+                self.market_type.strip().lower(),
+                self.symbol.strip().upper(),
+                self.data_type.strip().lower(),
+                self.timeframe.strip(),
+                ws.isoformat(),
+                we.isoformat(),
+                ea.isoformat(),
+                self.status.value,
+                str(self.observed_slots),
+                str(self.missing_slots),
+            ])
+            object.__setattr__(self, "report_id", f"dqr_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]}")
