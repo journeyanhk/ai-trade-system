@@ -177,7 +177,9 @@ class ManifestRecordEntry:
     source_timeframe: str | None = None
     aggregation_algorithm_version: str | None = None
     lineage_event_id: str | None = None
+    lineage_available_time: datetime | None = None
     component_revisions: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    lineage_history: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     # 不可变序列化载荷（确保重开/新进程与冻结后新增修订完全隔离）
     payload_json: str = ""
 
@@ -188,6 +190,8 @@ class ManifestRecordEntry:
             object.__setattr__(self, "received_time", require_utc(self.received_time, "received_time"))
         if self.source_publish_time is not None:
             object.__setattr__(self, "source_publish_time", require_utc(self.source_publish_time, "source_publish_time"))
+        if self.lineage_available_time is not None:
+            object.__setattr__(self, "lineage_available_time", require_utc(self.lineage_available_time, "lineage_available_time"))
         if self.data_version_num < 1:
             raise DataContractError(f"PHASE 2.7: data_version_num 必须 >= 1，收到 {self.data_version_num}")
         if not self.revision_id.strip() or not self.content_hash.strip():
@@ -233,7 +237,9 @@ class ManifestRecordEntry:
             "source_timeframe": self.source_timeframe,
             "aggregation_algorithm_version": self.aggregation_algorithm_version,
             "lineage_event_id": self.lineage_event_id,
+            "lineage_available_time": self.lineage_available_time,
             "component_revisions": list(self.component_revisions),
+            "lineage_history": list(self.lineage_history),
             "payload_json": self.payload_json,
         }
 
@@ -260,10 +266,15 @@ class QualityReportBinding:
     missing_slots: int = 0
     critical_count: int = 0
     warning_count: int = 0
+    query_mode: str | None = None
+    trusted_data_zone: str | None = None
+    effective_cutoff: datetime | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "window_start", require_utc(self.window_start, "window_start"))
         object.__setattr__(self, "window_end", require_utc(self.window_end, "window_end"))
+        if self.effective_cutoff is not None:
+            object.__setattr__(self, "effective_cutoff", require_utc(self.effective_cutoff, "effective_cutoff"))
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
@@ -285,6 +296,9 @@ class QualityReportBinding:
             "missing_slots": self.missing_slots,
             "critical_count": self.critical_count,
             "warning_count": self.warning_count,
+            "query_mode": self.query_mode,
+            "trusted_data_zone": self.trusted_data_zone,
+            "effective_cutoff": self.effective_cutoff,
         }
 
 
@@ -311,6 +325,9 @@ class DatasetManifest:
     file_refs: tuple[ManifestFileRef, ...] = field(default_factory=tuple)
     quality_bindings: tuple[QualityReportBinding, ...] = field(default_factory=tuple)
     latency_model: ExploratoryLatencyModel | None = None
+    asset_universe_digest: str | None = None
+    asset_universe_rule_version: str | None = None
+    unverified_series_keys: tuple[str, ...] = field(default_factory=tuple)
     manifest_digest: str = ""
 
     def __post_init__(self) -> None:
@@ -367,6 +384,9 @@ class DatasetManifest:
             "file_refs": [f.to_canonical_dict() for f in self.file_refs],
             "quality_bindings": [q.to_canonical_dict() for q in self.quality_bindings],
             "latency_model": self.latency_model.to_canonical_dict() if self.latency_model else None,
+            "asset_universe_digest": self.asset_universe_digest,
+            "asset_universe_rule_version": self.asset_universe_rule_version,
+            "unverified_series_keys": sorted(self.unverified_series_keys),
         }
 
 

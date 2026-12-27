@@ -31,6 +31,7 @@ class HoldoutAccessEvent:
     reason: str
     approval_id: str | None
     correlation_id: str
+    simulated_decision_time: datetime | None = None
 
 
 class HoldoutAccessAuditor:
@@ -61,12 +62,16 @@ class HoldoutAccessAuditor:
                     decision TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     approval_id TEXT,
-                    correlation_id TEXT NOT NULL
+                    correlation_id TEXT NOT NULL,
+                    simulated_decision_time TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_holdout_audit_time
                     ON holdout_access_audit(request_time DESC);
                 """
             )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(holdout_access_audit)").fetchall()}
+            if "simulated_decision_time" not in cols:
+                con.execute("ALTER TABLE holdout_access_audit ADD COLUMN simulated_decision_time TEXT")
             con.commit()
         finally:
             con.close()
@@ -83,12 +88,14 @@ class HoldoutAccessAuditor:
         reason: str,
         approval_id: str | None = None,
         correlation_id: str | None = None,
+        simulated_decision_time: datetime | None = None,
     ) -> HoldoutAccessEvent:
         """独立短事务持久化审计事件；失败时抛 HoldoutAuditWriteError（Fail-Closed）。"""
         dec = decision.strip().upper()
         if dec not in {"ALLOW", "DENY"}:
             raise HoldoutAuditWriteError(f"PHASE 2.7: 非法审计 decision={decision!r}")
         rt = require_utc(request_time, "request_time")
+        sdt = require_utc(simulated_decision_time, "simulated_decision_time") if simulated_decision_time is not None else None
         role_val = actor_role.value if isinstance(actor_role, ActorRole) else str(actor_role)
         ev = HoldoutAccessEvent(
             access_event_id=f"ha_{uuid.uuid4().hex[:20]}",
@@ -101,6 +108,7 @@ class HoldoutAccessAuditor:
             reason=str(reason),
             approval_id=approval_id,
             correlation_id=correlation_id or f"corr_{uuid.uuid4().hex[:16]}",
+            simulated_decision_time=sdt,
         )
         try:
             con = self._connect()
@@ -110,8 +118,9 @@ class HoldoutAccessAuditor:
                     """
                     INSERT INTO holdout_access_audit
                     (access_event_id, actor_identity, actor_role, request_time,
-                     resource_identity, purpose, decision, reason, approval_id, correlation_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     resource_identity, purpose, decision, reason, approval_id, correlation_id,
+                     simulated_decision_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         ev.access_event_id,
@@ -124,6 +133,7 @@ class HoldoutAccessAuditor:
                         ev.reason,
                         ev.approval_id,
                         ev.correlation_id,
+                        ev.simulated_decision_time.isoformat(timespec="microseconds") if ev.simulated_decision_time else None,
                     ],
                 )
                 con.commit()
@@ -145,7 +155,8 @@ class HoldoutAccessAuditor:
                 rows = con.execute(
                     """
                     SELECT access_event_id, actor_identity, actor_role, request_time,
-                           resource_identity, purpose, decision, reason, approval_id, correlation_id
+                           resource_identity, purpose, decision, reason, approval_id, correlation_id,
+                           simulated_decision_time
                     FROM holdout_access_audit WHERE resource_identity = ?
                     ORDER BY request_time ASC, access_event_id ASC
                     """,
@@ -155,7 +166,8 @@ class HoldoutAccessAuditor:
                 rows = con.execute(
                     """
                     SELECT access_event_id, actor_identity, actor_role, request_time,
-                           resource_identity, purpose, decision, reason, approval_id, correlation_id
+                           resource_identity, purpose, decision, reason, approval_id, correlation_id,
+                           simulated_decision_time
                     FROM holdout_access_audit ORDER BY request_time ASC, access_event_id ASC
                     """
                 ).fetchall()
@@ -171,6 +183,7 @@ class HoldoutAccessAuditor:
                     reason=r[7],
                     approval_id=r[8],
                     correlation_id=r[9],
+                    simulated_decision_time=datetime.fromisoformat(r[10]).astimezone(timezone.utc) if r[10] else None,
                 )
                 for r in rows
             ]

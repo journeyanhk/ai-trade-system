@@ -83,7 +83,9 @@ def _manifest_from_json(raw_json: str) -> DatasetManifest:
             source_timeframe=r.get("source_timeframe"),
             aggregation_algorithm_version=r.get("aggregation_algorithm_version"),
             lineage_event_id=r.get("lineage_event_id"),
+            lineage_available_time=r.get("lineage_available_time"),
             component_revisions=tuple(r.get("component_revisions") or ()),
+            lineage_history=tuple(r.get("lineage_history") or ()),
             payload_json=r.get("payload_json") or "",
         )
         for r in data["records"]
@@ -117,6 +119,9 @@ def _manifest_from_json(raw_json: str) -> DatasetManifest:
             missing_slots=int(q.get("missing_slots") or 0),
             critical_count=int(q.get("critical_count") or 0),
             warning_count=int(q.get("warning_count") or 0),
+            query_mode=q.get("query_mode"),
+            trusted_data_zone=q.get("trusted_data_zone"),
+            effective_cutoff=q.get("effective_cutoff"),
         )
         for q in data.get("quality_bindings") or ()
     )
@@ -151,6 +156,9 @@ def _manifest_from_json(raw_json: str) -> DatasetManifest:
         file_refs=file_refs,
         quality_bindings=quality_bindings,
         latency_model=lat,
+        asset_universe_digest=data.get("asset_universe_digest"),
+        asset_universe_rule_version=data.get("asset_universe_rule_version"),
+        unverified_series_keys=tuple(data.get("unverified_series_keys") or ()),
     )
 
 
@@ -572,6 +580,7 @@ class DatasetVersionStore:
         *,
         verify_files: bool = True,
         allow_invalidated: bool = False,
+        verify_quality_store: Any | None = None,
     ) -> tuple[DatasetVersionRecord, DatasetManifest]:
         """模块 J: 加载并校验 FROZEN Manifest 摘要与全部引用 Parquet 文件完整性。"""
         con = self._connect()
@@ -621,5 +630,15 @@ class DatasetVersionStore:
                     raise DataConflictError(
                         f"DSV-11: 冻结数据集引用文件已被篡改: {fref.file_path} "
                         f"({actual_sha[:12]} != {fref.file_sha256[:12]})"
+                    )
+        if verify_quality_store is not None:
+            for qb in manifest.quality_bindings:
+                persisted = verify_quality_store.get_report(qb.report_id)
+                if persisted is None:
+                    raise DataContractError(f"DSV-R1-17: 绑定的质量报告已丢失: {qb.report_id!r}")
+                if persisted.report_content_digest != qb.report_content_digest:
+                    raise DataConflictError(
+                        f"DSV-R1-17: 绑定的质量报告 {qb.report_id!r} 摘要已被修改 "
+                        f"({persisted.report_content_digest[:12]} != {qb.report_content_digest[:12]})"
                     )
         return rec, manifest
