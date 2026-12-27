@@ -73,6 +73,7 @@ class DataQualityMonitor:
         max_heartbeat_gap_seconds: Decimal = Decimal("120"),
         abnormal_spread_multiplier: Decimal = Decimal("5"),
         min_spread_samples: int = 5,
+        spread_baseline_lookback_seconds: int = 3600,
     ) -> None:
         self.max_latency_seconds = _require_nonneg_dec(max_latency_seconds, "max_latency_seconds")
         self.max_jump_ratio = _require_nonneg_dec(max_jump_ratio, "max_jump_ratio")
@@ -94,6 +95,13 @@ class DataQualityMonitor:
         if isinstance(min_spread_samples, bool) or not isinstance(min_spread_samples, int) or min_spread_samples < 1:
             raise DataContractError("min_spread_samples 必须为严格正整数")
         self.min_spread_samples = min_spread_samples
+        if (
+            isinstance(spread_baseline_lookback_seconds, bool)
+            or not isinstance(spread_baseline_lookback_seconds, int)
+            or spread_baseline_lookback_seconds < 1
+        ):
+            raise DataContractError("spread_baseline_lookback_seconds 必须为严格正整数")
+        self.spread_baseline_lookback_seconds = spread_baseline_lookback_seconds
 
     def threshold_policy_digest(self) -> str:
         """P26-P1-02: 生成当前全部生效风控/质量阈值的确定性摘要。"""
@@ -108,6 +116,7 @@ class DataQualityMonitor:
             f"max_heartbeat_gap_seconds={self.max_heartbeat_gap_seconds}",
             f"abnormal_spread_multiplier={self.abnormal_spread_multiplier}",
             f"min_spread_samples={self.min_spread_samples}",
+            f"spread_baseline_lookback_seconds={self.spread_baseline_lookback_seconds}",
         ])
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -673,6 +682,7 @@ class DataQualityMonitor:
         ex = exchange.strip().lower()
         mt = market_type.strip().lower()
         sym = symbol.strip().upper()
+        baseline_start = now_dt - timedelta(seconds=self.spread_baseline_lookback_seconds)
         rows = store.query_point_in_time(
             exchange=ex,
             market_type=mt,
@@ -680,6 +690,7 @@ class DataQualityMonitor:
             data_type="spread",
             timeframe=timeframe,
             decision_time=now_dt,
+            start_time=baseline_start,
             actor_role=actor_role,
             query_mode=PITQueryMode.OBSERVED_AS_OF,
         )
