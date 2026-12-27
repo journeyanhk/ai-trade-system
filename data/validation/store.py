@@ -44,7 +44,7 @@ class DataQualityStore:
             qr_info = con.execute("PRAGMA table_info(quality_reports)").fetchall()
             if qr_info:
                 qr_cols = {r[1] for r in qr_info}
-                req_qr_cols = {"report_content_digest", "query_mode", "trusted_data_zone"}
+                req_qr_cols = {"report_content_digest", "query_mode", "trusted_data_zone", "threshold_policy_digest"}
                 missing_cols = sorted(req_qr_cols - qr_cols)
                 if missing_cols:
                     raise DataContractError(
@@ -82,7 +82,8 @@ class DataQualityStore:
                     effective_cutoff TEXT,
                     report_content_digest TEXT NOT NULL DEFAULT '',
                     query_mode TEXT,
-                    trusted_data_zone TEXT
+                    trusted_data_zone TEXT,
+                    threshold_policy_digest TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_qr_lookup
                     ON quality_reports(exchange, market_type, symbol, data_type, timeframe, evaluated_at);
@@ -145,6 +146,7 @@ class DataQualityStore:
             str(report.report_content_digest),
             report.query_mode,
             report.trusted_data_zone,
+            str(report.threshold_policy_digest),
         )
 
     def record_report(self, report: DataQualityReport) -> None:
@@ -161,7 +163,7 @@ class DataQualityStore:
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
-                       report_content_digest, query_mode, trusted_data_zone
+                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report.report_id],
@@ -183,8 +185,8 @@ class DataQualityStore:
                  late_count, revision_count, critical_count, warning_count, completeness_ratio,
                  theoretical_slots, due_slots, pending_slots, detector_version,
                  decision_time, research_as_of, data_cutoff, effective_cutoff,
-                 report_content_digest, query_mode, trusted_data_zone)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [report.report_id, *row_tuple],
             )
@@ -232,7 +234,7 @@ class DataQualityStore:
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
-                       report_content_digest, query_mode, trusted_data_zone
+                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report_id],
@@ -297,11 +299,12 @@ class DataQualityStore:
                 report_content_digest=str(r[27] or ""),
                 query_mode=r[28],
                 trusted_data_zone=r[29],
+                threshold_policy_digest=str(r[30] or ""),
             )
-            persisted_digest = str(r[27] or "")
-            if persisted_digest and loaded.report_content_digest != persisted_digest:
+            persisted_digest = str(r[27] or "").strip()
+            if not persisted_digest or loaded.report_content_digest != persisted_digest:
                 raise DataConflictError(
-                    f"P26-P0-01: 报告 {report_id!r} 内容摘要校验失败（持久化={persisted_digest[:12]} != 重算={loaded.report_content_digest[:12]}），疑似异常明细被篡改或丢失"
+                    f"P26-P0-01: 报告 {report_id!r} 内容摘要校验失败（持久化={persisted_digest[:12]!r} != 重算={loaded.report_content_digest[:12]!r}），疑似摘要缺失或异常明细被篡改/丢失"
                 )
             return loaded
         finally:
