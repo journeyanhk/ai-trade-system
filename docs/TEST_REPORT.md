@@ -1,5 +1,17 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`ccd74c643e5096655487aab693cdd9adb073d856`（CI Run `52049948622`）
+- **前置失败回归**：`tests/test_phase2_5_2_6_r3_regressions.py`（修复前 **`5 failed in 0.38s`** → 修复后全部通过）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`281 passed, 0 failed, 0 skipped`**（耗时 `28.90s`，`102 warnings`）
+- **总覆盖率**：**`TOTAL 6712 647 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.5 最终收尾 & PHASE 2.6 第二次独立审查整改测试结果
 
 - **代码分支**：`feature/phase2-data-center`

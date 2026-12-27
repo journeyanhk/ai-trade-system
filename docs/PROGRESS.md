@@ -9,7 +9,7 @@
 | **PHASE 2.2**：交易所公开行情适配器 | **APPROVED WITH NON-BLOCKING COMMENTS** (`2d7790c`) | 2026-12-25 | CI Run `51709571812` 全绿，`110 passed`（92%） |
 | **PHASE 2.3**：历史行情下载与增量补齐 | **APPROVED WITH NON-BLOCKING COMMENTS (`2f695ce`)** | 2026-12-25 | CI Run `51736996837` 全绿，`140 passed`（90%） |
 | **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **APPROVED WITH NON-BLOCKING COMMENTS (`336faa5`)** | 2026-12-25 | CI Run `51757251514` 全绿，`167 passed`（90%） |
-| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`) + `FINAL-P0-03` 最终收尾 (`7c974b5`)** | 2026-12-27 | 无条件 `data_version` 校验、双向交叉版本防回退与 `effective_info_avail` |
-| **PHASE 2.6**：数据质量及异常监控 | **已完成第二次独立审查整改（待复核）** | 2026-12-27 | 新增 `query_quality_evidence_as_of()` 全历史审计视图，单次全量 `276 passed`（90%） |
+| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`) + FINAL LIMITED CLOSURE** | 2026-12-27 | 显式修订一致性、正式 Mark 校验与 `e1->e3->e2` 顺序保留 |
+| **PHASE 2.6**：数据质量及异常监控 | **已完成 FINAL LIMITED CLOSURE PATCH（待验收）** | 2026-12-27 | 摘要重开校验、旧库 `fc9c9df` 检测与上下文填充，单次全量 `281 passed`（90%） |
 | **PHASE 2.7**：数据版本、快照及查询服务 | 未开始 | — | 等待阶段审批 |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |

@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-final-closure] - 2026-12-27 (PHASE 2.5 / 2.6 最终限定收尾补丁)
+- **PHASE 2.5**：显式 `funding_revision_num`/`price_revision_num` 必须匹配 `data_version`；禁止外部覆盖 `physical_chain_id`；`from_mark_price_record()` 校验 `data_type`/`is_final`/非空 `revision_id`；跨链同内容更新同步保留最新 `economic_revision_num`（`e1->e3->e2` 终值 `-1`）。
+- **PHASE 2.6**：重复异常带序号避免 `INSERT OR IGNORE` 丢失；`get_report()` 校验 `persisted_digest == recomputed_digest`；检测等效 `fc9c9df` 旧版 `quality_reports` 缺列并抛 `MIGRATION_REQUIRED`；`evaluate_partition_from_store()` 正式填充 `query_mode` 与可信 `trusted_data_zone`；单次全量 **`281 passed, 0 failed, 0 skipped`（`28.90s`，`TOTAL 6712 647 90%`）**。
+
 ## [0.2.6-patch2] - 2026-12-27 (PHASE 2.5 最终收尾 & PHASE 2.6 第二次独立审查整改)
 - **PHASE 2.5 (`7c974b5`)**：`from_settled_record()` 与 `from_mark_price_record()` 无条件校验 `data_version`；统一 `_check_joint_price_regression()`（双向防回退）；返回 `effective_info_avail`。
 - **PHASE 2.6**：`DuckDBParquetStore` 新增受控 `query_quality_evidence_as_of()`（保留策略 PIT 语义，实测 `01:05/01:15/01:25` 修订 `0/1/2` 与双截止裁剪）；`report_content_digest` 防同统计异明细覆盖；旧单主键表 `MIGRATION_REQUIRED` 检测；`SETTLED` Funding 按结算时刻应到且 `INDICATIVE` 不得替代覆盖；消除 O(N²) 扫描；分离真实 `evaluated_at` 与 `decision_time`；单次全量 **`276 passed, 0 failed, 0 skipped`（`28.58s`，`TOTAL 6677 640 90%`）**。

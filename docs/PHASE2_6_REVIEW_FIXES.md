@@ -1,35 +1,43 @@
-# PHASE 2.5 最终收尾 & PHASE 2.6 第二次独立审查整改报告
+# PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH 整改报告
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **统一基线**：`fc9c9dfa8c12829438d3374c9d52624223aa2e80`（CI Run `52045031251`）
-- **状态**：已完成 PHASE 2.5 `FINAL-P0-03` 最终收尾及 PHASE 2.6 第二次独立审查全部 P0/P1 核心整改（含正式 `query_quality_evidence_as_of()` 全历史质量审计视图），单次全量 `276 passed`（90%），待独立验收（**未进入 PHASE 2.7**）
+- **唯一固定基线**：`ccd74c643e5096655487aab693cdd9adb073d856`（CI Run `52049948622`）
+- **状态**：已完成 4 项最终限定收尾缺陷修复、前置红测与单次全量 `281 passed`（90%），待最终独立验收（**未进入 PHASE 2.7**）
 
-## 一、前置失败回归（Commit 1：`tests/test_phase2_5_2_6_r2_regressions.py`）
-修复前针对 `fc9c9df` 实际执行：**`5 failed in 0.62s`**：
-1. `test_r2_fail_01_explicit_rev_num_must_not_bypass_invalid_data_version`：显式 `funding_revision_num=1` 绕过非法 `data_version`
-2. `test_r2_fail_02_f2p1_to_f1p2_joint_conflict`：`F2/P1 -> F1/P2` 未抛 `DataConflictError`
-3. `test_r2_fail_03_same_report_id_different_anomaly_details_must_conflict`：同 `report_id` 同统计异明细未拒绝覆盖
-4. `test_r2_fail_04_evaluate_partition_detects_formal_revisions`：`evaluate_partition_from_store()` 仅查策略 PIT 返回 `0` 次修订
-5. `test_r2_fail_05_indicative_must_not_satisfy_settled_coverage`：仅 `INDICATIVE` 误判 `SETTLED` 完整覆盖
+## 一、前置失败回归（Commit 1：`tests/test_phase2_5_2_6_r3_regressions.py`）
+修复前针对 `ccd74c6` 实际执行：**`5 failed in 0.38s`**：
+1. `test_r3_cl_01_explicit_rev_num_mismatch_rejected`：合法 `v1` 仍允许外部强行传入 `999`
+2. `test_r3_cl_02_cross_chain_same_content_updates_authoritative_order`：`e1->e3->e2` 迟到旧 `e2` 覆盖 `e3`（`delta=-1`）
+3. `test_r3_cl_03_report_tampered_anomaly_fails_digest_on_reopen`：删除异常明细后重开未抛 `DataConflictError`
+4. `test_r3_cl_04_fc9c9df_legacy_quality_reports_schema_raises_migration_required`：等效 `fc9c9df` 旧表未抛 `MIGRATION_REQUIRED`
+5. `test_r3_cl_05_evaluate_partition_populates_query_mode_and_trusted_zone`：正式报告 `query_mode=None`、`trusted_data_zone=None`
 
-修复后上述 5 项全部通过。
+修复后上述 5 项全部保持原样通过。
 
-## 二、整改闭环矩阵
+## 二、闭环修复摘要
 | 模块 | 编号 | 闭环内容 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **PHASE 2.5** | **FINAL-P0-03** | `from_settled_record()` 与 `from_mark_price_record()` 无条件先校验 `data_version`（显式修订号不得旁路）；统一 `_check_joint_price_regression()`（同链与跨链双向防回退：`F1/P2 -> F2/P1` 与 `F2/P1 -> F1/P2` 均抛 `DataConflictError`）；`FundingCostResult.information_available_time` 返回完整 `effective_info_avail` | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **PHASE 2.6** | **P26-P0-01** | 新增完整规范化 `report_content_digest`（涵盖全部异常明细）；同 ID 异明细抛 `DataConflictError`；建表前检测旧版单主键 `quality_anomalies` 并抛 `MIGRATION_REQUIRED`（不清库） | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **PHASE 2.6** | **P26-P0-02** | 在 `DuckDBParquetStore` 新增受控 `query_quality_evidence_as_of()`（保留策略 PIT 语义完全不变，严格遵循角色/可信区域/已提交文件/有界 `[start_time, end_time)` 与双截止）；`evaluate_partition_from_store()` 正式接入，实测 `01:05 -> 0`、`01:15 -> 1`、`01:25 -> 2` 及 `research_as_of`/`data_cutoff` 独立裁剪至 `0` | `IMPLEMENTED` / `INTEGRATION_VERIFIED` |
-| **PHASE 2.6** | **P26-P0-03** | `SETTLED` Funding 按结算时刻 `cur + grace` 判断应到（不延迟 `+8h`）；覆盖判定保留 `rate_kind`，`INDICATIVE` 不得替代 `SETTLED` | `IMPLEMENTED` / `MOCK_VERIFIED` |
-| **PHASE 2.6** | **P26-P1-01/02** | 一次性构建 `by_et` 时间索引消除 O(N²) 扫描；`evaluate_partition_from_store()` 默认使用真实 `utc_now()` 作为 `evaluated_at`（与 `decision_time` 分离）；补齐判别性价差防泄漏回归（`1..5` + 未来 `500` + 当前 `16 bps` → 基准 `3`、阈值 `15`、`CRITICAL`）与权限拒绝无写入副作用回归 | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **PHASE 2.5** | **FINAL-P0-03** | 显式 `funding_revision_num`/`price_revision_num` 必须与 `data_version` 一致；外部 `physical_chain_id` 不得覆盖；`from_mark_price_record()` 校验 `data_type`/`is_final`/非空 `revision_id`（禁止合成 `mark:v1`）；跨链同内容更新若存在更高 `economic_revision_num` 同步保留最新权威顺序（`e1->e3->e2` 最终费用仍为 `-1`） | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **PHASE 2.6** | **P26-P0-01** | 同槽位重复异常附加序号确保不被 `INSERT OR IGNORE` 丢失；`get_report()` 读取时校验 `persisted_digest == recomputed_digest`（篡改/删行抛 `DataConflictError`）；建表前检测等效 `fc9c9df` 旧版 `quality_reports` 缺列并抛 `MIGRATION_REQUIRED` | `IMPLEMENTED` / `MOCK_VERIFIED` |
+| **PHASE 2.6** | **P26-P1-01/02** | 新增精确 `Decimal` `compute_spread_bps(bid, ask)` 工具；`evaluate_partition_from_store()` 正式填充 `query_mode` 与从可信资源注册表解析的 `trusted_data_zone` | `IMPLEMENTED` / `MOCK_VERIFIED` |
 
 ## 三、单次完整全量 pytest
 - **命令**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
-- **真实结果**：**`276 passed, 0 failed, 0 skipped`（`28.58s`，`102 warnings`，`TOTAL 6677 640 90%`）**
+- **真实结果**：**`281 passed, 0 failed, 0 skipped`（`28.90s`，`102 warnings`，`TOTAL 6712 647 90%`）**
 - **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+## 四、已登记的非阻断延期候选
+- `observation_index` 全部正常重复观察的持续采集质量统计
+- 正式历史 Funding 规则动态日历引擎
+- 完整旧库在线自动迁移工具
+- 10 万 / 100 万根 Fixture 完整性能压测
+- `proof_links` 完整 Journal 灾难恢复
+- 官方多窗口限额矩阵及持续采集绑定
+- 完整告警推送、24/7 后台调度及正式模拟账户资金费用流水
 
 ---
 
 ## 历史记录
+- **R2（`fc9c9df` → `ccd74c6`）**：CI Run `52049948622`，`276 passed`（`TOTAL 6677 640 90%`）。
 - **R1（`ee3b723` → `fc9c9df`）**：CI Run `52045031251`，`267 passed`（`TOTAL 6607 639 90%`）。
