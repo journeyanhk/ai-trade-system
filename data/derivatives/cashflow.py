@@ -161,10 +161,11 @@ class SettlementPriceEvidence:
         if px is None:
             raise DataContractError("FINAL-P0-03: Mark 价格记录缺失 mark_price")
         ver_str = str(record.get("data_version") or "").strip().lower()
+        if not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
+            raise DataContractError(f"FINAL-P0-03: 非法 Mark 价格 data_version={record.get('data_version')!r}")
+        parsed_ver = int(ver_str[1:])
         if price_revision_num is None:
-            if not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
-                raise DataContractError(f"FINAL-P0-03: 非法 Mark 价格 data_version={record.get('data_version')!r}")
-            price_revision_num = int(ver_str[1:])
+            price_revision_num = parsed_ver
         else:
             _require_strict_positive_int(price_revision_num, "price_revision_num")
         pt = record.get("close_time") or record.get("event_time")
@@ -356,16 +357,15 @@ class FundingSettlementEventFactory:
             economic_event_kind=rate_kind,
         )
         ver_str = str(record.get("data_version") or "").strip().lower()
+        if not ver_str or not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
+            raise DataContractError(
+                f"FINAL-P0-03: 非法或缺失 data_version={record.get('data_version')!r}，禁止旁路或回退为 v1"
+            )
+        parsed_ver = int(ver_str[1:])
         if funding_revision_num is None:
-            if not ver_str or not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
-                raise DataContractError(
-                    f"FINAL-P0-03: 非法或缺失 data_version={record.get('data_version')!r}，禁止回退为 v1"
-                )
-            funding_revision_num = int(ver_str[1:])
+            funding_revision_num = parsed_ver
         else:
             _require_strict_positive_int(funding_revision_num, "funding_revision_num")
-            if not ver_str:
-                ver_str = f"v{funding_revision_num}"
 
         ref_px = (
             to_decimal(settlement_reference_price, field_name="settlement_reference_price")
@@ -539,7 +539,7 @@ class FundingCashflowCalculator:
             calculation_status=FundingCostEligibility.COMPUTABLE,
             funding_cashflow=cashflow,
             settlement_time=event.settlement_time,
-            information_available_time=event.information_available_time,
+            information_available_time=effective_info_avail,
             accounting_recorded_time=rec_time,
             funding_event_id=canonical_event_id,
             funding_revision_id=event.funding_revision_id,
@@ -609,13 +609,28 @@ class FundingCashflowCalculator:
             and prev.settlement_reference_price == res.settlement_reference_price
             and prev.signed_quantity == res.signed_quantity
         )
+        # 统一联合修订判断（同链与跨链共用，严禁任一维度发生交叉回退）
+        def _check_joint_price_regression(f_cmp: int) -> None:
+            if prev.price_revision_num is None or res.price_revision_num is None:
+                return
+            if f_cmp > 0 and res.price_revision_num < prev.price_revision_num:
+                raise DataConflictError(
+                    f"FINAL-P0-03: 交叉版本回退拒绝：Funding 升级不得使价格修订 v{prev.price_revision_num}->v{res.price_revision_num} 回退"
+                )
+            if f_cmp < 0 and res.price_revision_num > prev.price_revision_num:
+                raise DataConflictError(
+                    f"FINAL-P0-03: 交叉版本回退拒绝：Funding 回退不得携更高价格修订 v{prev.price_revision_num}->v{res.price_revision_num}"
+                )
+
         if cross_chain:
             if same_economic_content:
                 return prev, Decimal("0")
             if prev.economic_revision_num is not None and res.economic_revision_num is not None:
                 if res.economic_revision_num < prev.economic_revision_num:
+                    _check_joint_price_regression(-1)
                     return prev, Decimal("0")
                 if res.economic_revision_num > prev.economic_revision_num:
+                    _check_joint_price_regression(1)
                     delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
                     self._applied[key] = res
                     return res, delta
@@ -631,6 +646,7 @@ class FundingCashflowCalculator:
         prev_ord = prev.economic_revision_num if (prev.economic_revision_num is not None and res.economic_revision_num is not None) else prev.funding_revision_num
         curr_ord = res.economic_revision_num if (prev.economic_revision_num is not None and res.economic_revision_num is not None) else res.funding_revision_num
         if curr_ord < prev_ord:
+            _check_joint_price_regression(-1)
             # 反序重放旧修订 -> 不得回退权威费用，返回当前权威结果及 delta=0
             return prev, Decimal("0")
         if curr_ord == prev_ord:
@@ -652,15 +668,7 @@ class FundingCashflowCalculator:
             raise DataConflictError(
                 f"P0-04: 相同资金费用事件 ({canonical_event_id}) 同修订 v{curr_ord} 经济内容冲突"
             )
-        # 防止 Funding 升级时价格修订回退 (如 Funding v1 + Price v2 -> Funding v2 + Price v1)
-        if (
-            prev.price_revision_num is not None
-            and res.price_revision_num is not None
-            and res.price_revision_num < prev.price_revision_num
-        ):
-            raise DataConflictError(
-                f"FINAL-P0-03: 交叉版本回退拒绝：Funding 修订 v{prev_ord}->v{curr_ord} 不得使价格修订 v{prev.price_revision_num}->v{res.price_revision_num} 回退"
-            )
+        _check_joint_price_regression(1)
         delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
         self._applied[key] = res
         return res, delta
