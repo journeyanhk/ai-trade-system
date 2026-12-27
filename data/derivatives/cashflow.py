@@ -171,6 +171,12 @@ class SettlementPriceEvidence:
         avail = record.get("available_time") or record.get("received_time")
         if not isinstance(pt, datetime) or not isinstance(avail, datetime):
             raise DataContractError("FINAL-P0-03: Mark 价格记录缺少有效适用时间或可见时间")
+        avail_utc = _require_utc(avail, "available_time")
+        rx_raw = record.get("received_time")
+        if isinstance(rx_raw, datetime):
+            rx_utc = _require_utc(rx_raw, "received_time")
+            if rx_utc > avail_utc:
+                avail_utc = rx_utc
         return cls(
             exchange=str(record["exchange"]),
             market_type=str(record["market_type"]),
@@ -178,7 +184,7 @@ class SettlementPriceEvidence:
             price_source="mark_price",
             settlement_reference_price=to_decimal(px, field_name="mark_price"),
             price_time=pt,
-            information_available_time=avail,
+            information_available_time=avail_utc,
             price_revision_id=str(record.get("revision_id") or f"mark:{ver_str}"),
             price_revision_num=price_revision_num,
             data_quality=str(record.get("data_quality") or "OK"),
@@ -317,6 +323,9 @@ class FundingSettlementEventFactory:
         settlement_price_time: datetime | None = None,
         contract_type: str = "LINEAR_USDT_PERP",
         funding_revision_num: int | None = None,
+        physical_chain_id: str | None = None,
+        economic_revision_num: int | None = None,
+        price_evidence: SettlementPriceEvidence | None = None,
     ) -> FundingSettlementEvent:
         rate_kind = str(record.get("rate_kind") or "").strip().upper()
         if rate_kind != "SETTLED":
@@ -371,6 +380,12 @@ class FundingSettlementEventFactory:
         px_time = settlement_price_time
         if px_src is None and ref_px is not None and record.get("mark_price") is not None:
             px_src = "mark_price"
+        # 正式物理修订链身份由已验证记录元数据构造，绝不从 rev_<hash> 字符串猜测
+        tf_label = str(record.get("timeframe") or "unknown").strip()
+        basis_label = str(record.get("availability_basis") or "UNVERIFIED_FINAL_ONLY").strip()
+        resolved_chain = physical_chain_id or f"{exchange}|{market_type}|{symbol}|{tf_label}|{basis_label}"
+        if price_evidence is not None and price_evidence.information_available_time > info_avail:
+            info_avail = price_evidence.information_available_time
 
         return FundingSettlementEvent(
             exchange=exchange,
@@ -386,10 +401,13 @@ class FundingSettlementEventFactory:
             settlement_price_time=px_time,
             funding_event_identity=recomputed_id,
             funding_revision_id=str(record.get("revision_id") or f"{recomputed_id}:{ver_str}"),
-            availability_basis=str(record.get("availability_basis") or "UNVERIFIED_FINAL_ONLY"),
+            availability_basis=basis_label,
             funding_revision_num=funding_revision_num,
             funding_interval_status=str(record.get("funding_interval_status") or "UNKNOWN"),
             data_quality=str(record.get("data_quality") or "OK"),
+            physical_chain_id=resolved_chain,
+            economic_revision_num=economic_revision_num,
+            price_evidence=price_evidence,
         )
 
 
@@ -483,7 +501,10 @@ class FundingCashflowCalculator:
             return _reject(FundingCostEligibility.AMBIGUOUS)
         if position.snapshot_time == event.settlement_time and not position.boundary_order_verified:
             return _reject(FundingCostEligibility.AMBIGUOUS)
-        if event.information_available_time < event.settlement_time or rec_time < event.information_available_time:
+        effective_info_avail = event.information_available_time
+        if event.price_evidence is not None and event.price_evidence.information_available_time > effective_info_avail:
+            effective_info_avail = event.price_evidence.information_available_time
+        if effective_info_avail < event.settlement_time or rec_time < effective_info_avail:
             return _reject(FundingCostEligibility.INVALID_TIMING)
         if (
             event.settlement_reference_price is None
@@ -630,6 +651,15 @@ class FundingCashflowCalculator:
                 return prev, Decimal("0")
             raise DataConflictError(
                 f"P0-04: 相同资金费用事件 ({canonical_event_id}) 同修订 v{curr_ord} 经济内容冲突"
+            )
+        # 防止 Funding 升级时价格修订回退 (如 Funding v1 + Price v2 -> Funding v2 + Price v1)
+        if (
+            prev.price_revision_num is not None
+            and res.price_revision_num is not None
+            and res.price_revision_num < prev.price_revision_num
+        ):
+            raise DataConflictError(
+                f"FINAL-P0-03: 交叉版本回退拒绝：Funding 修订 v{prev_ord}->v{curr_ord} 不得使价格修订 v{prev.price_revision_num}->v{res.price_revision_num} 回退"
             )
         delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
         self._applied[key] = res
