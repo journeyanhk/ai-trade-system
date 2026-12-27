@@ -223,6 +223,85 @@ class AssetUniverseRegistry:
         finally:
             con.close()
 
+    def verify_version_integrity(
+        self,
+        asset_universe_version_id: str,
+        *,
+        expected_digest: str | None = None,
+    ) -> tuple[str, str]:
+        """R2-P0-04 / DSV-R2-17: 重新读取全部资产池 entries 并重算规范化 SHA-256，防止直接篡改条目。"""
+        con = self._connect()
+        try:
+            ver = con.execute(
+                "SELECT universe_name, rule_version, content_digest FROM asset_universe_versions WHERE asset_universe_version_id = ?",
+                [asset_universe_version_id],
+            ).fetchone()
+            if ver is None:
+                raise DataContractError(f"DSV-R1-20: 资产池版本不存在: {asset_universe_version_id!r}")
+            uname, rver, stored_digest = str(ver[0]), str(ver[1]), str(ver[2])
+            rows = con.execute(
+                """
+                SELECT exchange, market_type, symbol, canonical_instrument_id,
+                       effective_from, effective_to, known_at, listing_status,
+                       eligibility_status, eligibility_reason, source_proof, rule_version
+                FROM asset_universe_entries
+                WHERE asset_universe_version_id = ?
+                ORDER BY exchange, market_type, symbol, effective_from ASC, known_at ASC, rule_version ASC
+                """,
+                [asset_universe_version_id],
+            ).fetchall()
+        finally:
+            con.close()
+
+        entries = [
+            AssetUniverseEntry(
+                exchange=r[0],
+                market_type=r[1],
+                symbol=r[2],
+                canonical_instrument_id=r[3],
+                effective_from=datetime.fromisoformat(r[4]).astimezone(timezone.utc),
+                effective_to=datetime.fromisoformat(r[5]).astimezone(timezone.utc) if r[5] else None,
+                known_at=datetime.fromisoformat(r[6]).astimezone(timezone.utc),
+                listing_status=r[7],
+                eligibility_status=r[8],
+                eligibility_reason=r[9],
+                source_proof=r[10],
+                rule_version=r[11],
+            )
+            for r in rows
+        ]
+        sorted_entries = sorted(
+            entries,
+            key=lambda e: (
+                e.exchange,
+                e.market_type,
+                e.symbol,
+                e.effective_from.isoformat(timespec="microseconds"),
+                e.known_at.isoformat(timespec="microseconds"),
+                e.rule_version,
+            ),
+        )
+        recomputed = sha256_hex(
+            canonical_json_bytes(
+                {
+                    "universe_name": uname,
+                    "rule_version": rver,
+                    "entries": [e.to_canonical_dict() for e in sorted_entries],
+                }
+            )
+        )
+        if recomputed != stored_digest:
+            raise DataConflictError(
+                f"DSV-R2-17: 资产池 {asset_universe_version_id!r} 条目内容已被篡改 "
+                f"(重算={recomputed[:12]} != 存储={stored_digest[:12]})"
+            )
+        if expected_digest is not None and recomputed != expected_digest:
+            raise DataConflictError(
+                f"DSV-R2-17: 资产池 {asset_universe_version_id!r} 与冻结预期摘要不一致 "
+                f"(重算={recomputed[:12]} != 预期={expected_digest[:12]})"
+            )
+        return recomputed, rver
+
     def query_universe_as_of(
         self,
         *,

@@ -617,6 +617,11 @@ class DatasetVersionStore:
                 raise DataConflictError(
                     f"DSV-12: 数据集版本 {dataset_version_id!r} Manifest 内容重算摘要不一致"
                 )
+            if manifest.data_zone != rec.data_zone:
+                raise DataConflictError(
+                    f"DSV-R2-05: 数据集版本 {dataset_version_id!r} 元数据区域 ({rec.data_zone.value!r}) "
+                    f"与 Manifest 声明区域 ({manifest.data_zone.value!r}) 冲突"
+                )
         finally:
             con.close()
 
