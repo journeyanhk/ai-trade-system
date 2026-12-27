@@ -137,6 +137,7 @@ class SettlementPriceEvidence:
     data_quality: str = "OK"
     price_evidence_id: str = ""
     availability_basis: str | None = None
+    price_event_key: str | None = None
 
     def __post_init__(self) -> None:
         if not self.exchange.strip() or not self.market_type.strip() or not self.symbol.strip():
@@ -225,6 +226,19 @@ class SettlementPriceEvidence:
             rx_utc = _require_utc(rx_raw, "received_time")
             if rx_utc > avail_utc:
                 avail_utc = rx_utc
+        basis_str = (
+            str(record["availability_basis"]).strip()
+            if record.get("availability_basis") is not None and str(record["availability_basis"]).strip()
+            else None
+        )
+        tf_str = str(record.get("timeframe") or "").strip()
+        pe_key = (
+            f"{str(record['exchange']).strip().lower()}|{str(record['market_type']).strip().lower()}|"
+            f"{str(record['symbol']).strip().upper()}|mark_price|{tf_str}|{pt.astimezone(timezone.utc).isoformat()}|"
+            f"{basis_str or ''}"
+            if tf_str
+            else None
+        )
         return cls(
             exchange=str(record["exchange"]),
             market_type=str(record["market_type"]),
@@ -236,11 +250,8 @@ class SettlementPriceEvidence:
             price_revision_id=rev_id,
             price_revision_num=price_revision_num,
             data_quality=str(record.get("data_quality") or "OK"),
-            availability_basis=(
-                str(record["availability_basis"]).strip()
-                if record.get("availability_basis") is not None and str(record["availability_basis"]).strip()
-                else None
-            ),
+            availability_basis=basis_str,
+            price_event_key=pe_key,
         )
 
 
@@ -362,6 +373,7 @@ class FundingCostResult:
     price_evidence_id: str | None = None
     price_revision_id: str | None = None
     price_revision_num: int | None = None
+    price_event_key: str | None = None
 
 
 class FundingSettlementEventFactory:
@@ -622,6 +634,7 @@ class FundingCashflowCalculator:
             price_evidence_id=event.price_evidence.price_evidence_id if event.price_evidence else None,
             price_revision_id=event.price_evidence.price_revision_id if event.price_evidence else None,
             price_revision_num=event.price_evidence.price_revision_num if event.price_evidence else None,
+            price_event_key=event.price_evidence.price_event_key if event.price_evidence else None,
         )
 
     def apply_or_adjust(
@@ -731,6 +744,14 @@ class FundingCashflowCalculator:
                 and prev.price_revision_num is not None
                 and res.price_revision_num is not None
             ):
+                if (
+                    prev.price_event_key is not None
+                    and res.price_event_key is not None
+                    and prev.price_event_key != res.price_event_key
+                ):
+                    raise DataConflictError(
+                        f"P2.5 P0: 不可比较的不同价格事件链 ({prev.price_event_key!r} vs {res.price_event_key!r})，禁止按局部版本号覆盖"
+                    )
                 if res.price_revision_num < prev.price_revision_num:
                     return prev, Decimal("0")
                 if res.price_revision_num > prev.price_revision_num:
@@ -776,6 +797,20 @@ class FundingCashflowCalculator:
         if mark_basis not in ALLOWED_BASES_BY_MODE[mode]:
             raise DataContractError(
                 f"FINAL-P0-03-B: calculation_mode={mode} 不允许使用 availability_basis={mark_basis!r} 的 Mark 价格证据"
+            )
+        mark_tf = str(verified_mark.get("timeframe") or "").strip()
+        if mark_tf != "snapshot":
+            raise DataContractError(
+                f"P2.5 P0: 正式受控结算入口仅接受 timeframe='snapshot' 的 Mark 价格证据，收到 {mark_tf!r}"
+            )
+        mark_ev_t = verified_mark.get("event_time")
+        settle_t = verified_funding.get("event_time")
+        if not isinstance(mark_ev_t, datetime) or not isinstance(settle_t, datetime):
+            raise DataContractError("P2.5 P0: 正式 Funding/Mark 缺少有效 event_time")
+        if _require_utc(mark_ev_t, "mark.event_time") != _require_utc(settle_t, "funding.event_time"):
+            raise DataContractError(
+                f"P2.5 P0: Mark 价格事件时间 {_require_utc(mark_ev_t, 'mark.event_time').isoformat()} "
+                f"与 Funding 结算时间 {_require_utc(settle_t, 'funding.event_time').isoformat()} 不一致，禁止跨事件覆盖"
             )
         px_ev = SettlementPriceEvidence.from_mark_price_record(verified_mark)
         funding_ev = FundingSettlementEventFactory.from_settled_record(
