@@ -34,13 +34,22 @@ class DataQualityStore:
     def _init_schema(self) -> None:
         con = self._connect()
         try:
-            # P26-P0-01: 先检测旧版单主键 quality_anomalies 表，避免建索引前报错或静默误操作
+            # P26-P0-01: 先检测旧版单主键 quality_anomalies 及缺字段 quality_reports 表，禁止清库
             qa_info = con.execute("PRAGMA table_info(quality_anomalies)").fetchall()
             pk_cols = [r[1] for r in qa_info if int(r[5]) > 0]
             if qa_info and "report_id" not in pk_cols:
                 raise DataContractError(
                     "MIGRATION_REQUIRED: 检测到旧版单主键 quality_anomalies Schema，禁止静默覆盖或丢弃重复异常"
                 )
+            qr_info = con.execute("PRAGMA table_info(quality_reports)").fetchall()
+            if qr_info:
+                qr_cols = {r[1] for r in qr_info}
+                req_qr_cols = {"report_content_digest", "query_mode", "trusted_data_zone"}
+                missing_cols = sorted(req_qr_cols - qr_cols)
+                if missing_cols:
+                    raise DataContractError(
+                        f"MIGRATION_REQUIRED: quality_reports 缺少必需列 {missing_cols}（等效旧版 Schema），禁止静默覆盖"
+                    )
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS quality_reports (
@@ -256,7 +265,7 @@ class DataQualityStore:
                 )
                 for ar in anom_rows
             )
-            return DataQualityReport(
+            loaded = DataQualityReport(
                 report_id=r[0],
                 exchange=r[1],
                 market_type=r[2],
@@ -289,6 +298,12 @@ class DataQualityStore:
                 query_mode=r[28],
                 trusted_data_zone=r[29],
             )
+            persisted_digest = str(r[27] or "")
+            if persisted_digest and loaded.report_content_digest != persisted_digest:
+                raise DataConflictError(
+                    f"P26-P0-01: 报告 {report_id!r} 内容摘要校验失败（持久化={persisted_digest[:12]} != 重算={loaded.report_content_digest[:12]}），疑似异常明细被篡改或丢失"
+                )
+            return loaded
         finally:
             con.close()
 

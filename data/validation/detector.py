@@ -40,6 +40,14 @@ def _require_nonneg_dec(val: Any, name: str) -> Decimal:
     return d
 
 
+def compute_spread_bps(bid: Decimal | str, ask: Decimal | str) -> Decimal:
+    """P26-P1-01: 确定性相对价差计算 mid=(bid+ask)/2, spread_bps=(ask-bid)/mid*10000。"""
+    b = _require_nonneg_dec(bid, "bid")
+    a = _require_nonneg_dec(ask, "ask")
+    if b <= Decimal("0") or a < b:
+        raise DataContractError(f"P26-P1-01: 非法盘口买卖价 bid={bid!r}, ask={ask!r}")
+    mid = (b + a) / Decimal("2")
+    return ((a - b) / mid) * Decimal("10000")
 def _parse_utc(val: Any, field_name: str) -> datetime:
     if isinstance(val, datetime):
         return require_utc(val, field_name)
@@ -220,6 +228,8 @@ class DataQualityMonitor:
         decision_time: datetime | None = None,
         research_as_of: datetime | None = None,
         data_cutoff: datetime | None = None,
+        query_mode: str | None = None,
+        trusted_data_zone: str | None = None,
     ) -> DataQualityReport:
         ws = require_utc(window_start, "window_start")
         we = require_utc(window_end, "window_end")
@@ -329,7 +339,7 @@ class DataQualityMonitor:
                             severity=AnomalySeverity.WARNING,
                             exchange=ex, market_type=mt, symbol=sym, data_type=dt_name, timeframe=tf,
                             event_time=et, detected_at=ev_at,
-                            details=f"时间槽 {et.isoformat()} ({subtype or dt_name}) 检测到重复记录 v{vnum}",
+                            details=f"时间槽 {et.isoformat()} ({subtype or dt_name}) 检测到重复记录 v{vnum} (第 {duplicate_count} 次)",
                             metric_value=Decimal("1"),
                         ))
                     else:
@@ -506,6 +516,7 @@ class DataQualityMonitor:
             theoretical_slots=theoretical_count, due_slots=due_count, pending_slots=pending_count,
             detector_version=DETECTOR_VERSION,
             decision_time=dt_cut, research_as_of=ra_cut, data_cutoff=dc_cut, effective_cutoff=eff_cutoff,
+            query_mode=query_mode, trusted_data_zone=trusted_data_zone,
         )
 
     def evaluate_partition_from_store(
@@ -546,6 +557,14 @@ class DataQualityMonitor:
             actor_role=actor_role,
             query_mode=mode,
         )
+        # P26-P1-02: 从正式受信任资源注册表解析可信区域与查询模式，严禁外部字符串伪造
+        trusted_zone_enum = store.resolve_trusted_zone(
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+        )
         # P26-P1-02: 实际执行时间 evaluated_at 默认使用真实 utc_now，与历史 decision_time 分离
         actual_eval_at = evaluated_at if evaluated_at is not None else datetime.now(timezone.utc)
         report = self.evaluate_series(
@@ -561,6 +580,8 @@ class DataQualityMonitor:
             decision_time=decision_time,
             research_as_of=research_as_of,
             data_cutoff=data_cutoff,
+            query_mode=mode.value,
+            trusted_data_zone=trusted_zone_enum.value,
         )
         if quality_store is not None:
             quality_store.record_report(report)

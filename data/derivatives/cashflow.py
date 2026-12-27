@@ -160,6 +160,13 @@ class SettlementPriceEvidence:
         px = record.get("mark_price")
         if px is None:
             raise DataContractError("FINAL-P0-03: Mark 价格记录缺失 mark_price")
+        if record.get("data_type") is not None and str(record["data_type"]).strip().lower() != "mark_price":
+            raise DataContractError(f"FINAL-P0-03: 仅允许 mark_price 记录构建 Mark 价格证据，收到 {record.get('data_type')!r}")
+        if record.get("is_final") is False:
+            raise DataContractError("FINAL-P0-03: 未完成的 Mark 价格记录不得用于正式费用计算")
+        rev_id = str(record.get("revision_id") or "").strip()
+        if not rev_id:
+            raise DataContractError("FINAL-P0-03: 正式 Mark 价格记录必须提供真实非空 revision_id")
         ver_str = str(record.get("data_version") or "").strip().lower()
         if not (ver_str.startswith("v") and ver_str[1:].isdigit() and int(ver_str[1:]) >= 1):
             raise DataContractError(f"FINAL-P0-03: 非法 Mark 价格 data_version={record.get('data_version')!r}")
@@ -168,6 +175,10 @@ class SettlementPriceEvidence:
             price_revision_num = parsed_ver
         else:
             _require_strict_positive_int(price_revision_num, "price_revision_num")
+            if price_revision_num != parsed_ver:
+                raise DataContractError(
+                    f"FINAL-P0-03: 显式 price_revision_num={price_revision_num} 与物理 data_version={ver_str!r} 不一致"
+                )
         pt = record.get("close_time") or record.get("event_time")
         avail = record.get("available_time") or record.get("received_time")
         if not isinstance(pt, datetime) or not isinstance(avail, datetime):
@@ -186,7 +197,7 @@ class SettlementPriceEvidence:
             settlement_reference_price=to_decimal(px, field_name="mark_price"),
             price_time=pt,
             information_available_time=avail_utc,
-            price_revision_id=str(record.get("revision_id") or f"mark:{ver_str}"),
+            price_revision_id=rev_id,
             price_revision_num=price_revision_num,
             data_quality=str(record.get("data_quality") or "OK"),
         )
@@ -366,6 +377,10 @@ class FundingSettlementEventFactory:
             funding_revision_num = parsed_ver
         else:
             _require_strict_positive_int(funding_revision_num, "funding_revision_num")
+            if funding_revision_num != parsed_ver:
+                raise DataContractError(
+                    f"FINAL-P0-03: 显式 funding_revision_num={funding_revision_num} 与物理 data_version={ver_str!r} 不一致"
+                )
 
         ref_px = (
             to_decimal(settlement_reference_price, field_name="settlement_reference_price")
@@ -380,10 +395,15 @@ class FundingSettlementEventFactory:
         px_time = settlement_price_time
         if px_src is None and ref_px is not None and record.get("mark_price") is not None:
             px_src = "mark_price"
-        # 正式物理修订链身份由已验证记录元数据构造，绝不从 rev_<hash> 字符串猜测
+        # 正式物理修订链身份由已验证记录元数据构造，绝不从 rev_<hash> 字符串猜测或允许外部覆盖
         tf_label = str(record.get("timeframe") or "unknown").strip()
         basis_label = str(record.get("availability_basis") or "UNVERIFIED_FINAL_ONLY").strip()
-        resolved_chain = physical_chain_id or f"{exchange}|{market_type}|{symbol}|{tf_label}|{basis_label}"
+        computed_chain = f"{exchange}|{market_type}|{symbol}|{tf_label}|{basis_label}"
+        if physical_chain_id is not None and physical_chain_id != computed_chain:
+            raise DataContractError(
+                f"FINAL-P0-03: 外部 physical_chain_id={physical_chain_id!r} 与正式计算链 {computed_chain!r} 不一致"
+            )
+        resolved_chain = computed_chain
         if price_evidence is not None and price_evidence.information_available_time > info_avail:
             info_avail = price_evidence.information_available_time
 
@@ -624,6 +644,13 @@ class FundingCashflowCalculator:
 
         if cross_chain:
             if same_economic_content:
+                # FINAL-P0-03-B: 经济内容相同但存在更高权威顺序时，更新已应用顺序以拦截后续迟到旧修订
+                if (
+                    prev.economic_revision_num is not None
+                    and res.economic_revision_num is not None
+                    and res.economic_revision_num > prev.economic_revision_num
+                ):
+                    self._applied[key] = res
                 return prev, Decimal("0")
             if prev.economic_revision_num is not None and res.economic_revision_num is not None:
                 if res.economic_revision_num < prev.economic_revision_num:
