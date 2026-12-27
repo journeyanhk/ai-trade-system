@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-dev] - 2026-12-27 (PHASE 2.7 数据集版本、不可变快照、研究隔离与可复现)
+- **PHASE 2.5 APPROVED**：独立源码审查确认 `54e8a18f27018db9a5484d55c0ba8d94f702fd8d`（CI Run `52064071891`）为 `APPROVED WITH NON-BLOCKING COMMENTS`。
+- 新增 `data/datasets/`（`models.py`、`store.py`、`universe.py`、`audit.py`、`service.py`、`__init__.py`）：不可变规范化 `DatasetManifest`、生命周期状态机、SQLite WAL + 文件锁原子冻结、Parquet/Manifest 完整性校验、历史资产池 `AssetUniverseRegistry`、独立短事务 Fail-Closed `HoldoutAccessAuditor`、原生/派生血缘与质量报告绑定、`ReadOnlyResearchDataView` 及探索性延迟隔离。
+- 新增 `tests/test_phase2_7_dataset_versioning.py`（`DSV-01`~`DSV-32`）；单次全量 **`310 passed, 0 failed, 0 skipped`（`31.24s`，`TOTAL 7714 741 90%`）**；新增 `docs/PHASE2_7_DATASET_VERSIONING.md`。
+
 ## [0.2.5-final-micro-patch] - 2026-12-27 (PHASE 2.5 统一价格事件可比较性守卫 & PHASE 2.6 正式验收)
 - **PHASE 2.6 APPROVED**：独立源码审查确认 `7003a41a2fc2e9059c20fdbc75ebfbfd2fb72a6d`（CI Run `52060867672`）为 `APPROVED WITH NON-BLOCKING COMMENTS`，正式结束。
 - **PHASE 2.5 (`cfb7fa8`)**：将 `price_event_key` 可比较性判断（含缺失身份降级保护）提升至 `apply_or_adjust()` 进入 `cross_chain` 与 Funding 修订顺序比较之前的公共路径，消除 Funding 升级绕过跨来源 Mark 比较的问题；单次全量 **`302 passed, 0 failed, 0 skipped`（`29.39s`，`TOTAL 6877 657 90%`）**。

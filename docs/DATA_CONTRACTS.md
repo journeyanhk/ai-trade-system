@@ -36,3 +36,8 @@
   1. **Spread 字段与价差单位**：正式 `SpreadSnapshotRecord` 使用 `bid_price`、`ask_price`、`spread`（`ask - bid`）；异常价差检测优先识别 `spread_bps` 与 `bid_price`/`ask_price`（兼容 `bid`/`ask`），调用 `compute_spread_bps()` 按精确 `Decimal` 计算相对价差 bps，禁止将裸绝对 `spread` 混入 bps 基准。
   2. **实时来源资格与时间守卫**：手工/离线 `evaluate_realtime_snapshot()` 固定标注 `query_mode="OFFLINE_REALTIME_DIAGNOSTIC"`、`trusted_data_zone="UNVERIFIED_DIAGNOSTIC"`，禁止无条件冒充 `LIVE_OBSERVATION`；正式实时入口 `evaluate_realtime_spread_from_store()` 从受信任 `DuckDBParquetStore` 通过严格 `OBSERVED_AS_OF` 读取并解析真实 `trusted_data_zone`；实时时间或心跳晚于 `now` 直接拒绝（禁止负年龄被视为新鲜）。
   3. **策略摘要与 Funding 覆盖可信资格**：`DataQualityMonitor.threshold_policy_digest()` 对全部 11 项生效阈值（含 `min_spread_samples` 与 `spread_baseline_lookback_seconds`，默认 `3600s`）生成确定性摘要并纳入 `report_content_digest`；`evaluate_realtime_spread_from_store()` 直接将 `start_time = now - spread_baseline_lookback_seconds` 传入 PIT 查询（禁止加载全历史）；`funding_rate` 在未接入可信适用周期规则证据前保留诊断 `completeness_ratio`，保守标记 `coverage_status="COVERAGE_UNVERIFIED"`、`coverage_verified=False`。
+- **数据集版本、不可变 Manifest 与只读研究隔离契约（PHASE 2.7）**：
+  1. `DatasetManifest` 采用确定性规范化 UTF-8 JSON（保留 `Decimal` 与 UTC 微秒精度）计算 `manifest_digest`，与运行元数据（`created_at`/`created_by`/`dataset_version_id`）严格分离。
+  2. 指定 `dataset_version_id` 查询严格限于该冻结版本内已绑定记录与可见性证据，严禁回退 `latest`；冻结时间不等于历史 `decision_time`。
+  3. 质量报告绑定强校验范围与摘要并保留 Funding `COVERAGE_UNVERIFIED`/`False`；派生序列绑定 `source_timeframe`/`aggregation_algorithm_version`/`lineage_event_id`/`component_revisions`。
+  4. `SEALED_HOLDOUT` 默认关闭，普通 AI 研究角色（含 `VERIFIER_AGENT`）严禁读取原始数据，所有访问尝试经独立短事务 `HoldoutAccessAuditor` 审计（Fail-Closed）。

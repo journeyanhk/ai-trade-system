@@ -1,5 +1,17 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 — 数据集版本、不可变快照、研究隔离与可复现测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`54e8a18f27018db9a5484d55c0ba8d94f702fd8d`（CI Run `52064071891`）
+- **专项验收套件**：`tests/test_phase2_7_dataset_versioning.py`（覆盖 **`DSV-01` 至 `DSV-32`**，含真实子进程 `os._exit(9)` 崩溃恢复、线程并发写入、独立封存审计 Fail-Closed、历史资产池知识时间与只读研究视图）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`310 passed, 0 failed, 0 skipped`**（耗时 `31.24s`，`97 warnings`）
+- **总覆盖率**：**`TOTAL 7714 741 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.5 FINAL MICRO PATCH — 统一价格事件可比较性守卫测试结果
 
 - **代码分支**：`feature/phase2-data-center`
