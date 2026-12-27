@@ -173,10 +173,13 @@ def test_r6_ev_04_cross_month_exact_field_by_field_recomputation() -> None:
     c1, c2 = FundingCashflowCalculator(), FundingCashflowCalculator()
     out1 = c1.calculate_series(events=evs, position_snapshots=snaps, context_id="cmp")
     out2 = c2.calculate_series(events=list(reversed(evs)), position_snapshots=list(reversed(snaps)), context_id="cmp")
+    assert len(out1) == len(out2) == 3
     for (r1, _), (r2, _) in zip(out1, out2):
         assert r1.funding_event_id == r2.funding_event_id and not r1.funding_event_id.startswith("EXT_")
         assert r1.funding_revision_num == r2.funding_revision_num
         assert r1.funding_revision_id == r2.funding_revision_id
+        assert r1.price_evidence_id == r2.price_evidence_id
+        assert r1.price_revision_id == r2.price_revision_id
         assert r1.position_snapshot_identity == r2.position_snapshot_identity
         assert r1.signed_quantity == r2.signed_quantity
         assert r1.settlement_reference_price == r2.settlement_reference_price
@@ -185,4 +188,6 @@ def test_r6_ev_04_cross_month_exact_field_by_field_recomputation() -> None:
         assert r1.calculation_mode == r2.calculation_mode
         assert r1.calculation_status == r2.calculation_status
         assert r1.assumption_flags == r2.assumption_flags
-    assert c1.total_applied_cashflow() == c2.total_applied_cashflow()
+    # 离线 Fixture 确定性预期: (-1*90000*0.0001) + (-(-0.5)*91000*(-0.0002)) + 0 = -9.0 + (-9.1) = -18.10
+    assert c1.total_applied_cashflow() == Decimal("-18.10")
+    assert c2.total_applied_cashflow() == Decimal("-18.10")
