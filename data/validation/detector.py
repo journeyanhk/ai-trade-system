@@ -663,7 +663,7 @@ class DataQualityMonitor:
         now: datetime,
         last_heartbeat_time: datetime,
         actor_role: ActorRole,
-        timeframe: str = "snapshot",
+        timeframe: str = "1m",
         quality_store: Any | None = None,
     ) -> DataQualityReport:
         """R5 P26-P1-01: 正式受控 Spread 实时质量入口（从可信存储读取 SpreadSnapshotRecord 并解析真实 trusted_data_zone）。"""
