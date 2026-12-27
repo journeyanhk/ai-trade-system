@@ -38,5 +38,5 @@
   - 复用 `validate_market_row()` 对 `funding_rate`（`SETTLED`）与 `mark_price`（`is_final=True`）做完整契约与内容哈希/修订身份重算核验；仅允许剥离明确 PIT 查询元数据白名单 `{"query_mode", "dataset_version_id"}`，严禁删改 `revision_id`/`content_hash` 掩盖篡改。
   - 保留 Mark `availability_basis` 资格检查（`OBSERVED_SETTLEMENT` 严格拒绝 `UNVERIFIED_FINAL_ONLY`）。
   - 必须绑定真实 `mark_price_record`（严禁 `mark_price_record=None` 仅凭裸价格参数计算）；`apply_or_adjust()` 同时禁止缺少价格修订证据的结果覆盖已绑定可信价格修订的权威状态。
-  - **R6 价格事件可比较性**：`apply_verified_settlement()` 强制要求 Mark `timeframe="snapshot"` 且 `mark.event_time == funding.event_time`；`SettlementPriceEvidence` 与 `FundingCostResult` 携带 `price_event_key`，`apply_or_adjust()` 拒绝跨越不同价格事件链直接比较局部 `price_revision_num`（避免 `07:59 v2` 覆盖 `08:00 v1`）。
+  - **R6 价格事件可比较性**：`apply_verified_settlement()` 强制要求 Mark `timeframe="snapshot"` 且 `mark.event_time == funding.event_time`；`SettlementPriceEvidence` 与 `FundingCostResult` 携带 `price_event_key`，`apply_or_adjust()` 在进入 `cross_chain` 及全部 Funding 版本顺序比较之前的公共路径统一拦截缺失或不一致的 `price_event_key`（避免 `07:59 v2` 或不同来源 `UNVERIFIED_FINAL_ONLY` 在 Funding 升级时覆盖 `08:00 OBSERVED_LIVE v1`）。
 - **离线纯计算 / Fixture 入口**：保留既有 `calculate_single()` 与 `apply_or_adjust()`，与正式受控入口明确区分。

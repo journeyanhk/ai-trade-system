@@ -1,5 +1,17 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.5 FINAL MICRO PATCH — 统一价格事件可比较性守卫测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`7003a41a2fc2e9059c20fdbc75ebfbfd2fb72a6d`（CI Run `52060867672`）
+- **前置失败回归**：`tests/test_phase2_5_price_event_guard.py`（修复前 **`1 failed in 0.68s`** → 修复后通过）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`302 passed, 0 failed, 0 skipped`**（耗时 `29.39s`，`91 warnings`）
+- **总覆盖率**：**`TOTAL 6877 657 90%`**（`data/derivatives/cashflow.py` **93%**）
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.5 / PHASE 2.6 FINAL TWO-ISSUE CLOSURE PATCH (R6) 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

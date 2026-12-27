@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.5-final-micro-patch] - 2026-12-27 (PHASE 2.5 统一价格事件可比较性守卫 & PHASE 2.6 正式验收)
+- **PHASE 2.6 APPROVED**：独立源码审查确认 `7003a41a2fc2e9059c20fdbc75ebfbfd2fb72a6d`（CI Run `52060867672`）为 `APPROVED WITH NON-BLOCKING COMMENTS`，正式结束。
+- **PHASE 2.5 (`cfb7fa8`)**：将 `price_event_key` 可比较性判断（含缺失身份降级保护）提升至 `apply_or_adjust()` 进入 `cross_chain` 与 Funding 修订顺序比较之前的公共路径，消除 Funding 升级绕过跨来源 Mark 比较的问题；单次全量 **`302 passed, 0 failed, 0 skipped`（`29.39s`，`TOTAL 6877 657 90%`）**。
+
 ## [0.2.6-r6-two-issue-closure] - 2026-12-27 (PHASE 2.5 / 2.6 最终两项关闭补丁)
 - **PHASE 2.5 (`b0154e8`)**：`SettlementPriceEvidence` 与 `FundingCostResult` 携带 `price_event_key`；`apply_verified_settlement()` 强制 Mark `timeframe="snapshot"` 且 `mark.event_time == funding.event_time`；`apply_or_adjust()` 拒绝不同 `price_event_key` 比较局部版本号（`07:59 v2` 不得覆盖 `08:00 v1`）；补强合法 `UNVERIFIED_FINAL_ONLY` Mark 来源资格拒绝验收。
 - **PHASE 2.6 (`83853fc`)**：新增 `spread_baseline_lookback_seconds`（默认 `3600s`）纳入 `threshold_policy_digest()`（11 项）；`evaluate_realtime_spread_from_store()` 直接将 `start_time` 传入 `query_point_in_time()` 有界查询；单次全量 **`301 passed, 0 failed, 0 skipped`（`30.13s`，`TOTAL 6875 657 90%`）**。
