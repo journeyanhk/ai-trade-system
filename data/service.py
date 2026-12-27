@@ -39,6 +39,7 @@ class PlatformDataService:
         settings: AppSettings,
         *,
         actor_role: ActorRole,
+        dataset_service: Any | None = None,
     ) -> "PlatformDataService":
         """正式启动/重启路径：仅从数据库 ACTIVE 配置加载并冻结数据区域注册表。"""
         if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
@@ -73,7 +74,7 @@ class PlatformDataService:
             actor_role=actor_role,
             freeze=True,
         )
-        return cls(duck_store, config_version_id=cfg_ver_id)
+        return cls(duck_store, config_version_id=cfg_ver_id, dataset_service=dataset_service)
 
     def query_point_in_time(
         self,
@@ -113,16 +114,14 @@ class PlatformDataService:
         *,
         actor_identity: str,
         actor_role: ActorRole,
-        dataset_service: Any | None = None,
     ) -> Any:
-        """R2-P0-01: 优先使用 PlatformDataService 已绑定的受信任 dataset_service，返回固定身份只读视图。"""
+        """R3 P0-A: 仅使用 PlatformDataService 已绑定的受信任 dataset_service，禁止调用方临时注入可写服务。"""
         from data.datasets.service import ReadOnlyResearchDataView as DatasetReadOnlyView
 
-        svc = self._dataset_service if self._dataset_service is not None else dataset_service
-        if svc is None:
-            raise ValueError("PlatformDataService 未绑定 dataset_service")
+        if self._dataset_service is None:
+            raise DataServiceUnavailableError("PlatformDataService 未绑定受信任 dataset_service，拒绝创建研究视图")
         return DatasetReadOnlyView(
-            dataset_service=svc,
+            dataset_service=self._dataset_service,
             actor_identity=actor_identity,
             actor_role=actor_role,
         )

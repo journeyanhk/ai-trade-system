@@ -374,7 +374,7 @@ class DatasetService:
         if asset_universe_version_id is not None:
             if self.universe_registry is None:
                 raise DataContractError("DSV-R1-20: 未配置 universe_registry，无法校验资产池绑定")
-            uni_digest, uni_rule_ver = self.universe_registry.get_version_meta(asset_universe_version_id)
+            uni_digest, uni_rule_ver = self.universe_registry.verify_version_integrity(asset_universe_version_id)
 
         existing_list = [v for v in self.version_store.list_versions() if v.dataset_version_id == dataset_version_id]
         already_frozen = bool(existing_list and existing_list[0].status == DatasetLifecycleStatus.FROZEN)
@@ -455,7 +455,20 @@ class DatasetService:
                                     if isinstance(rx_val, datetime)
                                     else str(rx_val or "")
                                 )
-                                exact_fp = rev_by_obs.get((rev_id, rx_key)) or rev_to_file.get(rev_id)
+                                exact_fp = rev_by_obs.get((rev_id, rx_key))
+                                if exact_fp is None:
+                                    # 仅当该 revision_id 仅对应唯一文件时允许回退；多文件歧义保守拒绝
+                                    cand_files = {
+                                        fn for (rid_k, _), fn in rev_by_obs.items() if rid_k == rev_id
+                                    }
+                                    if len(cand_files) == 1:
+                                        exact_fp = next(iter(cand_files))
+                                    elif len(cand_files) > 1:
+                                        raise DataContractError(
+                                            f"R3 P1-B: revision_id={rev_id!r} 对应多个物理文件且缺少唯一 received_time 归属"
+                                        )
+                                    else:
+                                        exact_fp = rev_to_file.get(rev_id)
                                 if exact_fp is not None:
                                     referenced_files.add(exact_fp)
                                 subtype = str(r.get("rate_kind") or "").strip().upper() if dt_name == "funding_rate" else ""
@@ -604,6 +617,25 @@ class DatasetService:
                     )
                     for rid in quality_report_ids
                 )
+                for q in q_bindings:
+                    if q.effective_cutoff is not None:
+                        q_recs = [
+                            mr
+                            for mr in manifest_records
+                            if mr.origin_type == DatasetOriginType.EXCHANGE_NATIVE
+                            and mr.exchange == q.exchange.strip().lower()
+                            and mr.market_type == q.market_type.strip().lower()
+                            and mr.symbol == q.symbol.strip().upper()
+                            and mr.data_type == q.data_type.strip().lower()
+                            and mr.timeframe == q.timeframe.strip()
+                        ]
+                        for mr in q_recs:
+                            mr_vis = max(mr.available_time, mr.received_time or mr.available_time)
+                            if mr_vis > q.effective_cutoff:
+                                raise DataContractError(
+                                    f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
+                                    f"早于冻结修订 {mr.revision_id!r} 可见时间 {mr_vis.isoformat()}，不得宣称完整覆盖"
+                                )
                 covered_keys = {
                     (q.exchange.strip().lower(), q.market_type.strip().lower(), q.symbol.strip().upper(), q.data_type.strip().lower(), q.timeframe.strip())
                     for q in q_bindings
@@ -727,6 +759,12 @@ class DatasetService:
             verify_files=verify_files,
             verify_quality_store=self.quality_store,
         )
+        # R3 P0-B / DSV-R2-14: 冻结数据集存在质量绑定时，未配置 quality_store 严禁静默跳过完整性验证
+        if manifest.quality_bindings and self.quality_store is None:
+            raise DataContractError(
+                f"DSV-R2-14: 冻结数据集 {dataset_version_id!r} 包含质量报告绑定，"
+                "但当前服务未配置 quality_store，拒绝跳过质量完整性验证"
+            )
         eff = min(dt, manifest.research_as_of, manifest.data_cutoff)
         if research_as_of is not None:
             eff = min(eff, require_utc(research_as_of, "research_as_of"))
@@ -849,12 +887,12 @@ class DatasetService:
             manifest.asset_universe_version_id,
             expected_digest=manifest.asset_universe_digest,
         )
-        eff_dt = min(manifest.research_as_of, manifest.data_cutoff)
-        if decision_time is not None:
-            eff_dt = min(eff_dt, require_utc(decision_time, "decision_time"))
+        at = require_utc(as_of_time, "as_of_time")
+        decision = require_utc(decision_time, "decision_time") if decision_time is not None else at
+        eff_dt = min(decision, manifest.research_as_of, manifest.data_cutoff)
         return self.universe_registry.query_universe_as_of(
             asset_universe_version_id=manifest.asset_universe_version_id,
-            as_of_time=as_of_time,
+            as_of_time=at,
             decision_time=eff_dt,
         )
 

@@ -92,8 +92,8 @@ def test_dsv_r1_10_11_12_13_runtime_wiring_audit_times_and_trigger_fail_closed(t
     )
 
     # DSV-R1-10: 通过 PlatformDataService 获取绑定身份的只读视图
-    pds = PlatformDataService(st, config_version_id="cfg_v1")
-    ro = pds.create_dataset_research_view(dataset_service=svc, actor_identity="agent_h", actor_role=ActorRole.HUNTER_AGENT)
+    pds = PlatformDataService(st, config_version_id="cfg_v1", dataset_service=svc)
+    ro = pds.create_dataset_research_view(actor_identity="agent_h", actor_role=ActorRole.HUNTER_AGENT)
     with pytest.raises(SecurityViolationError):
         ro.query_dataset_as_of(dataset_version_id="dsv_ho_r1", decision_time=t1 + timedelta(minutes=5))
 
