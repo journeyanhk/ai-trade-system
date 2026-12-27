@@ -11,8 +11,33 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 from core.types import to_decimal
-from data.contracts import DataConflictError, DataContractError
+from data.contracts import DataConflictError, DataContractError, validate_market_row
 from data.derivatives.funding import compute_funding_economic_event_id
+
+_PIT_QUERY_METADATA_WHITELIST = frozenset({"query_mode", "dataset_version_id"})
+
+
+def _validate_formal_market_record(expected_data_type: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """R5 FINAL-P0-03-B: 复用正式契约校验，仅剥离明确 PIT 查询元数据白名单，严禁删改身份掩盖篡改。"""
+    if not isinstance(record, Mapping):
+        raise DataContractError(f"FINAL-P0-03-B: 正式 {expected_data_type} 记录必须为 Mapping")
+    raw_dt = record.get("data_type")
+    if raw_dt is None or str(raw_dt).strip().lower() != expected_data_type:
+        raise DataContractError(
+            f"FINAL-P0-03-B: 期望正式记录 data_type={expected_data_type!r}，收到 {raw_dt!r}"
+        )
+    if record.get("is_final") is not True:
+        raise DataContractError(
+            f"FINAL-P0-03-B: 正式 {expected_data_type} 记录必须显式为 is_final=True，收到 {record.get('is_final')!r}"
+        )
+    if not str(record.get("revision_id") or "").strip():
+        raise DataContractError(f"FINAL-P0-03-B: 正式 {expected_data_type} 记录缺少非空 revision_id")
+    if not str(record.get("content_hash") or "").strip():
+        raise DataContractError(f"FINAL-P0-03-B: 正式 {expected_data_type} 记录缺少非空 content_hash")
+    if not str(record.get("availability_basis") or "").strip():
+        raise DataContractError(f"FINAL-P0-03-B: 正式 {expected_data_type} 记录缺少 availability_basis")
+    payload = {k: v for k, v in record.items() if k not in _PIT_QUERY_METADATA_WHITELIST}
+    return validate_market_row(expected_data_type, payload)
 
 VALID_CALCULATION_MODES = frozenset({"OBSERVED_SETTLEMENT", "POST_HOC_RECONSTRUCTION"})
 ALLOWED_BASES_BY_MODE: dict[str, frozenset[str]] = {
@@ -111,6 +136,7 @@ class SettlementPriceEvidence:
     price_revision_num: int = 1
     data_quality: str = "OK"
     price_evidence_id: str = ""
+    availability_basis: str | None = None
 
     def __post_init__(self) -> None:
         if not self.exchange.strip() or not self.market_type.strip() or not self.symbol.strip():
@@ -210,6 +236,11 @@ class SettlementPriceEvidence:
             price_revision_id=rev_id,
             price_revision_num=price_revision_num,
             data_quality=str(record.get("data_quality") or "OK"),
+            availability_basis=(
+                str(record["availability_basis"]).strip()
+                if record.get("availability_basis") is not None and str(record["availability_basis"]).strip()
+                else None
+            ),
         )
 
 
@@ -627,6 +658,10 @@ class FundingCashflowCalculator:
         if prev is None:
             self._applied[key] = res
             return res, res.funding_cashflow
+        if prev.price_evidence_id is not None and res.price_evidence_id is None:
+            raise DataConflictError(
+                "FINAL-P0-03-B: 禁止使用缺少价格修订证据的结果覆盖已绑定可信价格修订的权威状态"
+            )
 
         # FINAL-P0-03-A: 跨物理分区修订链协调（严禁直接比较不同分区的局部版本号）
         cross_chain = (
@@ -711,6 +746,50 @@ class FundingCashflowCalculator:
         delta = res.funding_cashflow - (prev.funding_cashflow or Decimal("0"))
         self._applied[key] = res
         return res, delta
+
+    def apply_verified_settlement(
+        self,
+        *,
+        funding_record: Mapping[str, Any],
+        mark_price_record: Mapping[str, Any] | None,
+        position: FundingPositionSnapshot,
+        accounting_recorded_time: datetime | None = None,
+        calculation_mode: str = "OBSERVED_SETTLEMENT",
+        context_id: str = "default",
+        max_price_age_seconds: float | None = DEFAULT_MAX_PRICE_AGE_SECONDS,
+    ) -> tuple[FundingCostResult, Decimal]:
+        """R5 FINAL-P0-03-B: 正式受控资金费用结算入口（复用契约验证、强制价格证据与来源资格检查）。"""
+        mode = str(calculation_mode).strip().upper()
+        if mode not in VALID_CALCULATION_MODES:
+            raise DataContractError(
+                f"R2-P0-03: 非法 calculation_mode={calculation_mode!r}，仅允许 {sorted(VALID_CALCULATION_MODES)}"
+            )
+        verified_funding = _validate_formal_market_record("funding_rate", funding_record)
+        if str(verified_funding.get("rate_kind") or "").strip().upper() != "SETTLED":
+            raise DataContractError("FINAL-P0-03-B: 正式费用入口仅允许 SETTLED 资金费率记录")
+        if mark_price_record is None:
+            raise DataContractError(
+                "FINAL-P0-03-B: 正式受控结算入口必须提供真实 mark_price_record 价格证据，严禁仅凭裸价格参数计算"
+            )
+        verified_mark = _validate_formal_market_record("mark_price", mark_price_record)
+        mark_basis = str(verified_mark.get("availability_basis") or "").strip()
+        if mark_basis not in ALLOWED_BASES_BY_MODE[mode]:
+            raise DataContractError(
+                f"FINAL-P0-03-B: calculation_mode={mode} 不允许使用 availability_basis={mark_basis!r} 的 Mark 价格证据"
+            )
+        px_ev = SettlementPriceEvidence.from_mark_price_record(verified_mark)
+        funding_ev = FundingSettlementEventFactory.from_settled_record(
+            verified_funding,
+            price_evidence=px_ev,
+        )
+        return self.apply_or_adjust(
+            event=funding_ev,
+            position=position,
+            accounting_recorded_time=accounting_recorded_time,
+            calculation_mode=mode,
+            context_id=context_id,
+            max_price_age_seconds=max_price_age_seconds,
+        )
 
     def total_applied_cashflow(
         self,
