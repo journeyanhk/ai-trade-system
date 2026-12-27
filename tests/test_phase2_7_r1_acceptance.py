@@ -166,7 +166,7 @@ def test_dsv_r1_15_16_17_quality_diagnostic_reject_partial_and_tamper(tmp_path: 
         actor_role=ActorRole.SYSTEM_CORE, actor_identity="sys",
     )
     _, mf = vs.load_verified_manifest("dsv_partial_qr", verify_quality_store=qs)
-    assert "binance|perp|BTCUSDT|mark_price|snapshot" in mf.unverified_series_keys
+    assert "EXCHANGE_NATIVE|binance|perp|BTCUSDT|mark_price|snapshot" in mf.unverified_series_keys
 
     # 删除已绑定质量报告 -> verify_quality_store 必须失败
     qcon = sqlite3.connect(str(qs.db_path))
