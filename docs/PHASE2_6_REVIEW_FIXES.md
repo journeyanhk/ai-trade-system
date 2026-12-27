@@ -1,3 +1,19 @@
+# PHASE 2.5 / PHASE 2.6 FINAL TWO-ISSUE CLOSURE PATCH (R6) 整改报告
+
+- **仓库**：`https://github.com/journeyanhk/ai-trade-system`
+- **分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`53bd1b3cbde3a13609f8f62b16adad8d72197a4d`（CI Run `52058220854`）
+- **状态**：已完成最后 1 个 PHASE 2.5 P0 与 1 个 PHASE 2.6 P1 修复、前置红测、补充验收与单次全量 `301 passed`（90%），待最终验收（**未进入 PHASE 2.7**）
+
+## 零、R6 前置失败回归与闭环（`tests/test_phase2_5_2_6_r6_regressions.py` + `tests/test_phase2_5_2_6_r6_acceptance.py`）
+修复前针对 `53bd1b3` 实际执行：**`2 failed in 0.48s`**（红绿 Blob 完全一致）；修复后全部通过：
+1. **PHASE 2.5 P0（`b0154e8`）**：`SettlementPriceEvidence` 与 `FundingCostResult` 携带 `price_event_key`；`apply_verified_settlement()` 强制要求 Mark `timeframe="snapshot"` 且 `mark.event_time == funding.event_time`；`apply_or_adjust()` 拒绝不同 `price_event_key` 跨事件比较局部版本号（`07:59 v2` 不得覆盖 `08:00 v1`，最终保持 `-1.00`）；补强合法 `UNVERIFIED_FINAL_ONLY` Mark 因 `availability_basis` 被 `OBSERVED_SETTLEMENT` 拒绝的验收测试。
+2. **PHASE 2.6 P1（`83853fc`）**：新增 `spread_baseline_lookback_seconds`（默认 `3600s`）并纳入 `threshold_policy_digest()`（共 11 项）；`evaluate_realtime_spread_from_store()` 直接将 `start_time = now - lookback` 传入 `query_point_in_time()`（验证窗口外 `20bps` 样本不污染窗口内 `2bps` 基准，`11bps` 触发 `CRITICAL`，样本不足 `DEGRADED`，空窗拒绝）。
+
+- **单次完整全量 pytest**：**`301 passed, 0 failed, 0 skipped`（`30.13s`，`99 warnings`，`TOTAL 6875 657 90%`）**。
+
+---
+
 # PHASE 2.5 / PHASE 2.6 R5 — MINIMAL PRODUCTION BOUNDARY PATCH 整改报告
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`

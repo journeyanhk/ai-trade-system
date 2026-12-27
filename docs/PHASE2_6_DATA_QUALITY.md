@@ -15,10 +15,11 @@
 - 正式受控实时入口 `evaluate_realtime_spread_from_store()` 从 `DuckDBParquetStore` 通过严格 `OBSERVED_AS_OF` 读取正式 `SpreadSnapshotRecord`，要求历史样本具有明确 `available_time`/`received_time`，并解析真实 `trusted_data_zone`。
 - `check_realtime_freshness()`（60s）与 `check_heartbeat()`（120s）拒绝晚于 `now` 的未来时间戳（防止负年龄被视为新鲜）。
 
-## 三、阈值策略摘要与 Funding 覆盖可信资格（R5）
-- `threshold_policy_digest()` 对全部 10 项生效阈值（含 `min_spread_samples`）生成确定性摘要，绑定至 `DataQualityReport`、`report_content_digest` 与持久化列 `quality_reports.threshold_policy_digest`。
+## 三、阈值策略摘要与 Funding 覆盖可信资格（R5 & R6）
+- `threshold_policy_digest()` 对全部 11 项生效阈值（含 `min_spread_samples` 默认 `5` 与 `spread_baseline_lookback_seconds` 默认 `3600`）生成确定性摘要，绑定至 `DataQualityReport`、`report_content_digest` 与持久化列 `quality_reports.threshold_policy_digest`。
+- `evaluate_realtime_spread_from_store()` 直接将 `start_time = now - timedelta(seconds=spread_baseline_lookback_seconds)` 传入 `query_point_in_time()`，严禁窗口外样本凑足基准或抬高中位数。
 - `funding_rate` 序列在未接入可信适用周期规则证据前，保留诊断 `completeness_ratio`，保守标记 `coverage_status="COVERAGE_UNVERIFIED"`、`coverage_verified=False`，并纳入 `report_content_digest` 防止篡改。
 
 ## 四、测试与状态保留
-- 单次全量非 PG pytest：**`297 passed, 0 failed, 0 skipped`（`29.86s`，`TOTAL 6855 657 90%`）**。
+- 单次全量非 PG pytest：**`301 passed, 0 failed, 0 skipped`（`30.13s`，`TOTAL 6875 657 90%`）**。
 - 状态保留：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。

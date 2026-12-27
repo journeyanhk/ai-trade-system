@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-r6-two-issue-closure] - 2026-12-27 (PHASE 2.5 / 2.6 最终两项关闭补丁)
+- **PHASE 2.5 (`b0154e8`)**：`SettlementPriceEvidence` 与 `FundingCostResult` 携带 `price_event_key`；`apply_verified_settlement()` 强制 Mark `timeframe="snapshot"` 且 `mark.event_time == funding.event_time`；`apply_or_adjust()` 拒绝不同 `price_event_key` 比较局部版本号（`07:59 v2` 不得覆盖 `08:00 v1`）；补强合法 `UNVERIFIED_FINAL_ONLY` Mark 来源资格拒绝验收。
+- **PHASE 2.6 (`83853fc`)**：新增 `spread_baseline_lookback_seconds`（默认 `3600s`）纳入 `threshold_policy_digest()`（11 项）；`evaluate_realtime_spread_from_store()` 直接将 `start_time` 传入 `query_point_in_time()` 有界查询；单次全量 **`301 passed, 0 failed, 0 skipped`（`30.13s`，`TOTAL 6875 657 90%`）**。
+
 ## [0.2.6-r5-boundary-patch] - 2026-12-27 (PHASE 2.5 / 2.6 R5 最小生产边界补丁)
 - **PHASE 2.5 (`2cf8a4d`)**：新增受控正式入口 `FundingCashflowCalculator.apply_verified_settlement()`，复用 `validate_market_row()` 重算核验 `content_hash`/`revision_id`/`data_version`/`is_final=True`/`availability_basis`（仅剥离 `_PIT_QUERY_METADATA_WHITELIST`），拒绝缺失 `mark_price_record` 与 `OBSERVED` 搭配 `UNVERIFIED_FINAL_ONLY` Mark，禁止缺少价格修订证据的结果覆盖权威状态。
 - **PHASE 2.6 (`8650bb8`)**：`check_spread_anomaly()` 优先支持正式 `bid_price`/`ask_price`；新增 `evaluate_realtime_spread_from_store()`（`timeframe="1m"` 默认）并完成正式 `SpreadSnapshotRecord` E2E；`evaluate_realtime_snapshot()` 降级为 `OFFLINE_REALTIME_DIAGNOSTIC` / `UNVERIFIED_DIAGNOSTIC`；拒绝未来时间戳；`min_spread_samples` 纳入 `threshold_policy_digest()`；`funding_rate` 保守标为 `COVERAGE_UNVERIFIED` / `False` 并绑定摘要与旧库 `MIGRATION_REQUIRED`；同步 8 份文档；单次全量 **`297 passed, 0 failed, 0 skipped`（`29.86s`，`TOTAL 6855 657 90%`）**。
