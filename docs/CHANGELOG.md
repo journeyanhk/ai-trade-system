@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-r4-strict-entry] - 2026-12-27 (PHASE 2.5 / 2.6 严格入口与质量接线最终定向补丁)
+- **PHASE 2.5 (`9c8f695`)**：`apply_or_adjust()` 在跨链同经济内容更新前执行 `_check_joint_price_regression(1)` 并保持返回对象与 `_applied[key]` 一致；`SettlementPriceEvidence.from_mark_price_record()` 强制校验 `data_type='mark_price'`、`is_final=True`、非空身份字段与可选 `content_hash`；新增正式端到端 `Funding + Mark -> Ingestion -> SQLite/Parquet -> PIT -> Evidence -> Factory -> Cashflow` 验收测试。
+- **PHASE 2.6 (`78ae65c`)**：`DataQualityMonitor` 新增 `threshold_policy_digest()` 并纳入 `DataQualityReport` / `report_content_digest` / `quality_reports` Schema（检测等效 `aa95535` 缺列旧库抛 `MIGRATION_REQUIRED`）；`get_report()` 拒绝空 `report_content_digest`；`check_spread_anomaly()` 禁止裸绝对 `spread` 混入 bps 基准并过滤标的身份；新增正式入口 `evaluate_realtime_snapshot()`；单次全量 **`289 passed, 0 failed, 0 skipped`（`29.35s`，`TOTAL 6767 643 90%`）**。
+
 ## [0.2.6-final-closure] - 2026-12-27 (PHASE 2.5 / 2.6 最终限定收尾补丁)
 - **PHASE 2.5**：显式 `funding_revision_num`/`price_revision_num` 必须匹配 `data_version`；禁止外部覆盖 `physical_chain_id`；`from_mark_price_record()` 校验 `data_type`/`is_final`/非空 `revision_id`；跨链同内容更新同步保留最新 `economic_revision_num`（`e1->e3->e2` 终值 `-1`）。
 - **PHASE 2.6**：重复异常带序号避免 `INSERT OR IGNORE` 丢失；`get_report()` 校验 `persisted_digest == recomputed_digest`；检测等效 `fc9c9df` 旧版 `quality_reports` 缺列并抛 `MIGRATION_REQUIRED`；`evaluate_partition_from_store()` 正式填充 `query_mode` 与可信 `trusted_data_zone`；单次全量 **`281 passed, 0 failed, 0 skipped`（`28.90s`，`TOTAL 6712 647 90%`）**。

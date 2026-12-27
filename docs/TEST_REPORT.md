@@ -1,6 +1,19 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
-## PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH 测试结果
+## PHASE 2.5 / PHASE 2.6 FINAL TARGETED PATCH (R4) 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`aa95535bb3bf29cf1f7a949779acec8865631dea`（CI Run `52051468675`）
+- **前置失败回归**：`tests/test_phase2_5_2_6_r4_regressions.py`（修复前 **`5 failed in 0.77s`** → 修复后全部通过）
+- **正式端到端集成测试**：`tests/test_phase2_5_2_6_r4_acceptance.py`（`3 passed`）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`289 passed, 0 failed, 0 skipped`**（耗时 `29.35s`，`98 warnings`）
+- **总覆盖率**：**`TOTAL 6767 643 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
+## PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH (R3) 测试结果
 
 - **代码分支**：`feature/phase2-data-center`
 - **唯一固定基线**：`ccd74c643e5096655487aab693cdd9adb073d856`（CI Run `52049948622`）

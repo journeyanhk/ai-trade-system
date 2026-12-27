@@ -1,4 +1,22 @@
-# PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH 整改报告
+# PHASE 2.5 / PHASE 2.6 FINAL TARGETED PATCH (R4) 整改报告
+
+- **仓库**：`https://github.com/journeyanhk/ai-trade-system`
+- **分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`aa95535bb3bf29cf1f7a949779acec8865631dea`（CI Run `52051468675`）
+- **状态**：已完成 R4 全部严格入口与质量接线修复、前置红测、正式端到端集成验收与单次全量 `289 passed`（90%），待独立验收（**未进入 PHASE 2.7**）
+
+## 零、R4 前置失败回归与闭环（`tests/test_phase2_5_2_6_r4_regressions.py` + `tests/test_phase2_5_2_6_r4_acceptance.py`）
+修复前针对 `aa95535` 实际执行：**`5 failed in 0.77s`**；修复后全量通过：
+1. **PHASE 2.5 `FINAL-P0-03-A`**：`apply_or_adjust()` 在跨链同经济内容（`cross_chain and same_economic_content`）更新 `self._applied[key]` 前先执行 `_check_joint_price_regression(1)` 并返回 `res, Decimal("0")`（消除状态与返回对象不一致）；`unknown/e1/P3(10000) -> 8h/e3/P1(10000) -> 8h/e3/P2(10100)` 均拒绝回退并保持 `-1.00`。
+2. **PHASE 2.5 `FINAL-P0-03-B`**：`SettlementPriceEvidence.from_mark_price_record()` 强制要求 `data_type == "mark_price"`、`is_final is True`、非空 `revision_id`/`exchange`/`market_type`/`symbol`，以及非空 `content_hash`（若提供）；补齐真实端到端 `Funding + Mark -> MarketIngestionService -> SQLite/Parquet -> PIT -> Evidence -> Factory -> apply_or_adjust()`（`-1.00 -> -1.01, delta=-0.01`）。
+3. **PHASE 2.6 `P26-P1-01`**：`check_spread_anomaly()` 禁止将裸绝对 `spread`（`ask-bid`）混入 bps 基准，改由 `spread_bps` 或 `compute_spread_bps(bid, ask)` 计算并校验标的身份；新增正式入口 `evaluate_realtime_snapshot()`（组合 60s 新鲜度、120s 心跳、5x 价差，支持持久化与重开校验）。
+4. **PHASE 2.6 `P26-P1-02`**：新增 `threshold_policy_digest` 绑定至 `DataQualityReport`、`report_content_digest` 与 `quality_reports` 表；`get_report()` 拒绝空 `report_content_digest`；检测等效 `aa95535` 缺列旧库抛 `MIGRATION_REQUIRED`；验证 `v1 A/A/A` 持久化 2 条重复异常与权限拒绝时 `quality_reports`/`quality_anomalies` 均为 0 行。
+
+- **单次完整全量 pytest**：**`289 passed, 0 failed, 0 skipped`（`29.35s`，`98 warnings`，`TOTAL 6767 643 90%`）**。
+
+---
+
+# PHASE 2.5 / PHASE 2.6 FINAL LIMITED CLOSURE PATCH 整改报告 (R3)
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
