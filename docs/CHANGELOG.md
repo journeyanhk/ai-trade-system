@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-patch2] - 2026-12-27 (PHASE 2.5 最终收尾 & PHASE 2.6 第二次独立审查整改)
+- **PHASE 2.5 (`7c974b5`)**：`from_settled_record()` 与 `from_mark_price_record()` 无条件校验 `data_version`；统一 `_check_joint_price_regression()`（双向防回退）；返回 `effective_info_avail`。
+- **PHASE 2.6**：`DuckDBParquetStore` 新增受控 `query_quality_evidence_as_of()`（保留策略 PIT 语义，实测 `01:05/01:15/01:25` 修订 `0/1/2` 与双截止裁剪）；`report_content_digest` 防同统计异明细覆盖；旧单主键表 `MIGRATION_REQUIRED` 检测；`SETTLED` Funding 按结算时刻应到且 `INDICATIVE` 不得替代覆盖；消除 O(N²) 扫描；分离真实 `evaluated_at` 与 `decision_time`；单次全量 **`276 passed, 0 failed, 0 skipped`（`28.58s`，`TOTAL 6677 640 90%`）**。
+
 ## [0.2.6-patch1] - 2026-12-27 (PHASE 2.5 剩余 `FINAL-P0-03` 闭环 & PHASE 2.6 首次审查整改)
 - **PHASE 2.5 (`44b8706`)**：`FundingSettlementEventFactory.from_settled_record()` 显式生成 `physical_chain_id`；`SettlementPriceEvidence.from_mark_price_record()` 取 `max(available_time, received_time)`；`calculate_single()` 校验完整费用可见时间；`apply_or_adjust()` 增加 Funding+Price 联合防回退。
 - **PHASE 2.6 (`d25a3eb`)**：`quality_anomalies` 复合主键 `(report_id, anomaly_id)` 且禁止静默覆盖不同内容报告；分离 `theoretical_slots`/`due_slots`/`pending_slots`；移除隐式 `SYSTEM_CORE` 默认；隔离 Funding `INDICATIVE`/`SETTLED`；补齐 60s 实时新鲜度、120s 心跳、5x 价差防泄漏；跨缺口重置零成交量与跳价；精确分离同槽重复与修订；单次全量 **`267 passed, 0 failed, 0 skipped`（`28.48s`，`TOTAL 6607 639 90%`）**。
