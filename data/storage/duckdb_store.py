@@ -992,6 +992,92 @@ class DuckDBParquetStore:
         finally:
             con.close()
 
+    def query_quality_evidence_as_of(
+        self,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        data_type: str,
+        timeframe: str,
+        decision_time: datetime,
+        actor_role: ActorRole,
+        data_zone: DataZone | None = None,
+        query_mode: PITQueryMode = PITQueryMode.OBSERVED_AS_OF,
+        research_as_of: datetime | None = None,
+        data_cutoff: datetime | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """P26-P0-02: 受控质量审计证据视图（返回截止时刻前全部已提交历史版本，不修改策略 PIT 语义）。"""
+        self._authorize_formal_data_access(
+            actor_role=actor_role,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+            claimed_zone=data_zone,
+        )
+
+        eff_cutoff = _ensure_utc(decision_time, "decision_time")
+        if research_as_of is not None:
+            eff_cutoff = min(eff_cutoff, _ensure_utc(research_as_of, "research_as_of"))
+        if data_cutoff is not None:
+            eff_cutoff = min(eff_cutoff, _ensure_utc(data_cutoff, "data_cutoff"))
+
+        where_parts = ["is_final = TRUE", "available_time <= ?"]
+        params: list[Any] = [eff_cutoff]
+
+        if query_mode == PITQueryMode.OBSERVED_AS_OF:
+            where_parts.append("received_time <= ?")
+            params.append(eff_cutoff)
+            where_parts.append("availability_basis = ?")
+            params.append(AvailabilityBasis.OBSERVED_LIVE.value)
+        elif query_mode == PITQueryMode.MARKET_AS_OF:
+            where_parts.append("availability_basis = ?")
+            params.append(AvailabilityBasis.EXCHANGE_HISTORY_RECONSTRUCTED.value)
+            where_parts.append("source_publish_time IS NOT NULL AND source_publish_time <= ?")
+            params.append(eff_cutoff)
+        else:
+            raise DataContractError(f"不支持的质量审计 query_mode: {query_mode!r}")
+
+        if start_time is not None:
+            where_parts.append("event_time >= ?")
+            params.append(_ensure_utc(start_time, "start_time"))
+        if end_time is not None:
+            where_parts.append("event_time < ?")
+            params.append(_ensure_utc(end_time, "end_time"))
+
+        committed_files = self._committed_parquet_files(
+            exchange=exchange, market_type=market_type, symbol=symbol, data_type=data_type, timeframe=timeframe
+        )
+        if not committed_files:
+            return []
+        where_sql = " AND ".join(where_parts)
+
+        con = duckdb.connect(str(self.duckdb_path))
+        try:
+            con.execute("SET TimeZone='UTC'")
+            rel = con.execute(
+                f"""
+                SELECT * FROM read_parquet(?)
+                WHERE {where_sql}
+                ORDER BY event_time ASC, data_version_num ASC, received_time ASC
+                """,
+                [committed_files, *params],
+            )
+            cols = [d[0] for d in rel.description]
+            rows = rel.fetchall()
+            result = []
+            for r in rows:
+                item = _normalize_result_row(dict(zip(cols, r)))
+                item["query_mode"] = query_mode.value
+                result.append(item)
+            return result
+        finally:
+            con.close()
+
     def check_health(self) -> tuple[bool, str | None]:
         try:
             con = duckdb.connect(str(self.duckdb_path))
