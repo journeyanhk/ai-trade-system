@@ -1,5 +1,16 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.6 — 数据质量与异常监控初始交付测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **基线（PHASE 2.5 APPROVED）**：`760d4c90eae0415b09a3ce7f21285f63c6f76707`（CI Run `52042813523`）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`255 passed, 0 failed, 0 skipped`**（耗时 `28.42s`，`99 warnings`）
+- **总覆盖率**：**`TOTAL 6469 632 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`（待 PHASE 2.6 独立 Review）。
+
+---
+
 ## PHASE 2.5 — SEVENTH INDEPENDENT SOURCE REVIEW (TWO FINAL BLOCKERS) 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

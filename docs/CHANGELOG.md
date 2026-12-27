@@ -1,5 +1,13 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-dev] - 2026-12-27 (PHASE 2.5 正式验收 & PHASE 2.6 数据质量与异常监控)
+- **PHASE 2.5 APPROVED**：项目负责人正式验收 `760d4c90eae0415b09a3ce7f21285f63c6f76707`（CI Run `52042813523`，`250 passed`，90%），批准启动 PHASE 2.6。
+- 新增 `data/validation/`（`models.py`、`detector.py`、`store.py`、`__init__.py`）：
+  - 确定性检测缺失槽位、重复记录、迟到数据、多版本修订、OHLC 完整性异常、精确 `Decimal` 跳价、连续零成交量停滞、UTC 时间桶错位、非法负值及交易所时钟偏移。
+  - 新增 `DataQualityStore`（SQLite WAL），单事务原子持久化评估报告与全部异常事件（保留全部历史，禁止静默删除；`expected_slots==0` 时 `completeness_ratio` 保持 `None`）。
+  - 新增 `evaluate_partition_from_store()` 无缝对接 `DuckDBParquetStore` 严格 PIT 读取路径。
+- 新增 `tests/test_phase2_6_data_quality.py`；单次完整全量测试：**`255 passed, 0 failed, 0 skipped`（`28.42s`，`TOTAL 6469 632 90%`）**。
+
 ## [0.2.5-final-patch4] - 2026-12-27 (PHASE 2.5 第七次独立审查两大最终阻断项关闭)
 - `FINAL-P0-02`：将 `proof_links` 正式传入 `commit_logical_batch()` 与 `record_observation_evidence()`，在同一 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务内原子提交；真实触发器故障注入验证整批回滚及恢复重放幂等。
 - `FINAL-P0-03`：增加 `physical_chain_id` 与权威 `economic_revision_num`（跨物理链不同经济内容缺少权威顺序抛 `DataConflictError`，具备权威顺序时按差额调整 `-0.50`）；新增不可变 `SettlementPriceEvidence` 支持独立价格修订差额 `-0.01`、防外部篡改与防回退；`test_r6_ev_04` 补齐离线确定性预期 `Decimal("-18.10")`。
