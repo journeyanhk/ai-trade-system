@@ -2,7 +2,7 @@
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **R2 唯一固定基线**：`12050dc9aaede185256b1c88893909cdc1fce159`（CI Run `52089045277`）
+- **R3 唯一固定基线**：`5228524ab11d0f3431953b58b1d1738df02e3830`（CI Run `52106540259`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**未标记为 APPROVED，未进入 PHASE 3**）
 
 ## 一、Manifest 结构与权威来源
@@ -36,18 +36,16 @@
 - `freeze_dataset()` 校验 `asset_universe_version_id` 存在性并绑定 `asset_universe_digest` 与 `asset_universe_rule_version`。
 - `query_bound_universe_as_of()` 仅解析冻结数据集本身绑定的资产池版本（禁止外部偷换），并核验摘要未被修改。
 
-## 七、正式研究身份、封存授权与独立审计（R1 `P27-P0-03`）
-- 正式生产 `DatasetService.freeze_dataset()` 已移除 `allow_sealed_holdout_fixture` 布尔开关，永久拒绝 `SEALED_HOLDOUT`。
-- 测试 Fixture 隔离使用独立方法 `freeze_sealed_holdout_fixture_only()`（未暴露于 `PlatformDataService` 或 `ReadOnlyResearchDataView`）。
-- `PlatformDataService.create_dataset_research_view()` 正式接线至固定身份绑定的 `ReadOnlyResearchDataView`（无写/发布/失效/SQL/切角色能力）。
+## 七、正式研究身份、封存授权与独立审计（R1/R2/R3 终版）
+- 正式生产 `DatasetService.freeze_dataset()` 已移除 `allow_sealed_holdout_fixture` 布尔开关及公开 `freeze_sealed_holdout_fixture_only()` 方法，永久拒绝 `SEALED_HOLDOUT`。
+- `PlatformDataService.initialize_from_runtime()` 支持启动期绑定受信任 `dataset_service`；`create_dataset_research_view()` 已移除外部传入 `dataset_service` 参数，未绑定时抛 `DataServiceUnavailableError`。
 - `HoldoutAccessAuditor` 在独立短事务中记录真实系统 UTC `request_time` 与单独的 `simulated_decision_time`；业务事务回滚不丢失审计；真实 SQLite `BEFORE INSERT TRIGGER` 故障时 Fail-Closed 阻断任何受保护数据返回。
 
-## 八、R2 整改强化摘要
-- **`R2-P0-01`（可信身份与封存统一边界）**：从生产 `DatasetService` 移除公开方法 `freeze_sealed_holdout_fixture_only()`；`PlatformDataService` 构造期绑定 `dataset_service`；`query_bound_universe_as_of()` 统一执行封存授权与独立审计；`load_verified_manifest()` 核验 `dataset_versions.data_zone == manifest.data_zone`；`ReadOnlyResearchDataView` 剥离物理文件路径 `source_file_path`。
-- **`R2-P0-02`（完整来源一致性水位）**：`_capture_source_watermarks()` 同时捕获原生已提交文件水位与派生业务修订/血缘水位（`(rev_count, max_ver, lineage_count, latest_lineage_id)`）。
-- **`R2-P0-03`（质量适用性严格核验）**：`VERIFIED_PIT` 严禁接受缺失 `query_mode`/`trusted_data_zone`/`effective_cutoff` 的手工报告；`unverified_series_keys` 区分 `origin_type`（原生报告不覆盖派生质量资格）；`query_dataset_as_of()` 强制传入 `verify_quality_store=self.quality_store`。
-- **`R2-P0-04`（资产池知识截止与条目完整性）**：`AssetUniverseRegistry.verify_version_integrity()` 全量重算 `asset_universe_entries` SHA-256；`query_bound_universe_as_of()` 强制知识截止 `<= min(decision_time, manifest.research_as_of, manifest.data_cutoff)`。
-- **`R2-P1-01`（PIT 排序与观察文件归属）**：统一为 `data_version_num DESC, received_time ASC`（更早首次观察优先）；DuckDB `filename=true` 建立 `(revision_id, received_time) -> file_path` 映射。
+## 八、R3 最终有界收口强化摘要
+- **`P0-A`**：`PlatformDataService.create_dataset_research_view()` 禁止调用方注入外部可写 `dataset_service`；`initialize_from_runtime()` 支持绑定受信任服务。
+- **`P0-B`**：冻结阶段核验每条匹配原生记录 `max(available_time, received_time) <= quality_report.effective_cutoff`（`DSV-R2-12` 拒绝旧报告覆盖新修订）；存在质量绑定但 `quality_store=None` 时 `query_dataset_as_of()` 拒绝静默跳过校验（`DSV-R2-14`）。
+- **`P0-C`**：`query_bound_universe_as_of()` 当 `decision_time=None` 时缺省为 `as_of_time`（再取 `min(decision, manifest.research_as_of, manifest.data_cutoff)`），冻结阶段同样执行 `verify_version_integrity()`。
+- **`P1-B`**：`(rev_id, rx_key)` 未命中时仅在对应唯一文件时允许回退，多文件歧义抛 `DataContractError`。
 
 ## 九、DSV 验收状态诚实映射
 | 范围 | 状态 | 说明 |
@@ -55,7 +53,7 @@
 | `DSV-01`~`DSV-25`, `DSV-28`~`DSV-32` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_dataset_versioning.py` |
 | `DSV-26`, `DSV-27` | `PARTIAL` / `NOT_IMPLEMENTED` | 延迟模型元数据隔离已验证，`EXPLORATORY_ESTIMATED` 严格回放未实现并保守拒绝 |
 | `DSV-R1-01`~`03`, `DSV-R1-09`~`25` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_r1_regressions.py` + `tests/test_phase2_7_r1_acceptance.py` |
-| `DSV-R2-02`, `03`, `05`, `07`, `11`, `13`, `14`, `15`, `17`, `18` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_r2_regressions.py` + `tests/test_phase2_7_r2_acceptance.py` |
+| `DSV-R2-02`, `03`, `05`, `07`, `10`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18` | `INTEGRATION_VERIFIED` / `PASS` | `r2_regressions` + `r2_acceptance` + `r3_regressions` + `r3_acceptance` |
 | 实网长期运行 / 历史全量归档 / 百万根压测 | `NOT_RUN` | 保持 `LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED` |
 
 ## 十、未实现项与剩余限制

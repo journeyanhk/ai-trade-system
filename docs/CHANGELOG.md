@@ -1,5 +1,11 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r3] - 2026-12-27 (PHASE 2.7 最终有界收口整改)
+- **`P0-A`**：`PlatformDataService.initialize_from_runtime()` 支持绑定受信任 `dataset_service`；`create_dataset_research_view()` 移除外部传入 `dataset_service` 参数，未绑定时抛 `DataServiceUnavailableError`。
+- **`P0-B`**：冻结阶段校验全部匹配原生记录可见时间 `<= quality_report.effective_cutoff`；存在质量绑定但 `quality_store=None` 时拒绝跳过验证。
+- **`P0-C`**：`query_bound_universe_as_of()` 缺省 `decision_time=None` 回落至 `as_of_time`（再取冻结上限 `min`），并在冻结阶段执行 `verify_version_integrity()`。
+- **`P1-A/B/C`**：多文件歧义拒绝静默回退；补齐真实子进程 `freeze_dataset()` `os._exit(9)`、原生 `4h` vs 派生 `4h`、资产池 A/B 上限裁剪与双派生水位重试；纠正文档中旧 Fixture 描述；单次全量 **`333 passed, 0 failed, 0 skipped`（`33.93s`，`TOTAL 7905 769 90%`）**。
+
 ## [0.2.7-r2] - 2026-12-27 (PHASE 2.7 第二次独立审查定向整改)
 - **`R2-P0-01`**：移除生产 `DatasetService.freeze_sealed_holdout_fixture_only()`；`PlatformDataService` 构造期绑定 `dataset_service`；`query_bound_universe_as_of()` 统一封存授权与审计；`load_verified_manifest()` 校验 `data_zone` 一致性；只读视图剥离物理文件路径。
 - **`R2-P0-02`**：`_capture_source_watermarks()` 同时覆盖原生已提交文件水位与派生业务修订/血缘水位。
