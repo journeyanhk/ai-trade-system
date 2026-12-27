@@ -1,4 +1,4 @@
-"""PHASE 2.7 正式数据集冻结/查询服务与面向 PHASE 3 的受控只读研究视图。"""
+"""PHASE 2.7 正式数据集冻结/查询服务与面向 PHASE 3 的受控只读研究视图（R1 整改版）。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import duckdb
+
 from core.security import ActorRole, DataZone, SecurityViolationError
+from data.aggregation.store import make_derived_series_key
 from data.contracts import DataConflictError, DataContractError, parse_data_version_num
 from data.datasets.audit import HoldoutAccessAuditor
 from data.datasets.models import (
@@ -35,6 +38,8 @@ from data.storage.duckdb_store import DuckDBParquetStore, PITQueryMode
 
 _FREEZE_ALLOWED_ROLES = frozenset({ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN})
 _HOLDOUT_RAW_ALLOWED_ROLES = frozenset({ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN, ActorRole.VALIDATION_RUNNER})
+_DISALLOWED_DIAGNOSTIC_QUERY_MODES = frozenset({"OFFLINE_REALTIME_DIAGNOSTIC"})
+_DISALLOWED_DIAGNOSTIC_ZONES = frozenset({"UNVERIFIED_DIAGNOSTIC"})
 
 
 def _serialize_payload(row: Mapping[str, Any]) -> str:
@@ -54,6 +59,21 @@ def _deserialize_payload(raw_json: str) -> dict[str, Any]:
         return obj
 
     return _dec(json.loads(raw_json))
+
+
+def _map_revision_to_parquet_files(committed_files: Sequence[str]) -> dict[str, str]:
+    """P27-P1-01: 通过 DuckDB filename=true 精确建立 revision_id -> 实际来源 Parquet 文件映射。"""
+    if not committed_files:
+        return {}
+    con = duckdb.connect()
+    try:
+        rel = con.execute(
+            "SELECT DISTINCT revision_id, filename FROM read_parquet(?, filename=true)",
+            [list(committed_files)],
+        )
+        return {str(r[0]): str(r[1]) for r in rel.fetchall()}
+    finally:
+        con.close()
 
 
 class DatasetService:
@@ -83,8 +103,12 @@ class DatasetService:
         report_id: str,
         window_start: datetime,
         window_end: datetime,
+        eff_cutoff: datetime,
+        query_mode: PITQueryMode,
+        data_zone: DataZone,
         specs: Sequence[DatasetSeriesSpec],
     ) -> QualityReportBinding:
+        """P27-P0-04: 严格核验质量报告市场身份、窗口、查询模式、可信区域及知识截止。"""
         if self.quality_store is None:
             raise DataContractError("PHASE 2.7: 未配置 quality_store，无法校验质量报告绑定")
         rep = self.quality_store.get_report(report_id)
@@ -109,6 +133,25 @@ class DatasetService:
                 f"DSV-16: 质量报告 {report_id!r} 时间窗口 [{rep.window_start.isoformat()}, {rep.window_end.isoformat()}) "
                 f"未完整覆盖数据集窗口 [{window_start.isoformat()}, {window_end.isoformat()})"
             )
+        # P27-P0-04 / DSV-R1-15: 禁止离线手工诊断报告或错误来源/区域冒充正式证明
+        if rep.query_mode in _DISALLOWED_DIAGNOSTIC_QUERY_MODES or (
+            rep.query_mode is not None and rep.query_mode != query_mode.value
+        ):
+            raise DataContractError(
+                f"DSV-R1-15: 质量报告 {report_id!r} query_mode={rep.query_mode!r} 与冻结模式 {query_mode.value!r} 不一致"
+            )
+        if rep.trusted_data_zone in _DISALLOWED_DIAGNOSTIC_ZONES or (
+            rep.trusted_data_zone is not None and rep.trusted_data_zone != data_zone.value
+        ):
+            raise DataContractError(
+                f"DSV-R1-15: 质量报告 {report_id!r} trusted_data_zone={rep.trusted_data_zone!r} 与冻结区域 {data_zone.value!r} 不一致"
+            )
+        # P27-P0-04 / DSV-R1-14: 评估知识截止不得晚于冻结截止
+        if rep.effective_cutoff is not None and rep.effective_cutoff > eff_cutoff:
+            raise DataContractError(
+                f"DSV-R1-14: 质量报告 {report_id!r} 知识截止 {rep.effective_cutoff.isoformat()} "
+                f"晚于冻结截止 {eff_cutoff.isoformat()}，拒绝绑定未来评估输入"
+            )
         return QualityReportBinding(
             report_id=rep.report_id,
             report_content_digest=rep.report_content_digest,
@@ -128,7 +171,62 @@ class DatasetService:
             missing_slots=rep.missing_slots,
             critical_count=rep.critical_count,
             warning_count=rep.warning_count,
+            query_mode=rep.query_mode,
+            trusted_data_zone=rep.trusted_data_zone,
+            effective_cutoff=rep.effective_cutoff,
         )
+
+    def _validate_and_resolve_derived_key(
+        self,
+        *,
+        spec: DatasetSeriesSpec,
+        query_mode: PITQueryMode,
+        data_zone: DataZone,
+        supplied_key: str | None,
+    ) -> str:
+        """P27-P0-01 / DSV-R1-03/04: 严禁信任外部传入的 derived_series_keys，必须重算校验完整身份。"""
+        if not spec.source_timeframe or not spec.aggregation_algorithm_version:
+            raise DataContractError(
+                f"DSV-R1-04: 派生序列 ({spec.exchange},{spec.market_type},{spec.symbol},{spec.timeframe}) "
+                "必须显式提供 source_timeframe 与 aggregation_algorithm_version"
+            )
+        if query_mode == PITQueryMode.OBSERVED_AS_OF:
+            basis = "OBSERVED_LIVE"
+        elif query_mode == PITQueryMode.MARKET_AS_OF:
+            basis = "EXCHANGE_HISTORY_RECONSTRUCTED"
+        else:
+            raise DataContractError(f"DSV-R1-04: 派生序列不支持的 query_mode: {query_mode.value!r}")
+
+        expected_key = make_derived_series_key(
+            exchange=spec.exchange.strip().lower(),
+            market_type=spec.market_type.strip().lower(),
+            symbol=spec.symbol.strip().upper(),
+            data_type=spec.data_type.strip().lower(),
+            source_timeframe=spec.source_timeframe.strip(),
+            target_timeframe=spec.timeframe.strip(),
+            availability_basis=basis,
+            trusted_data_zone=data_zone.value,
+            algorithm_version=spec.aggregation_algorithm_version.strip(),
+        )
+        if supplied_key is not None and supplied_key != expected_key:
+            raise DataContractError(
+                f"DSV-R1-03: 外部传入派生 series_key={supplied_key!r} 与声明序列预期键 {expected_key!r} 不一致，拒绝冒充"
+            )
+        return expected_key
+
+    def _capture_native_watermarks(self, specs: Sequence[DatasetSeriesSpec]) -> dict[str, tuple[str, ...]]:
+        watermarks: dict[str, tuple[str, ...]] = {}
+        for spec in specs:
+            if spec.origin_type == DatasetOriginType.EXCHANGE_NATIVE:
+                pkey = self.market_store.resource_key(
+                    spec.exchange.strip().lower(),
+                    spec.market_type.strip().lower(),
+                    spec.symbol.strip().upper(),
+                    spec.data_type.strip().lower(),
+                    spec.timeframe.strip(),
+                )
+                watermarks[pkey] = tuple(sorted(self.market_store.index_store.list_committed_files(pkey)))
+        return watermarks
 
     def freeze_dataset(
         self,
@@ -155,9 +253,109 @@ class DatasetService:
         latency_model: ExploratoryLatencyModel | None = None,
         parent_dataset_version_id: str | None = None,
         created_at: datetime | None = None,
-        allow_sealed_holdout_fixture: bool = False,
     ) -> DatasetVersionRecord:
-        """模块 B/D/E/J: 在单机锁与一致读取边界下原子冻结数据集版本（严禁半完成状态暴露）。"""
+        """正式生产冻结入口（无封存测试开关；Sealed Holdout 默认永久关闭）。"""
+        if data_zone == DataZone.SEALED_HOLDOUT:
+            raise SecurityViolationError("DSV-R1-09: 正式生产 freeze_dataset() 禁止冻结 Sealed Holdout 数据集")
+        return self._freeze_internal(
+            dataset_version_id=dataset_version_id,
+            dataset_name=dataset_name,
+            dataset_purpose=dataset_purpose,
+            data_qualification=data_qualification,
+            data_zone=data_zone,
+            query_mode=query_mode,
+            research_as_of=research_as_of,
+            data_cutoff=data_cutoff,
+            window_start=window_start,
+            window_end=window_end,
+            series_specs=series_specs,
+            actor_role=actor_role,
+            actor_identity=actor_identity,
+            source_identity=source_identity,
+            algorithm_version=algorithm_version,
+            assumption_version=assumption_version,
+            asset_universe_version_id=asset_universe_version_id,
+            quality_report_ids=quality_report_ids,
+            derived_series_keys=derived_series_keys,
+            latency_model=latency_model,
+            parent_dataset_version_id=parent_dataset_version_id,
+            created_at=created_at,
+        )
+
+    def freeze_sealed_holdout_fixture_only(
+        self,
+        *,
+        dataset_version_id: str,
+        dataset_name: str,
+        dataset_purpose: str,
+        data_qualification: DataQualification,
+        query_mode: PITQueryMode,
+        research_as_of: datetime,
+        data_cutoff: datetime,
+        window_start: datetime,
+        window_end: datetime,
+        series_specs: Sequence[DatasetSeriesSpec],
+        actor_role: ActorRole,
+        actor_identity: str,
+        source_identity: str = "offline_holdout_fixture",
+        algorithm_version: str = "dataset_v2.7",
+        assumption_version: str = "default_v1",
+        asset_universe_version_id: str | None = None,
+        quality_report_ids: Sequence[str] = (),
+        created_at: datetime | None = None,
+    ) -> DatasetVersionRecord:
+        """隔离测试 Fixture 专用封存构建入口（禁止暴露于 PlatformDataService 或 ReadOnlyResearchDataView）。"""
+        return self._freeze_internal(
+            dataset_version_id=dataset_version_id,
+            dataset_name=dataset_name,
+            dataset_purpose=dataset_purpose,
+            data_qualification=data_qualification,
+            data_zone=DataZone.SEALED_HOLDOUT,
+            query_mode=query_mode,
+            research_as_of=research_as_of,
+            data_cutoff=data_cutoff,
+            window_start=window_start,
+            window_end=window_end,
+            series_specs=series_specs,
+            actor_role=actor_role,
+            actor_identity=actor_identity,
+            source_identity=source_identity,
+            algorithm_version=algorithm_version,
+            assumption_version=assumption_version,
+            asset_universe_version_id=asset_universe_version_id,
+            quality_report_ids=quality_report_ids,
+            derived_series_keys=None,
+            latency_model=None,
+            parent_dataset_version_id=None,
+            created_at=created_at,
+        )
+
+    def _freeze_internal(
+        self,
+        *,
+        dataset_version_id: str,
+        dataset_name: str,
+        dataset_purpose: str,
+        data_qualification: DataQualification,
+        data_zone: DataZone,
+        query_mode: PITQueryMode,
+        research_as_of: datetime,
+        data_cutoff: datetime,
+        window_start: datetime,
+        window_end: datetime,
+        series_specs: Sequence[DatasetSeriesSpec],
+        actor_role: ActorRole,
+        actor_identity: str,
+        source_identity: str,
+        algorithm_version: str,
+        assumption_version: str,
+        asset_universe_version_id: str | None,
+        quality_report_ids: Sequence[str],
+        derived_series_keys: Mapping[tuple[str, str, str, str], str] | None,
+        latency_model: ExploratoryLatencyModel | None,
+        parent_dataset_version_id: str | None,
+        created_at: datetime | None,
+    ) -> DatasetVersionRecord:
         if actor_role not in _FREEZE_ALLOWED_ROLES:
             raise SecurityViolationError(
                 f"DSV-31: 角色 {actor_role.value} 无权创建或冻结正式数据集版本"
@@ -169,9 +367,6 @@ class DatasetService:
         eff_cutoff = min(ra, dc)
         now_utc = require_utc(created_at, "created_at") if created_at is not None else datetime.now(timezone.utc)
 
-        if data_zone == DataZone.SEALED_HOLDOUT and not allow_sealed_holdout_fixture:
-            raise SecurityViolationError("PHASE 2.7: 正式生产封存区数据集冻结默认关闭")
-
         # 模块 I: 探索性估算延迟严格隔离，不得升级为 VERIFIED_PIT
         if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
             if latency_model is None:
@@ -180,11 +375,17 @@ class DatasetService:
                 raise DataContractError("DSV-26: 探索性估算数据集禁止标记为 VERIFIED_PIT")
         if latency_model is not None and data_qualification == DataQualification.VERIFIED_PIT:
             raise DataContractError("DSV-26: 携带延迟假设模型的数据集禁止标记为 VERIFIED_PIT")
-
         if not series_specs:
             raise DataContractError("PHASE 2.7: series_specs 不得为空")
 
-        # 检查是否已存在同版本 ID
+        # P27-P1-02 / DSV-R1-20: 验证 asset_universe_version_id 真实存在并绑定规范化摘要
+        uni_digest: str | None = None
+        uni_rule_ver: str | None = None
+        if asset_universe_version_id is not None:
+            if self.universe_registry is None:
+                raise DataContractError("DSV-R1-20: 未配置 universe_registry，无法校验资产池绑定")
+            uni_digest, uni_rule_ver = self.universe_registry.get_version_meta(asset_universe_version_id)
+
         existing_list = [v for v in self.version_store.list_versions() if v.dataset_version_id == dataset_version_id]
         already_frozen = bool(existing_list and existing_list[0].status == DatasetLifecycleStatus.FROZEN)
 
@@ -215,156 +416,208 @@ class DatasetService:
                 file_ref_map: dict[str, ManifestFileRef] = {}
                 derived_key_map = derived_series_keys or {}
 
-                # 在市场 store 内部锁边界下读取一致的原生与派生视图，防止冻结期间并发半批写入污染
-                for spec in series_specs:
-                    ex = spec.exchange.strip().lower()
-                    mt = spec.market_type.strip().lower()
-                    sym = spec.symbol.strip().upper()
-                    dt_name = spec.data_type.strip().lower()
-                    tf = spec.timeframe.strip()
+                # P27-P0-02: 来源水位校验与有限重试，防止跨来源并发半批写入
+                max_attempts = 3
+                for attempt in range(max_attempts):
+                    manifest_records.clear()
+                    file_ref_map.clear()
+                    wm_before = self._capture_native_watermarks(series_specs)
 
-                    if spec.origin_type == DatasetOriginType.EXCHANGE_NATIVE:
-                        if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
-                            raise DataContractError(
-                                "DSV-27: 原生严格 PIT 冻结入口尚未实现 EXPLORATORY_ESTIMATED 估算回放，拒绝降级绕过"
-                            )
-                        rows = self.market_store.query_quality_evidence_as_of(
-                            exchange=ex,
-                            market_type=mt,
-                            symbol=sym,
-                            data_type=dt_name,
-                            timeframe=tf,
-                            decision_time=eff_cutoff,
-                            research_as_of=ra,
-                            data_cutoff=dc,
-                            start_time=ws,
-                            end_time=we,
-                            actor_role=actor_role,
-                            query_mode=query_mode,
-                        )
-                        pkey = self.market_store.resource_key(ex, mt, sym, dt_name, tf)
-                        committed_files = self.market_store.index_store.list_committed_files(pkey)
-                        for fp in committed_files:
-                            p = Path(fp)
-                            if not p.is_file():
-                                raise DataContractError(f"DSV-11: 冻结引用的已提交文件缺失: {fp}")
-                            if fp not in file_ref_map:
-                                file_ref_map[fp] = ManifestFileRef(
-                                    file_path=fp,
-                                    file_sha256=file_sha256_hex(fp),
+                    for spec in series_specs:
+                        ex = spec.exchange.strip().lower()
+                        mt = spec.market_type.strip().lower()
+                        sym = spec.symbol.strip().upper()
+                        dt_name = spec.data_type.strip().lower()
+                        tf = spec.timeframe.strip()
+
+                        if spec.origin_type == DatasetOriginType.EXCHANGE_NATIVE:
+                            if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
+                                raise DataContractError(
+                                    "DSV-27: 原生严格 PIT 冻结入口尚未实现 EXPLORATORY_ESTIMATED 估算回放，拒绝降级绕过"
                                 )
-                        for r in rows:
-                            subtype = str(r.get("rate_kind") or "").strip().upper() if dt_name == "funding_rate" else ""
-                            vnum = parse_data_version_num(str(r.get("data_version") or "v1"))
-                            av_t = r.get("available_time")
-                            rx_t = r.get("received_time")
-                            sp_t = r.get("source_publish_time")
-                            manifest_records.append(
-                                ManifestRecordEntry(
-                                    exchange=ex,
-                                    market_type=mt,
-                                    symbol=sym,
-                                    data_type=dt_name,
-                                    timeframe=tf,
-                                    event_time=r["event_time"],
-                                    subtype=subtype,
-                                    availability_basis=str(r["availability_basis"]),
-                                    data_version_num=vnum,
-                                    revision_id=str(r["revision_id"]),
-                                    content_hash=str(r["content_hash"]),
-                                    available_time=av_t,
-                                    received_time=rx_t,
-                                    source_publish_time=sp_t,
-                                    is_final=bool(r["is_final"]),
-                                    origin_type=DatasetOriginType.EXCHANGE_NATIVE,
-                                    source_identity=str(r.get("source") or source_identity),
-                                    file_path=committed_files[0] if committed_files else None,
-                                    payload_json=_serialize_payload(r),
-                                )
+                            rows = self.market_store.query_quality_evidence_as_of(
+                                exchange=ex,
+                                market_type=mt,
+                                symbol=sym,
+                                data_type=dt_name,
+                                timeframe=tf,
+                                decision_time=eff_cutoff,
+                                research_as_of=ra,
+                                data_cutoff=dc,
+                                start_time=ws,
+                                end_time=we,
+                                actor_role=actor_role,
+                                query_mode=query_mode,
                             )
-                    else:
-                        if self.derived_store is None:
-                            raise DataContractError("PHASE 2.7: 未配置 derived_store，无法冻结派生行情")
-                        skey = derived_key_map.get((ex, mt, sym, tf))
-                        if not skey:
-                            raise DataContractError(
-                                f"PHASE 2.7: 缺少派生序列 ({ex},{mt},{sym},{tf}) 的 series_key 绑定"
-                            )
-                        rev_tuples = self.derived_store.query_revision_audit(series_key=skey)
-                        lin_events = self.derived_store.query_lineage_audit(series_key=skey)
-                        lin_by_key: dict[tuple[datetime, int], list[dict[str, Any]]] = {}
-                        for le in lin_events:
-                            if le["lineage_available_time"] <= eff_cutoff:
-                                lin_by_key.setdefault((le["target_open"], le["data_version_num"]), []).append(le)
-                        for rec_dict, lin_dict, bhash in rev_tuples:
-                            t_open = rec_dict["event_time"]
-                            if not (ws <= t_open < we):
-                                continue
-                            av_t = rec_dict["available_time"]
-                            rx_t = rec_dict.get("received_time")
-                            if av_t > eff_cutoff:
-                                continue
-                            if query_mode == PITQueryMode.OBSERVED_AS_OF and (rx_t is None or rx_t > eff_cutoff):
-                                continue
-                            vnum = parse_data_version_num(str(rec_dict.get("data_version") or "v1"))
-                            visible_lins = lin_by_key.get((t_open, vnum), [])
-                            chosen_lin = visible_lins[-1] if visible_lins else (lin_dict or {})
-                            comp_revs = tuple(
-                                {
-                                    "source_revision_ids": list(chosen_lin.get("source_revision_ids", ())),
-                                    "source_content_hashes": list(chosen_lin.get("source_content_hashes", ())),
-                                    "source_digest": chosen_lin.get("source_digest"),
-                                }
-                            )
-                            manifest_records.append(
-                                ManifestRecordEntry(
-                                    exchange=ex,
-                                    market_type=mt,
-                                    symbol=sym,
-                                    data_type=dt_name,
-                                    timeframe=tf,
-                                    event_time=t_open,
-                                    subtype="",
-                                    availability_basis=str(rec_dict["availability_basis"]),
-                                    data_version_num=vnum,
-                                    revision_id=str(rec_dict.get("revision_id") or bhash),
-                                    content_hash=str(rec_dict.get("content_hash") or bhash),
-                                    available_time=av_t,
-                                    received_time=rx_t,
-                                    source_publish_time=rec_dict.get("source_publish_time"),
-                                    is_final=bool(rec_dict.get("is_final", True)),
-                                    origin_type=DatasetOriginType.DERIVED_AGGREGATION,
-                                    source_identity=source_identity,
-                                    source_timeframe=spec.source_timeframe,
-                                    aggregation_algorithm_version=str(
-                                        chosen_lin.get("aggregation_algorithm_version")
-                                        or spec.aggregation_algorithm_version
-                                        or algorithm_version
-                                    ),
-                                    lineage_event_id=str(chosen_lin.get("lineage_version_id") or ""),
-                                    component_revisions=tuple(
-                                        [
-                                            {
-                                                "source_revision_ids": list(chosen_lin.get("source_revision_ids", ())),
-                                                "source_content_hashes": list(chosen_lin.get("source_content_hashes", ())),
-                                                "source_digest": chosen_lin.get("source_digest"),
-                                            }
-                                        ]
+                            pkey = self.market_store.resource_key(ex, mt, sym, dt_name, tf)
+                            committed_files = self.market_store.index_store.list_committed_files(pkey)
+                            for fp in committed_files:
+                                if not Path(fp).is_file():
+                                    raise DataContractError(f"DSV-11: 冻结引用的已提交文件缺失: {fp}")
+                            rev_to_file = _map_revision_to_parquet_files(committed_files)
+                            referenced_files: set[str] = set()
+
+                            for r in rows:
+                                rev_id = str(r["revision_id"])
+                                exact_fp = rev_to_file.get(rev_id)
+                                if exact_fp is not None:
+                                    referenced_files.add(exact_fp)
+                                subtype = str(r.get("rate_kind") or "").strip().upper() if dt_name == "funding_rate" else ""
+                                vnum = parse_data_version_num(str(r.get("data_version") or "v1"))
+                                manifest_records.append(
+                                    ManifestRecordEntry(
+                                        exchange=ex,
+                                        market_type=mt,
+                                        symbol=sym,
+                                        data_type=dt_name,
+                                        timeframe=tf,
+                                        event_time=r["event_time"],
+                                        subtype=subtype,
+                                        availability_basis=str(r["availability_basis"]),
+                                        data_version_num=vnum,
+                                        revision_id=rev_id,
+                                        content_hash=str(r["content_hash"]),
+                                        available_time=r["available_time"],
+                                        received_time=r.get("received_time"),
+                                        source_publish_time=r.get("source_publish_time"),
+                                        is_final=bool(r["is_final"]),
+                                        origin_type=DatasetOriginType.EXCHANGE_NATIVE,
+                                        source_identity=str(r.get("source") or source_identity),
+                                        file_path=exact_fp,
+                                        payload_json=_serialize_payload(r),
                                     )
-                                    if chosen_lin
-                                    else (),
-                                    payload_json=_serialize_payload(rec_dict),
                                 )
+                            # P27-P1-01: 仅绑定实际被冻结记录引用的 Parquet 文件，不混入窗口外无关文件
+                            for fp in sorted(referenced_files):
+                                if fp not in file_ref_map:
+                                    file_ref_map[fp] = ManifestFileRef(
+                                        file_path=fp,
+                                        file_sha256=file_sha256_hex(fp),
+                                    )
+                        else:
+                            if query_mode == PITQueryMode.EXPLORATORY_ESTIMATED:
+                                raise DataContractError(
+                                    "DSV-27: 派生严格 PIT 冻结入口尚未实现 EXPLORATORY_ESTIMATED 估算回放，拒绝降级绕过"
+                                )
+                            if self.derived_store is None:
+                                raise DataContractError("PHASE 2.7: 未配置 derived_store，无法冻结派生行情")
+                            supplied_skey = derived_key_map.get((ex, mt, sym, tf))
+                            skey = self._validate_and_resolve_derived_key(
+                                spec=spec,
+                                query_mode=query_mode,
+                                data_zone=data_zone,
+                                supplied_key=supplied_skey,
                             )
+                            rev_tuples = self.derived_store.query_revision_audit(series_key=skey)
+                            lin_events = self.derived_store.query_lineage_audit(series_key=skey)
+                            lin_by_key: dict[tuple[datetime, int], list[dict[str, Any]]] = {}
+                            for le in lin_events:
+                                if le["lineage_available_time"] <= eff_cutoff:
+                                    lin_by_key.setdefault((le["target_open"], le["data_version_num"]), []).append(le)
+                            for rec_dict, lin_dict, bhash in rev_tuples:
+                                t_open = rec_dict["event_time"]
+                                if not (ws <= t_open < we):
+                                    continue
+                                av_t = rec_dict["available_time"]
+                                rx_t = rec_dict.get("received_time")
+                                if av_t > eff_cutoff:
+                                    continue
+                                if query_mode == PITQueryMode.OBSERVED_AS_OF and (rx_t is None or rx_t > eff_cutoff):
+                                    continue
+                                vnum = parse_data_version_num(str(rec_dict.get("data_version") or "v1"))
+                                visible_lins = sorted(
+                                    lin_by_key.get((t_open, vnum), []),
+                                    key=lambda item: (item["lineage_available_time"], item["lineage_recorded_at"]),
+                                )
+                                lin_history = tuple(
+                                    {
+                                        "lineage_version_id": str(le.get("lineage_version_id") or ""),
+                                        "lineage_available_time": le["lineage_available_time"],
+                                        "source_revision_ids": list(le.get("source_revision_ids", ())),
+                                        "source_content_hashes": list(le.get("source_content_hashes", ())),
+                                        "source_digest": le.get("source_digest"),
+                                        "aggregation_algorithm_version": str(
+                                            le.get("aggregation_algorithm_version")
+                                            or spec.aggregation_algorithm_version
+                                            or algorithm_version
+                                        ),
+                                    }
+                                    for le in visible_lins
+                                )
+                                chosen_lin = visible_lins[-1] if visible_lins else (lin_dict or {})
+                                chosen_lin_avail = visible_lins[-1]["lineage_available_time"] if visible_lins else None
+                                manifest_records.append(
+                                    ManifestRecordEntry(
+                                        exchange=ex,
+                                        market_type=mt,
+                                        symbol=sym,
+                                        data_type=dt_name,
+                                        timeframe=tf,
+                                        event_time=t_open,
+                                        subtype="",
+                                        availability_basis=str(rec_dict["availability_basis"]),
+                                        data_version_num=vnum,
+                                        revision_id=str(rec_dict.get("revision_id") or bhash),
+                                        content_hash=str(rec_dict.get("content_hash") or bhash),
+                                        available_time=av_t,
+                                        received_time=rx_t,
+                                        source_publish_time=rec_dict.get("source_publish_time"),
+                                        is_final=bool(rec_dict.get("is_final", True)),
+                                        origin_type=DatasetOriginType.DERIVED_AGGREGATION,
+                                        source_identity=source_identity,
+                                        source_timeframe=spec.source_timeframe,
+                                        aggregation_algorithm_version=str(
+                                            chosen_lin.get("aggregation_algorithm_version")
+                                            or spec.aggregation_algorithm_version
+                                            or algorithm_version
+                                        ),
+                                        lineage_event_id=str(chosen_lin.get("lineage_version_id") or ""),
+                                        lineage_available_time=chosen_lin_avail,
+                                        component_revisions=tuple(
+                                            [
+                                                {
+                                                    "source_revision_ids": list(chosen_lin.get("source_revision_ids", ())),
+                                                    "source_content_hashes": list(chosen_lin.get("source_content_hashes", ())),
+                                                    "source_digest": chosen_lin.get("source_digest"),
+                                                }
+                                            ]
+                                        )
+                                        if chosen_lin
+                                        else (),
+                                        lineage_history=lin_history,
+                                        payload_json=_serialize_payload(rec_dict),
+                                    )
+                                )
+
+                    wm_after = self._capture_native_watermarks(series_specs)
+                    if wm_after == wm_before:
+                        break
+                    if attempt == max_attempts - 1:
+                        raise DataConflictError("DSV-R1-05: 冻结期间源数据持续并发变更，未能获取一致快照")
 
                 q_bindings = tuple(
                     self._validate_quality_binding(
                         report_id=rid,
                         window_start=ws,
                         window_end=we,
+                        eff_cutoff=eff_cutoff,
+                        query_mode=query_mode,
+                        data_zone=data_zone,
                         specs=series_specs,
                     )
                     for rid in quality_report_ids
+                )
+                covered_keys = {
+                    (q.exchange.strip().lower(), q.market_type.strip().lower(), q.symbol.strip().upper(), q.data_type.strip().lower(), q.timeframe.strip())
+                    for q in q_bindings
+                }
+                unverified_keys = tuple(
+                    sorted(
+                        f"{s.exchange.strip().lower()}|{s.market_type.strip().lower()}|{s.symbol.strip().upper()}|{s.data_type.strip().lower()}|{s.timeframe.strip()}"
+                        for s in series_specs
+                        if (s.exchange.strip().lower(), s.market_type.strip().lower(), s.symbol.strip().upper(), s.data_type.strip().lower(), s.timeframe.strip())
+                        not in covered_keys
+                    )
                 )
 
                 manifest = DatasetManifest(
@@ -387,6 +640,9 @@ class DatasetService:
                     file_refs=tuple(file_ref_map.values()),
                     quality_bindings=q_bindings,
                     latency_model=latency_model,
+                    asset_universe_digest=uni_digest,
+                    asset_universe_rule_version=uni_rule_ver,
+                    unverified_series_keys=unverified_keys,
                 )
                 return self.version_store.commit_frozen_manifest(
                     dataset_version_id=dataset_version_id,
@@ -410,7 +666,7 @@ class DatasetService:
         actor_role: ActorRole,
         actor_identity: str,
         purpose: str,
-        request_time: datetime,
+        simulated_decision_time: datetime | None,
         approval_id: str | None = None,
         correlation_id: str | None = None,
     ) -> None:
@@ -421,11 +677,12 @@ class DatasetService:
         reason = "受控角色授权访问封存数据集" if allowed else f"角色 {actor_role.value} 禁止读取 Sealed Holdout 原始数据"
         if self.holdout_auditor is None:
             raise SecurityViolationError("DSV-25: 缺少独立封存访问审计器，强制拒绝访问 Sealed Holdout")
-        # 无论允许或拒绝，都先执行独立短事务持久化审计；失败时 Fail-Closed 不暴露任何数据
+        # P27-P0-03 / DSV-R1-11: request_time 始终为真实系统 UTC 时间，另行记录 simulated_decision_time
         self.holdout_auditor.record_access(
             actor_identity=actor_identity,
             actor_role=actor_role,
-            request_time=request_time,
+            request_time=datetime.now(timezone.utc),
+            simulated_decision_time=simulated_decision_time,
             resource_identity=rec.dataset_version_id,
             purpose=purpose,
             decision=decision,
@@ -454,7 +711,7 @@ class DatasetService:
         correlation_id: str | None = None,
         verify_files: bool = True,
     ) -> list[dict[str, Any]]:
-        """模块 C: 严格按冻结版本 Manifest 与历史决策时间查询（禁止回退 latest）。"""
+        """模块 C: 严格按冻结版本 Manifest 与历史决策时间查询（禁止回退 latest，派生血缘按 eff 裁剪）。"""
         dt = require_utc(decision_time, "decision_time")
         rec = self.version_store.get_version(dataset_version_id)
         self._authorize_and_audit(
@@ -462,7 +719,7 @@ class DatasetService:
             actor_role=actor_role,
             actor_identity=actor_identity,
             purpose=purpose,
-            request_time=dt,
+            simulated_decision_time=dt,
             approval_id=approval_id,
             correlation_id=correlation_id,
         )
@@ -536,16 +793,64 @@ class DatasetService:
             row["origin_type"] = entry.origin_type.value
             row["revision_id"] = entry.revision_id
             row["content_hash"] = entry.content_hash
+            if entry.file_path is not None:
+                row["source_file_path"] = entry.file_path
             if entry.origin_type == DatasetOriginType.DERIVED_AGGREGATION:
-                row["lineage_event_id"] = entry.lineage_event_id
-                row["aggregation_algorithm_version"] = entry.aggregation_algorithm_version
-                row["component_revisions"] = copy.deepcopy(list(entry.component_revisions))
+                # P27-P0-01: 严格按当前历史有效截止 eff 选择当时可见的最新血缘，严禁回退未来血缘
+                if entry.lineage_history:
+                    visible_lins = [
+                        le for le in entry.lineage_history if le["lineage_available_time"] <= eff
+                    ]
+                    if not visible_lins:
+                        raise DataContractError(
+                            f"DSV-R1-02: 派生记录 {entry.event_time.isoformat()}/v{entry.data_version_num} "
+                            f"在 cutoff={eff.isoformat()} 下无可见血缘，拒绝回退未来血缘"
+                        )
+                    sel_lin = sorted(visible_lins, key=lambda x: x["lineage_available_time"])[-1]
+                    row["lineage_event_id"] = sel_lin["lineage_version_id"]
+                    row["lineage_available_time"] = sel_lin["lineage_available_time"]
+                    row["aggregation_algorithm_version"] = sel_lin["aggregation_algorithm_version"]
+                    row["component_revisions"] = [
+                        {
+                            "source_revision_ids": list(sel_lin.get("source_revision_ids", ())),
+                            "source_content_hashes": list(sel_lin.get("source_content_hashes", ())),
+                            "source_digest": sel_lin.get("source_digest"),
+                        }
+                    ]
+                else:
+                    raise DataContractError(
+                        f"DSV-R1-02: 派生记录 {entry.event_time.isoformat()}/v{entry.data_version_num} 缺少血缘历史证据"
+                    )
             out.append(row)
         return out
 
+    def query_bound_universe_as_of(
+        self,
+        *,
+        dataset_version_id: str,
+        as_of_time: datetime,
+        decision_time: datetime | None = None,
+    ) -> list[AssetUniverseEntry]:
+        """P27-P1-02 / DSV-R1-21: 仅允许读取冻结数据集本身绑定的资产池版本（禁止外部偷换）。"""
+        if self.universe_registry is None:
+            raise DataContractError("PHASE 2.7: 未配置 universe_registry")
+        _, manifest = self.version_store.load_verified_manifest(dataset_version_id, verify_files=False)
+        if not manifest.asset_universe_version_id:
+            raise DataContractError(f"DSV-R1-21: 数据集 {dataset_version_id!r} 未绑定资产池版本")
+        cur_digest, _ = self.universe_registry.get_version_meta(manifest.asset_universe_version_id)
+        if manifest.asset_universe_digest and cur_digest != manifest.asset_universe_digest:
+            raise DataConflictError(
+                f"DSV-R1-21: 绑定资产池 {manifest.asset_universe_version_id!r} 摘要已被修改"
+            )
+        return self.universe_registry.query_universe_as_of(
+            asset_universe_version_id=manifest.asset_universe_version_id,
+            as_of_time=as_of_time,
+            decision_time=decision_time,
+        )
+
 
 class ReadOnlyResearchDataView:
-    """模块 K: 面向 PHASE 3 AI 研究角色的严格只读数据视图（绑定固定身份，无写/SQL/切角色/封存能力）。"""
+    """模块 K: 面向 PHASE 3 AI 研究角色的严格只读数据视图（绑定固定身份，强制 verify_files=True）。"""
 
     def __init__(
         self,
@@ -587,7 +892,7 @@ class ReadOnlyResearchDataView:
                 actor_role=self._actor_role,
                 actor_identity=self._actor_identity,
                 purpose="get_dataset_summary",
-                request_time=datetime.now(timezone.utc),
+                simulated_decision_time=None,
             )
         return {
             "dataset_version_id": rec.dataset_version_id,
@@ -597,6 +902,7 @@ class ReadOnlyResearchDataView:
             "data_zone": rec.data_zone.value,
             "query_mode": rec.query_mode,
             "manifest_digest": rec.manifest_digest,
+            "asset_universe_version_id": rec.asset_universe_version_id,
             "quality_report_ids": list(rec.quality_report_ids),
             "quality_policy_digest": rec.quality_policy_digest,
             "record_count": rec.record_count,
@@ -613,6 +919,7 @@ class ReadOnlyResearchDataView:
         data_type: str | None = None,
         timeframe: str | None = None,
     ) -> list[dict[str, Any]]:
+        # P27-P1-01: 正式只读消费者强制 verify_files=True，不得关闭完整性校验
         return self._service.query_dataset_as_of(
             dataset_version_id=dataset_version_id,
             decision_time=decision_time,
@@ -624,19 +931,18 @@ class ReadOnlyResearchDataView:
             data_type=data_type,
             timeframe=timeframe,
             purpose="readonly_research_query",
+            verify_files=True,
         )
 
-    def query_universe_as_of(
+    def query_bound_universe_as_of(
         self,
         *,
-        asset_universe_version_id: str,
+        dataset_version_id: str,
         as_of_time: datetime,
         decision_time: datetime | None = None,
     ) -> list[AssetUniverseEntry]:
-        if self._service.universe_registry is None:
-            raise DataContractError("PHASE 2.7: 未配置 universe_registry")
-        return self._service.universe_registry.query_universe_as_of(
-            asset_universe_version_id=asset_universe_version_id,
+        return self._service.query_bound_universe_as_of(
+            dataset_version_id=dataset_version_id,
             as_of_time=as_of_time,
             decision_time=decision_time,
         )

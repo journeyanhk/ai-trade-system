@@ -209,6 +209,20 @@ class AssetUniverseRegistry:
         finally:
             con.close()
 
+    def get_version_meta(self, asset_universe_version_id: str) -> tuple[str, str]:
+        """P27-P1-02: 校验资产池版本存在并返回 (content_digest, rule_version)。"""
+        con = self._connect()
+        try:
+            row = con.execute(
+                "SELECT content_digest, rule_version FROM asset_universe_versions WHERE asset_universe_version_id = ?",
+                [asset_universe_version_id],
+            ).fetchone()
+            if row is None:
+                raise DataContractError(f"DSV-R1-20: 资产池版本不存在: {asset_universe_version_id!r}")
+            return str(row[0]), str(row[1])
+        finally:
+            con.close()
+
     def query_universe_as_of(
         self,
         *,

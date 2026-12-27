@@ -422,13 +422,12 @@ def test_dsv_21_22_23_24_25_31_holdout_isolation_audit_and_readonly_view(tmp_pat
     t1 = t0 + timedelta(hours=1)
     _ingest_ohlcv(ing, event_time=t0, close="90100", rx=t1 + timedelta(seconds=5))
     spec = DatasetSeriesSpec("binance", "perp", "BTCUSDT", "ohlcv", "1h")
-    svc.freeze_dataset(
+    svc.freeze_sealed_holdout_fixture_only(
         dataset_version_id="dsv_holdout_v1", dataset_name="holdout", dataset_purpose="sealed_eval",
-        data_qualification=DataQualification.VERIFIED_PIT, data_zone=DataZone.SEALED_HOLDOUT,
+        data_qualification=DataQualification.VERIFIED_PIT,
         query_mode=PITQueryMode.OBSERVED_AS_OF, research_as_of=t1 + timedelta(minutes=10),
         data_cutoff=t1 + timedelta(minutes=10), window_start=t0, window_end=t1,
         series_specs=[spec], actor_role=ActorRole.SYSTEM_CORE, actor_identity="sys",
-        allow_sealed_holdout_fixture=True,
     )
 
     # DSV-21 / DSV-22 / DSV-23: 普通 AI 角色（含 AI Verifier）拒绝并写入 DENY 审计

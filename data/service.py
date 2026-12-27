@@ -101,6 +101,22 @@ class PlatformDataService:
         """向研究任务暴露最小受控只读 PIT 视图，不暴露底层存储与未完成行情。"""
         return ReadOnlyResearchDataView(self)
 
+    def create_dataset_research_view(
+        self,
+        *,
+        dataset_service: Any,
+        actor_identity: str,
+        actor_role: ActorRole,
+    ) -> Any:
+        """P27-P0-03 / DSV-R1-10: 将正式数据集只读视图与 PlatformDataService 运行时服务接线。"""
+        from data.datasets.service import ReadOnlyResearchDataView as DatasetReadOnlyView
+
+        return DatasetReadOnlyView(
+            dataset_service=dataset_service,
+            actor_identity=actor_identity,
+            actor_role=actor_role,
+        )
+
 
 class ReadOnlyResearchDataView:
     """普通研究任务持有的受控只读数据视图。"""
