@@ -1,5 +1,18 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 R4 — MINIMAL PRODUCTION PATCH 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`c428a39fc7f5cbeb6318667d6d858e57dd4ebab7`（CI Run `52111690156`）
+- **前置失败回归**：`tests/test_phase2_7_r4_regressions.py`（修复前 **`3 failed in 0.51s`** → 修复后全部通过，红绿 Blob 一致）
+- **R4 专项集成验收**：`tests/test_phase2_7_r4_acceptance.py`（`3 passed`：双进程 A 崩溃 B 恢复、`MARKET_AS_OF` 质量与冻结、独立双服务并发冻结）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`339 passed, 0 failed, 0 skipped`**（耗时 `35.02s`，`97 warnings`）
+- **总覆盖率**：**`TOTAL 7935 764 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.7 R3 — FINAL BOUNDED CLOSURE 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r4] - 2026-12-27 (PHASE 2.7 R4 最小生产补丁与集成证据)
+- **`P0-A`**：`PlatformDataService.create_dataset_research_view()` 禁止调用方自选高权限角色（仅允许普通研究角色）；冻结阶段校验声明区域与市场 Store 实际注册区域一致（受控允许 `LIVE_OBSERVATION` 的 `snapshot` 资源归档至 `HISTORICAL_RESEARCH`）。
+- **`P0-B`**：`QualityReportBinding` 新增 `input_evidence_digest`；按 `OBSERVED_AS_OF`/`MARKET_AS_OF` 区分可见性截止判断；核验 `VERIFIED_PIT` 报告 `revision_count` 与冻结实际修订计数一致（拒绝 `Q1` 覆盖早于截止补录的 `v2`）。
+- **`P1-A/B/C`**：零候选无法归属 Parquet 文件时抛 `DataContractError`；新增双进程 A 崩溃 B 独立恢复、`MARKET_AS_OF` 质量与冻结、独立双服务并发冻结测试；诚实标注 `DSV-R2-07` 为 `MOCK_VERIFIED`；单次全量 **`339 passed, 0 failed, 0 skipped`（`35.02s`，`TOTAL 7935 764 90%`）**。
+
 ## [0.2.7-r3] - 2026-12-27 (PHASE 2.7 最终有界收口整改)
 - **`P0-A`**：`PlatformDataService.initialize_from_runtime()` 支持绑定受信任 `dataset_service`；`create_dataset_research_view()` 移除外部传入 `dataset_service` 参数，未绑定时抛 `DataServiceUnavailableError`。
 - **`P0-B`**：冻结阶段校验全部匹配原生记录可见时间 `<= quality_report.effective_cutoff`；存在质量绑定但 `quality_store=None` 时拒绝跳过验证。
