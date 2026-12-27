@@ -78,9 +78,9 @@ def test_r4_fail_01_cross_chain_same_content_blocks_price_rollback() -> None:
     with pytest.raises(DataConflictError):
         calc.apply_or_adjust(event=ev_8h_e3_p1, position=pos)
 
-    r3, d3 = calc.apply_or_adjust(event=ev_8h_e3_p2, position=pos)
-    assert r3.funding_cashflow == Decimal("-1.00")
-    assert d3 == Decimal("0")
+    # 内部权威状态仍保持 unknown/e1/P3，因此随后迟到的 8h/e3/P2 同样因价格回退 v3->v2 被拒绝，现金流严守 -1.00
+    with pytest.raises(DataConflictError):
+        calc.apply_or_adjust(event=ev_8h_e3_p2, position=pos)
     assert calc.total_applied_cashflow() == Decimal("-1.00")
 
 
