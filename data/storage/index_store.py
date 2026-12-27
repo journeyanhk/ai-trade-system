@@ -742,9 +742,10 @@ class PartitionIndexStore:
         files_meta: list[dict[str, Any]],
         entries: list[dict[str, Any]],
         extra_observation_entries: list[dict[str, Any]] | None = None,
+        proof_links: list[tuple[str, str]] | None = None,
         write_journal: bool = True,
     ) -> None:
-        """原子提交观察索引、修订索引、batch_files、batch_manifest 与 logical_batches(COMMITTED)。"""
+        """原子提交观察索引、修订索引、证明关联、batch_files、batch_manifest 与 logical_batches(COMMITTED)。"""
         now_iso = datetime.now(timezone.utc).isoformat()
         con = self._connect()
         try:
@@ -924,6 +925,16 @@ class PartitionIndexStore:
                     ],
                 }
                 self._enqueue_outbox(con, "BATCH_COMMITTED", partition_key, journal_payload)
+            # FINAL-P0-02: 证明关联与正式批次、观察索引、修订索引同一 SQLite 事务原子提交
+            for ev_mk, ev_id in proof_links or []:
+                con.execute(
+                    """
+                    INSERT OR IGNORE INTO funding_event_proof_links
+                    (market_event_key, interval_evidence_id, linked_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [ev_mk, ev_id, now_iso],
+                )
             con.commit()
         except Exception:
             con.rollback()
@@ -939,11 +950,13 @@ class PartitionIndexStore:
         *,
         partition_key: str = "",
         entries: list[dict[str, Any]],
+        proof_links: list[tuple[str, str]] | None = None,
         write_journal: bool = True,
     ) -> None:
-        """P0-03 / R2-P0-02: 在事务内确认目标正式修订存在后再持久化 observation_index 并写日志。"""
-        if not entries:
+        """P0-03 / R2-P0-02 / FINAL-P0-02: 在同一事务内确认目标正式修订存在后再持久化观察证据与证明关联。"""
+        if not entries and not proof_links:
             return
+        now_iso = datetime.now(timezone.utc).isoformat()
         con = self._connect()
         try:
             con.execute("BEGIN IMMEDIATE")
@@ -989,7 +1002,7 @@ class PartitionIndexStore:
                     [min(old_first, rx_dt).isoformat(), max(old_last, rx_dt).isoformat(), me_key, basis, vnum],
                 )
             obs_journal_payload = None
-            if write_journal and partition_key:
+            if write_journal and partition_key and entries:
                 obs_journal_payload = {
                     "partition_key": partition_key,
                     "entries": [
@@ -1005,6 +1018,22 @@ class PartitionIndexStore:
                     ],
                 }
                 self._enqueue_outbox(con, "OBS_EVIDENCE", partition_key, obs_journal_payload)
+            # FINAL-P0-02: 仅观察/证明升级路径下确认正式业务事件存在，并与观察证据同事务原子提交证明关联
+            for ev_mk, ev_id in proof_links or []:
+                rev_exists = con.execute(
+                    "SELECT 1 FROM revision_index WHERE market_event_key = ? LIMIT 1",
+                    [ev_mk],
+                ).fetchone()
+                if rev_exists is None:
+                    raise DataConflictError(f"FINAL-P0-02: 证明关联指向不存在的正式业务事件: {ev_mk}")
+                con.execute(
+                    """
+                    INSERT OR IGNORE INTO funding_event_proof_links
+                    (market_event_key, interval_evidence_id, linked_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    [ev_mk, ev_id, now_iso],
+                )
             con.commit()
         except Exception:
             con.rollback()

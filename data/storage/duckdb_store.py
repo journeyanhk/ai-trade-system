@@ -235,6 +235,7 @@ class DuckDBParquetStore:
         timeframe: str,
         rows: list[dict[str, Any]],
         extra_observation_entries: list[dict[str, Any]] | None = None,
+        proof_links: list[tuple[str, str]] | None = None,
     ) -> list[Path]:
         """正式增量行情批次写入（强制完整契约、同版本重复幂等、同版本内容冲突拒绝、不可变月分区）。"""
         if not rows:
@@ -370,9 +371,11 @@ class DuckDBParquetStore:
             filtered_extra_obs = [e for e in all_extra_obs if e["observation_id"] not in idempotent_oids]
 
             if not final_to_write:
-                if filtered_extra_obs:
+                if filtered_extra_obs or proof_links:
                     self.index_store.record_observation_evidence(
-                        partition_key=partition_key, entries=filtered_extra_obs
+                        partition_key=partition_key,
+                        entries=filtered_extra_obs,
+                        proof_links=proof_links,
                     )
                 return []
 
@@ -450,6 +453,7 @@ class DuckDBParquetStore:
                     files_meta=files_meta,
                     entries=entries,
                     extra_observation_entries=filtered_extra_obs,
+                    proof_links=proof_links,
                 )
                 return written_paths
             except Exception:

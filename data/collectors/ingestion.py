@@ -378,14 +378,11 @@ class MarketIngestionService:
                 assigned_versions[orig_i] = ver_s
 
             if not to_append:
-                if obs_evidence_entries:
+                if obs_evidence_entries or pending_proof_links:
                     self.store.index_store.record_observation_evidence(
-                        partition_key=partition_key, entries=obs_evidence_entries
-                    )
-                for ev_mk, ev_id in pending_proof_links:
-                    self.store.index_store.link_funding_event_proof(
-                        market_event_key=ev_mk,
-                        interval_evidence_id=ev_id,
+                        partition_key=partition_key,
+                        entries=obs_evidence_entries,
+                        proof_links=pending_proof_links,
                     )
                 return {
                     "written_paths": [],
@@ -402,12 +399,8 @@ class MarketIngestionService:
                 timeframe=timeframe,
                 rows=to_append,
                 extra_observation_entries=obs_evidence_entries,
+                proof_links=pending_proof_links,
             )
-            for ev_mk, ev_id in pending_proof_links:
-                self.store.index_store.link_funding_event_proof(
-                    market_event_key=ev_mk,
-                    interval_evidence_id=ev_id,
-                )
             return {
                 "written_paths": written_paths,
                 "inserted_rows": len(to_append),
