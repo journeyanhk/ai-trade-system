@@ -1,5 +1,18 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 R1 — 独立审查整改测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`a8905fe0d6187c767c8126a2187b1da1e9a85d07`（CI Run `52085703098`）
+- **前置失败回归**：`tests/test_phase2_7_r1_regressions.py`（修复前 **`5 failed in 0.81s`** → 修复后全部通过，红绿 Blob 一致）
+- **R1 专项验收**：`tests/test_phase2_7_r1_acceptance.py`（`3 passed`，含真实 SQLite Trigger 审计故障、逐记录文件归属、资产池防替换、新进程全字段复现、Funding/Mark 互操作）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`318 passed, 0 failed, 0 skipped`**（耗时 `32.18s`，`97 warnings`）
+- **总覆盖率**：**`TOTAL 7830 752 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.7 — 数据集版本、不可变快照、研究隔离与可复现测试结果
 
 - **代码分支**：`feature/phase2-data-center`

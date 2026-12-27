@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r1] - 2026-12-27 (PHASE 2.7 首次独立审查整改)
+- **`P27-P0-01`**：保存完整 `lineage_history` 并在查询时严格按历史 `eff` 选择血缘（无可见血缘拒绝回退未来）；重算校验 `derived_series_keys` 防冒充；拒绝派生 `EXPLORATORY_ESTIMATED`。
+- **`P27-P0-02`**：冻结前后捕获并重验原生分区提交水位（最多重试 3 次，并发持续变更抛 `DataConflictError`）。
+- **`P27-P0-03`**：移除生产 `freeze_dataset()` 的 `allow_sealed_holdout_fixture` 布尔开关（独立 Fixture 入口隔离）；`HoldoutAccessAuditor` 分离真实 UTC `request_time` 与 `simulated_decision_time`；`PlatformDataService.create_dataset_research_view()` 正式接线；新增真实 SQLite Trigger 故障 Fail-Closed 验收。
+- **`P27-P0-04`**：质量报告绑定核验 `query_mode`、`trusted_data_zone`、`effective_cutoff <= eff_cutoff`；记录 `unverified_series_keys`；支持 `load_verified_manifest(..., verify_quality_store=qs)` 摘要/丢失复核。
+- **`P27-P1-01/02/03`**：DuckDB `filename=true` 逐记录精确文件归属且隔离无关窗口外文件；强制校验并绑定 `asset_universe_digest`/`rule_version` 与 `query_bound_universe_as_of()`；补齐新进程全字段复现与 Funding/Mark 正式费用互操作；单次全量 **`318 passed, 0 failed, 0 skipped`（`32.18s`，`TOTAL 7830 752 90%`）**。
+
 ## [0.2.7-dev] - 2026-12-27 (PHASE 2.7 数据集版本、不可变快照、研究隔离与可复现)
 - **PHASE 2.5 APPROVED**：独立源码审查确认 `54e8a18f27018db9a5484d55c0ba8d94f702fd8d`（CI Run `52064071891`）为 `APPROVED WITH NON-BLOCKING COMMENTS`。
 - 新增 `data/datasets/`（`models.py`、`store.py`、`universe.py`、`audit.py`、`service.py`、`__init__.py`）：不可变规范化 `DatasetManifest`、生命周期状态机、SQLite WAL + 文件锁原子冻结、Parquet/Manifest 完整性校验、历史资产池 `AssetUniverseRegistry`、独立短事务 Fail-Closed `HoldoutAccessAuditor`、原生/派生血缘与质量报告绑定、`ReadOnlyResearchDataView` 及探索性延迟隔离。

@@ -2,27 +2,51 @@
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **固定基线**：`54e8a18f27018db9a5484d55c0ba8d94f702fd8d`（CI Run `52064071891`）
+- **R1 唯一固定基线**：`a8905fe0d6187c767c8126a2187b1da1e9a85d07`（CI Run `52085703098`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**未标记为 APPROVED，未进入 PHASE 3**）
 
-## 一、核心模块
-- `data/datasets/models.py`：`DatasetLifecycleStatus`（`DRAFT`/`BUILDING`/`FROZEN`/`INVALIDATED`/`FAILED`）、`DataQualification`（`RAW_ARCHIVE`/`EXPLORATORY_RESEARCH`/`VERIFIED_PIT`）、`DatasetOriginType`（`EXCHANGE_NATIVE`/`DERIVED_AGGREGATION`）、`DatasetSeriesSpec`、`ExploratoryLatencyModel`、`ManifestFileRef`、`ManifestRecordEntry`、`QualityReportBinding`、`DatasetManifest`、`DatasetVersionRecord` 及确定性规范化 JSON/SHA-256 编码器（区分内容摘要与 `created_at`/`created_by`/`dataset_version_id`）。
-- `data/datasets/store.py`：`DatasetVersionStore`（SQLite WAL + `fcntl.flock` + `RLock`），支持单事务原子发布 `FROZEN`、幂等重复提交、同 ID 异内容冲突（`DSV-10`）、失效保留（`INVALIDATED`）、Manifest 原文/摘要完整性校验（`DSV-12`）与 Parquet 文件存在/SHA-256 校验（`DSV-11`）。
-- `data/datasets/universe.py`：`AssetUniverseRegistry` 与 `AssetUniverseEntry`（绑定 `effective_from`/`effective_to`/`known_at`/`listing_status`/`eligibility_status`/`source_proof`/`rule_version`，严格防幸存者偏差与未来规则泄漏）。
-- `data/datasets/audit.py`：`HoldoutAccessAuditor`（独立短事务 SQLite WAL 审计库，Fail-Closed，审计写入失败抛 `HoldoutAuditWriteError` 阻断封存数据暴露，仅 `SYSTEM_CORE`/`HUMAN_ADMIN` 可读审计）。
-- `data/datasets/service.py`：`DatasetService`（单机锁原子冻结原生/派生/质量报告，严格按冻结 Manifest + `decision_time`/`research_as_of`/`data_cutoff` 查询，零回退 `latest`）与 `ReadOnlyResearchDataView`（绑定固定身份，无写/发布/失效/SQL/切角色/封存能力）。
+## 一、Manifest 结构与权威来源
+- `DatasetManifest` 采用确定性规范化 UTF-8 JSON（`Decimal` 编码为 `{"__decimal__": "..."}`，UTC 时间微秒精度编码为 `{"__utc__": "..."}`，按键排序，无未转义拼接歧义）。
+- `manifest_digest`（SHA-256）严格排除运行元数据（`created_at`、`created_by`、`dataset_version_id`），确保跨进程重算稳定一致。
+- 包含：`series_specs`、`records`（含 `payload_json`、`revision_id`、`content_hash`、`file_path`、`lineage_history`）、`file_refs`（实际引用 Parquet 文件路径与 SHA-256）、`quality_bindings`（含 `query_mode`、`trusted_data_zone`、`effective_cutoff`、`coverage_status`、`coverage_verified`）、`unverified_series_keys`、`asset_universe_version_id`/`asset_universe_digest`/`asset_universe_rule_version`、`latency_model`。
 
-## 二、DSV-01 至 DSV-32 验收覆盖
-全部 32 项场景已在 `tests/test_phase2_7_dataset_versioning.py` 完成正式集成验收（复用 `MarketIngestionService`、`DuckDBParquetStore`、`AggregationService`、`DataQualityStore`、真实线程并发及 `os._exit(9)` 子进程异常退出恢复）：
-- `DSV-01`~`DSV-08`、`DSV-30`：`test_dsv_01_02_03_04_05_06_07_08_30_freeze_pit_repro_and_aba`
-- `DSV-09`~`DSV-12`：`test_dsv_09_10_11_12_lifecycle_conflict_and_integrity`
-- `DSV-13`~`DSV-14`：`test_dsv_13_14_derived_lineage_freeze_and_isolation`
-- `DSV-15`~`DSV-17`：`test_dsv_15_16_17_quality_binding_and_funding_unverified`
-- `DSV-18`~`DSV-20`：`test_dsv_18_19_20_historical_asset_universe`
-- `DSV-21`~`DSV-25`、`DSV-31`：`test_dsv_21_22_23_24_25_31_holdout_isolation_audit_and_readonly_view`
-- `DSV-26`~`DSV-27`：`test_dsv_26_27_exploratory_latency_isolation`
-- `DSV-28`~`DSV-29`、`DSV-32`：`test_dsv_28_29_32_concurrency_subprocess_crash_and_multi_type_bundle`
+## 二、生命周期与原子冻结一致性边界
+- 生命周期：`DRAFT` → `BUILDING` → `FROZEN`（发布后不可变） / `FAILED` / `INVALIDATED`（保留原始内容与审计，严禁物理删除）。
+- 仅 `FROZEN` 版本允许正式研究查询；`BUILDING`/`FAILED`/`INVALIDATED`/不存在的版本一律拒绝。
+- **一致性边界**：`DatasetService._freeze_internal()` 在捕获全部原生分区已提交文件水位（`wm_before`）后读取原生与派生来源，结束后重验水位（`wm_after`）；若冻结期间检测到并发变更则最多重试 3 次，仍冲突则抛 `DataConflictError`（`DSV-R1-05`）。
+- 真实子进程构建期间异常退出（`os._exit(9)`），新进程重开仅可见 `BUILDING` 状态，无任何部分 `FROZEN` 版本。
 
-## 三、测试与状态保留
-- **单次完整非 PG pytest**：**`310 passed, 0 failed, 0 skipped`（`31.24s`，`97 warnings`，`TOTAL 7714 741 90%`）**。
-- **未实现/保留限制**：`EXPLORATORY_ESTIMATED` 原生严格 PIT 回放标记 `NOT_IMPLEMENTED` 并保守拒绝；`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+## 三、原生与派生 PIT 选择及血缘规则（R1 `P27-P0-01`）
+- 冻结时间不等于历史 `decision_time`；查询有效截止 `eff = min(decision_time, research_as_of, data_cutoff, manifest.research_as_of, manifest.data_cutoff)`。
+- `OBSERVED_AS_OF` 要求 `available_time <= eff`、`received_time <= eff`、`is_final=True`；`MARKET_AS_OF` 要求 `source_publish_time <= eff`、`is_final=True`。
+- **派生血缘 PIT**：严禁信任外部传入的 `derived_series_keys`，必须通过 `make_derived_series_key()` 重算校验完整身份；Manifest `lineage_history` 保留冻结截止前全部可见血缘事件；查询时严格按 `lineage_available_time <= eff` 选择最新可见血缘，无可见血缘时 Fail-Closed 抛 `DataContractError`（严禁回退未来血缘）。
+
+## 四、逐记录文件来源归属（R1 `P27-P1-01`）
+- 通过 DuckDB `read_parquet(..., filename=true)` 将每条冻结原生记录精确映射到其真实来源 Parquet 文件 `file_path`（不再统一指向 `committed_files[0]`）。
+- `manifest.file_refs` 仅包含被冻结记录实际引用的 Parquet 文件，窗口外无关文件不污染数据集业务身份。
+- `ReadOnlyResearchDataView.query_dataset_as_of()` 强制 `verify_files=True`，调用方不可关闭完整性校验。
+
+## 五、质量报告真实适用性绑定（R1 `P27-P0-04`）
+- `_validate_quality_binding()` 强制校验：五元市场身份、时间窗口覆盖、`query_mode`（拒绝 `OFFLINE_REALTIME_DIAGNOSTIC`）、`trusted_data_zone`（拒绝 `UNVERIFIED_DIAGNOSTIC`）以及 `rep.effective_cutoff <= eff_cutoff`（拒绝绑定依赖未来修订的报告）。
+- 多序列数据集未绑定质量报告的序列记录于 `unverified_series_keys`（绝不默认 `HEALTHY`）。
+- `load_verified_manifest(..., verify_quality_store=qs)` 校验持久化质量报告仍存在且摘要未被修改。
+- 保留 Funding `UNKNOWN` 周期诊断完整率 100% 与 `COVERAGE_UNVERIFIED` / `coverage_verified=False` 分离。
+
+## 六、历史资产池正式绑定（R1 `P27-P1-02`）
+- `freeze_dataset()` 校验 `asset_universe_version_id` 存在性并绑定 `asset_universe_digest` 与 `asset_universe_rule_version`。
+- `query_bound_universe_as_of()` 仅解析冻结数据集本身绑定的资产池版本（禁止外部偷换），并核验摘要未被修改。
+
+## 七、正式研究身份、封存授权与独立审计（R1 `P27-P0-03`）
+- 正式生产 `DatasetService.freeze_dataset()` 已移除 `allow_sealed_holdout_fixture` 布尔开关，永久拒绝 `SEALED_HOLDOUT`。
+- 测试 Fixture 隔离使用独立方法 `freeze_sealed_holdout_fixture_only()`（未暴露于 `PlatformDataService` 或 `ReadOnlyResearchDataView`）。
+- `PlatformDataService.create_dataset_research_view()` 正式接线至固定身份绑定的 `ReadOnlyResearchDataView`（无写/发布/失效/SQL/切角色能力）。
+- `HoldoutAccessAuditor` 在独立短事务中记录真实系统 UTC `request_time` 与单独的 `simulated_decision_time`；业务事务回滚不丢失审计；真实 SQLite `BEFORE INSERT TRIGGER` 故障时 Fail-Closed 阻断任何受保护数据返回。
+
+## 八、DSV 验收状态诚实映射
+- **`INTEGRATION_VERIFIED` / `PASS`**：`DSV-01`~`DSV-25`、`DSV-28`~`DSV-32` 及 `DSV-R1-01`~`03`、`DSV-R1-09`~`25`。
+- **`PARTIAL` / `MOCK_VERIFIED`**：`DSV-26`~`27`（探索性延迟模型元数据隔离已验证，`EXPLORATORY_ESTIMATED` 原生/派生严格 PIT 回放标记 `NOT_IMPLEMENTED` 并保守拒绝）。
+- **`LIVE_PROBE_NOT_RUN` / `LIMITED_HISTORY` / `NOT_INDEPENDENTLY_VERIFIED`**：保留原状态声明。
+
+## 九、未实现项与剩余限制
+- `EXPLORATORY_ESTIMATED` 原生与派生估算回放：`NOT_IMPLEMENTED`（保守拒绝）。
+- 正式生产 `VALIDATION_RUNNER` 独立进程凭据签发中心、动态历史 Funding 日历、多年真实历史归档、10 万/100 万根性能压测继续保留为后续阶段任务。
