@@ -2,7 +2,7 @@
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **R1 唯一固定基线**：`a8905fe0d6187c767c8126a2187b1da1e9a85d07`（CI Run `52085703098`）
+- **R2 唯一固定基线**：`12050dc9aaede185256b1c88893909cdc1fce159`（CI Run `52089045277`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**未标记为 APPROVED，未进入 PHASE 3**）
 
 ## 一、Manifest 结构与权威来源
@@ -42,11 +42,22 @@
 - `PlatformDataService.create_dataset_research_view()` 正式接线至固定身份绑定的 `ReadOnlyResearchDataView`（无写/发布/失效/SQL/切角色能力）。
 - `HoldoutAccessAuditor` 在独立短事务中记录真实系统 UTC `request_time` 与单独的 `simulated_decision_time`；业务事务回滚不丢失审计；真实 SQLite `BEFORE INSERT TRIGGER` 故障时 Fail-Closed 阻断任何受保护数据返回。
 
-## 八、DSV 验收状态诚实映射
-- **`INTEGRATION_VERIFIED` / `PASS`**：`DSV-01`~`DSV-25`、`DSV-28`~`DSV-32` 及 `DSV-R1-01`~`03`、`DSV-R1-09`~`25`。
-- **`PARTIAL` / `MOCK_VERIFIED`**：`DSV-26`~`27`（探索性延迟模型元数据隔离已验证，`EXPLORATORY_ESTIMATED` 原生/派生严格 PIT 回放标记 `NOT_IMPLEMENTED` 并保守拒绝）。
-- **`LIVE_PROBE_NOT_RUN` / `LIMITED_HISTORY` / `NOT_INDEPENDENTLY_VERIFIED`**：保留原状态声明。
+## 八、R2 整改强化摘要
+- **`R2-P0-01`（可信身份与封存统一边界）**：从生产 `DatasetService` 移除公开方法 `freeze_sealed_holdout_fixture_only()`；`PlatformDataService` 构造期绑定 `dataset_service`；`query_bound_universe_as_of()` 统一执行封存授权与独立审计；`load_verified_manifest()` 核验 `dataset_versions.data_zone == manifest.data_zone`；`ReadOnlyResearchDataView` 剥离物理文件路径 `source_file_path`。
+- **`R2-P0-02`（完整来源一致性水位）**：`_capture_source_watermarks()` 同时捕获原生已提交文件水位与派生业务修订/血缘水位（`(rev_count, max_ver, lineage_count, latest_lineage_id)`）。
+- **`R2-P0-03`（质量适用性严格核验）**：`VERIFIED_PIT` 严禁接受缺失 `query_mode`/`trusted_data_zone`/`effective_cutoff` 的手工报告；`unverified_series_keys` 区分 `origin_type`（原生报告不覆盖派生质量资格）；`query_dataset_as_of()` 强制传入 `verify_quality_store=self.quality_store`。
+- **`R2-P0-04`（资产池知识截止与条目完整性）**：`AssetUniverseRegistry.verify_version_integrity()` 全量重算 `asset_universe_entries` SHA-256；`query_bound_universe_as_of()` 强制知识截止 `<= min(decision_time, manifest.research_as_of, manifest.data_cutoff)`。
+- **`R2-P1-01`（PIT 排序与观察文件归属）**：统一为 `data_version_num DESC, received_time ASC`（更早首次观察优先）；DuckDB `filename=true` 建立 `(revision_id, received_time) -> file_path` 映射。
 
-## 九、未实现项与剩余限制
+## 九、DSV 验收状态诚实映射
+| 范围 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| `DSV-01`~`DSV-25`, `DSV-28`~`DSV-32` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_dataset_versioning.py` |
+| `DSV-26`, `DSV-27` | `PARTIAL` / `NOT_IMPLEMENTED` | 延迟模型元数据隔离已验证，`EXPLORATORY_ESTIMATED` 严格回放未实现并保守拒绝 |
+| `DSV-R1-01`~`03`, `DSV-R1-09`~`25` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_r1_regressions.py` + `tests/test_phase2_7_r1_acceptance.py` |
+| `DSV-R2-02`, `03`, `05`, `07`, `11`, `13`, `14`, `15`, `17`, `18` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_r2_regressions.py` + `tests/test_phase2_7_r2_acceptance.py` |
+| 实网长期运行 / 历史全量归档 / 百万根压测 | `NOT_RUN` | 保持 `LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED` |
+
+## 十、未实现项与剩余限制
 - `EXPLORATORY_ESTIMATED` 原生与派生估算回放：`NOT_IMPLEMENTED`（保守拒绝）。
 - 正式生产 `VALIDATION_RUNNER` 独立进程凭据签发中心、动态历史 Funding 日历、多年真实历史归档、10 万/100 万根性能压测继续保留为后续阶段任务。

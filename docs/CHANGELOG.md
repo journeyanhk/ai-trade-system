@@ -1,5 +1,12 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r2] - 2026-12-27 (PHASE 2.7 第二次独立审查定向整改)
+- **`R2-P0-01`**：移除生产 `DatasetService.freeze_sealed_holdout_fixture_only()`；`PlatformDataService` 构造期绑定 `dataset_service`；`query_bound_universe_as_of()` 统一封存授权与审计；`load_verified_manifest()` 校验 `data_zone` 一致性；只读视图剥离物理文件路径。
+- **`R2-P0-02`**：`_capture_source_watermarks()` 同时覆盖原生已提交文件水位与派生业务修订/血缘水位。
+- **`R2-P0-03`**：`VERIFIED_PIT` 拒绝缺失来源字段的手工质量报告；`unverified_series_keys` 区分 `origin_type`；正式查询强制校验 `verify_quality_store`。
+- **`R2-P0-04`**：`AssetUniverseRegistry.verify_version_integrity()` 全量重算条目 SHA-256；`query_bound_universe_as_of()` 强制知识截止 `<= min(dt, research_as_of, data_cutoff)`。
+- **`R2-P1-01/02/03`**：统一 PIT 排序为 `data_version_num DESC, received_time ASC` 并按 `(revision_id, received_time)` 精确映射 Parquet 文件；更新诚实状态矩阵；单次全量 **`326 passed, 0 failed, 0 skipped`（`33.39s`，`TOTAL 7890 758 90%`）**。
+
 ## [0.2.7-r1] - 2026-12-27 (PHASE 2.7 首次独立审查整改)
 - **`P27-P0-01`**：保存完整 `lineage_history` 并在查询时严格按历史 `eff` 选择血缘（无可见血缘拒绝回退未来）；重算校验 `derived_series_keys` 防冒充；拒绝派生 `EXPLORATORY_ESTIMATED`。
 - **`P27-P0-02`**：冻结前后捕获并重验原生分区提交水位（最多重试 3 次，并发持续变更抛 `DataConflictError`）。
