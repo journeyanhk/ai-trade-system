@@ -118,6 +118,9 @@ class DataQualityReport:
     research_as_of: datetime | None = None
     data_cutoff: datetime | None = None
     effective_cutoff: datetime | None = None
+    report_content_digest: str = ""
+    query_mode: str | None = None
+    trusted_data_zone: str | None = None
 
     def __post_init__(self) -> None:
         ws = require_utc(self.window_start, "window_start")
@@ -136,6 +139,51 @@ class DataQualityReport:
             object.__setattr__(self, "data_cutoff", require_utc(self.data_cutoff, "data_cutoff"))
         if self.effective_cutoff is not None:
             object.__setattr__(self, "effective_cutoff", require_utc(self.effective_cutoff, "effective_cutoff"))
+        # P26-P0-01: 完整规范化报告内容摘要（含全部异常明细），防止同 report_id 同统计异明细覆盖
+        anom_digest_parts = sorted(
+            "|".join([
+                a.anomaly_type.value,
+                a.severity.value,
+                a.event_time.isoformat(),
+                a.details,
+                str(a.metric_value) if a.metric_value is not None else "",
+                str(a.threshold) if a.threshold is not None else "",
+            ])
+            for a in self.anomalies
+        )
+        digest_raw = "|".join([
+            self.exchange.strip().lower(),
+            self.market_type.strip().lower(),
+            self.symbol.strip().upper(),
+            self.data_type.strip().lower(),
+            self.timeframe.strip(),
+            ws.isoformat(),
+            we.isoformat(),
+            ea.isoformat(),
+            self.status.value,
+            str(self.expected_slots),
+            str(self.observed_slots),
+            str(self.missing_slots),
+            str(self.duplicate_count),
+            str(self.late_count),
+            str(self.revision_count),
+            str(self.critical_count),
+            str(self.warning_count),
+            str(self.completeness_ratio) if self.completeness_ratio is not None else "",
+            str(self.theoretical_slots),
+            str(self.due_slots),
+            str(self.pending_slots),
+            self.detector_version,
+            self.decision_time.isoformat() if self.decision_time else "",
+            self.research_as_of.isoformat() if self.research_as_of else "",
+            self.data_cutoff.isoformat() if self.data_cutoff else "",
+            self.effective_cutoff.isoformat() if self.effective_cutoff else "",
+            self.query_mode or "",
+            self.trusted_data_zone or "",
+            ";".join(anom_digest_parts),
+        ])
+        computed_digest = hashlib.sha256(digest_raw.encode("utf-8")).hexdigest()
+        object.__setattr__(self, "report_content_digest", computed_digest)
         if not self.report_id:
             raw = "|".join([
                 self.exchange.strip().lower(),

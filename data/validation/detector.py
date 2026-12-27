@@ -258,7 +258,9 @@ class DataQualityMonitor:
             cur = ws if rem == 0 else datetime.fromtimestamp((ws_epoch_us + (tf_us - rem)) / 1_000_000, tz=timezone.utc)
             while cur < we:
                 theoretical_list.append(cur)
-                if cur + step + grace <= eff_cutoff:
+                # SETTLED Funding 在结算时刻 cur 即应到（不得延迟 cur + 8h 才检查缺失）
+                due_at = (cur + grace) if dt_name == "funding_rate" else (cur + step + grace)
+                if due_at <= eff_cutoff:
                     due_list.append(cur)
                 else:
                     pending_list.append(cur)
@@ -373,8 +375,11 @@ class DataQualityMonitor:
                             metric_value=lat, threshold=self.max_latency_seconds,
                         ))
 
-        # 4. 缺失槽位检查：仅针对已到期 due_slots（未到期 pending_slots 绝不报缺失）
-        observed_times = {et for (et, _) in by_key.keys()}
+        # 4. 缺失槽位检查：Funding 仅 SETTLED 可满足结算覆盖，INDICATIVE 不得替代 SETTLED
+        if dt_name == "funding_rate":
+            observed_times = {et for (et, sub) in by_key.keys() if sub == "SETTLED"}
+        else:
+            observed_times = {et for (et, _) in by_key.keys()}
         missing_times = sorted(due_set - observed_times)
         for mt_dt in missing_times:
             anomalies.append(DataAnomalyEvent(
@@ -391,15 +396,18 @@ class DataQualityMonitor:
         consec_zero_vol = 0
         expected_step = timedelta(seconds=tf_sec) if tf_sec is not None else None
 
-        # 对每个唯一 event_time 取数值版本号最高记录做数值健康检测
-        unique_ets = sorted({et for (et, _) in by_key.keys()})
+        # P26-P1-02: 一次性构建 O(N) 时间索引，消除嵌套扫描 O(N^2)
+        by_et: dict[datetime, list[Mapping[str, Any]]] = {}
+        for (k_et, _), grp in by_key.items():
+            by_et.setdefault(k_et, []).extend(grp)
+        unique_ets = sorted(by_et.keys())
         for et in unique_ets:
             is_contiguous = expected_step is not None and prev_time is not None and (et - prev_time == expected_step)
             if not is_contiguous:
                 consec_zero_vol = 0
                 prev_close = None
 
-            slot_recs = [r for (k_et, _), grp in by_key.items() if k_et == et for r in grp]
+            slot_recs = by_et[et]
             rec = sorted(slot_recs, key=lambda r: parse_data_version_num(str(r.get("data_version") or "v1")))[-1]
 
             if dt_name in {"ohlcv", "mark_price", "index_price"} and tf != "snapshot":
@@ -523,7 +531,8 @@ class DataQualityMonitor:
         from data.storage.duckdb_store import PITQueryMode
 
         mode = query_mode if query_mode is not None else PITQueryMode.OBSERVED_AS_OF
-        rows = store.query_point_in_time(
+        # P26-P0-02: 使用受控全历史质量审计证据视图（不修改 query_point_in_time 策略 PIT 语义），并透传有界窗口
+        rows = store.query_quality_evidence_as_of(
             exchange=exchange,
             market_type=market_type,
             symbol=symbol,
@@ -532,9 +541,13 @@ class DataQualityMonitor:
             decision_time=decision_time,
             research_as_of=research_as_of,
             data_cutoff=data_cutoff,
+            start_time=window_start,
+            end_time=window_end,
             actor_role=actor_role,
             query_mode=mode,
         )
+        # P26-P1-02: 实际执行时间 evaluated_at 默认使用真实 utc_now，与历史 decision_time 分离
+        actual_eval_at = evaluated_at if evaluated_at is not None else datetime.now(timezone.utc)
         report = self.evaluate_series(
             exchange=exchange,
             market_type=market_type,
@@ -544,7 +557,7 @@ class DataQualityMonitor:
             window_start=window_start,
             window_end=window_end,
             records=rows,
-            evaluated_at=evaluated_at or decision_time,
+            evaluated_at=actual_eval_at,
             decision_time=decision_time,
             research_as_of=research_as_of,
             data_cutoff=data_cutoff,

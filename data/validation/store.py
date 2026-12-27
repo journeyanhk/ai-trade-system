@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from data.contracts import DataConflictError
+from data.contracts import DataConflictError, DataContractError
 from data.validation.models import (
     AnomalySeverity,
     AnomalyType,
@@ -63,7 +63,10 @@ class DataQualityStore:
                     decision_time TEXT,
                     research_as_of TEXT,
                     data_cutoff TEXT,
-                    effective_cutoff TEXT
+                    effective_cutoff TEXT,
+                    report_content_digest TEXT NOT NULL DEFAULT '',
+                    query_mode TEXT,
+                    trusted_data_zone TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_qr_lookup
                     ON quality_reports(exchange, market_type, symbol, data_type, timeframe, evaluated_at);
@@ -92,6 +95,13 @@ class DataQualityStore:
                 """
             )
             con.commit()
+            # P26-P0-01: 检测旧版单主键 quality_anomalies 表，要求显式 MIGRATION_REQUIRED（禁止清库）
+            qa_info = con.execute("PRAGMA table_info(quality_anomalies)").fetchall()
+            pk_cols = [r[1] for r in qa_info if int(r[5]) > 0]
+            if qa_info and "report_id" not in pk_cols:
+                raise DataContractError(
+                    "MIGRATION_REQUIRED: 检测到旧版单主键 quality_anomalies Schema，禁止静默覆盖或丢弃重复异常"
+                )
         finally:
             con.close()
 
@@ -123,6 +133,9 @@ class DataQualityStore:
             report.research_as_of.astimezone(timezone.utc).isoformat() if report.research_as_of else None,
             report.data_cutoff.astimezone(timezone.utc).isoformat() if report.data_cutoff else None,
             report.effective_cutoff.astimezone(timezone.utc).isoformat() if report.effective_cutoff else None,
+            str(report.report_content_digest),
+            report.query_mode,
+            report.trusted_data_zone,
         )
 
     def record_report(self, report: DataQualityReport) -> None:
@@ -138,7 +151,8 @@ class DataQualityStore:
                        expected_slots, observed_slots, missing_slots, duplicate_count,
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
-                       decision_time, research_as_of, data_cutoff, effective_cutoff
+                       decision_time, research_as_of, data_cutoff, effective_cutoff,
+                       report_content_digest, query_mode, trusted_data_zone
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report.report_id],
@@ -159,8 +173,9 @@ class DataQualityStore:
                  expected_slots, observed_slots, missing_slots, duplicate_count,
                  late_count, revision_count, critical_count, warning_count, completeness_ratio,
                  theoretical_slots, due_slots, pending_slots, detector_version,
-                 decision_time, research_as_of, data_cutoff, effective_cutoff)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 decision_time, research_as_of, data_cutoff, effective_cutoff,
+                 report_content_digest, query_mode, trusted_data_zone)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [report.report_id, *row_tuple],
             )
@@ -207,7 +222,8 @@ class DataQualityStore:
                        expected_slots, observed_slots, missing_slots, duplicate_count,
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
-                       decision_time, research_as_of, data_cutoff, effective_cutoff
+                       decision_time, research_as_of, data_cutoff, effective_cutoff,
+                       report_content_digest, query_mode, trusted_data_zone
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report_id],
@@ -269,6 +285,9 @@ class DataQualityStore:
                 research_as_of=datetime.fromisoformat(r[24]).astimezone(timezone.utc) if r[24] else None,
                 data_cutoff=datetime.fromisoformat(r[25]).astimezone(timezone.utc) if r[25] else None,
                 effective_cutoff=datetime.fromisoformat(r[26]).astimezone(timezone.utc) if r[26] else None,
+                report_content_digest=str(r[27] or ""),
+                query_mode=r[28],
+                trusted_data_zone=r[29],
             )
         finally:
             con.close()
