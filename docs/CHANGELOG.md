@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-r5-boundary-patch] - 2026-12-27 (PHASE 2.5 / 2.6 R5 最小生产边界补丁)
+- **PHASE 2.5 (`2cf8a4d`)**：新增受控正式入口 `FundingCashflowCalculator.apply_verified_settlement()`，复用 `validate_market_row()` 重算核验 `content_hash`/`revision_id`/`data_version`/`is_final=True`/`availability_basis`（仅剥离 `_PIT_QUERY_METADATA_WHITELIST`），拒绝缺失 `mark_price_record` 与 `OBSERVED` 搭配 `UNVERIFIED_FINAL_ONLY` Mark，禁止缺少价格修订证据的结果覆盖权威状态。
+- **PHASE 2.6 (`8650bb8`)**：`check_spread_anomaly()` 优先支持正式 `bid_price`/`ask_price`；新增 `evaluate_realtime_spread_from_store()`（`timeframe="1m"` 默认）并完成正式 `SpreadSnapshotRecord` E2E；`evaluate_realtime_snapshot()` 降级为 `OFFLINE_REALTIME_DIAGNOSTIC` / `UNVERIFIED_DIAGNOSTIC`；拒绝未来时间戳；`min_spread_samples` 纳入 `threshold_policy_digest()`；`funding_rate` 保守标为 `COVERAGE_UNVERIFIED` / `False` 并绑定摘要与旧库 `MIGRATION_REQUIRED`；同步 8 份文档；单次全量 **`297 passed, 0 failed, 0 skipped`（`29.86s`，`TOTAL 6855 657 90%`）**。
+
 ## [0.2.6-r4-strict-entry] - 2026-12-27 (PHASE 2.5 / 2.6 严格入口与质量接线最终定向补丁)
 - **PHASE 2.5 (`9c8f695`)**：`apply_or_adjust()` 在跨链同经济内容更新前执行 `_check_joint_price_regression(1)` 并保持返回对象与 `_applied[key]` 一致；`SettlementPriceEvidence.from_mark_price_record()` 强制校验 `data_type='mark_price'`、`is_final=True`、非空身份字段与可选 `content_hash`；新增正式端到端 `Funding + Mark -> Ingestion -> SQLite/Parquet -> PIT -> Evidence -> Factory -> Cashflow` 验收测试。
 - **PHASE 2.6 (`78ae65c`)**：`DataQualityMonitor` 新增 `threshold_policy_digest()` 并纳入 `DataQualityReport` / `report_content_digest` / `quality_reports` Schema（检测等效 `aa95535` 缺列旧库抛 `MIGRATION_REQUIRED`）；`get_report()` 拒绝空 `report_content_digest`；`check_spread_anomaly()` 禁止裸绝对 `spread` 混入 bps 基准并过滤标的身份；新增正式入口 `evaluate_realtime_snapshot()`；单次全量 **`289 passed, 0 failed, 0 skipped`（`29.35s`，`TOTAL 6767 643 90%`）**。

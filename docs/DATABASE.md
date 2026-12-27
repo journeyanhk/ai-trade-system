@@ -16,3 +16,6 @@
   - 实验与防泄漏（8）：`dataset_versions`, `data_snapshots`, `research_experiments`, `strategy_trials`, `experiment_metrics`, `rejection_reasons`, `benchmark_runs`, `holdout_access_log`
   - 策略生命周期（2）：`strategy_registry`, `strategy_versions`
 - **时序研究库**：Parquet 月度不可变分区文件 + DuckDB 查询引擎。
+- **数据质量独立库（PHASE 2.6，`DataQualityStore` SQLite WAL）**：
+  - `quality_reports`（主键 `report_id`）：持久化评估窗口、到期/待定/缺失/重复/迟到/修订统计、`detector_version`、双截止字段、`report_content_digest`（不可为空，读取时强制重算校验）、`query_mode`、`trusted_data_zone`、`threshold_policy_digest`、`coverage_status`、`coverage_verified`（R5 新增，缺失任一必需列触发 `MIGRATION_REQUIRED`，禁止清库）。
+  - `quality_anomalies`（复合主键 `(report_id, anomaly_id)`）：保留跨报告重复异常及同报告独立出现序号，单事务原子写入，禁止静默覆盖或删除。

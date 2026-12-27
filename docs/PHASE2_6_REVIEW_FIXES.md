@@ -1,3 +1,20 @@
+# PHASE 2.5 / PHASE 2.6 R5 — MINIMAL PRODUCTION BOUNDARY PATCH 整改报告
+
+- **仓库**：`https://github.com/journeyanhk/ai-trade-system`
+- **分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`d44d76c569d3a2f965e01f2fc5394a73825bfd9e`（CI Run `52056697104`）
+- **状态**：已完成 R5 全部三项最小生产边界修复、前置红测、正式端到端集成验收与单次全量 `297 passed`（90%），待独立验收（**未进入 PHASE 2.7**）
+
+## 零、R5 前置失败回归与闭环（`tests/test_phase2_5_2_6_r5_regressions.py` + `tests/test_phase2_5_2_6_r5_acceptance.py`）
+修复前针对 `d44d76c` 实际执行：**`5 failed in 0.54s`**（红绿 Blob 完全一致，未改动前置回归测试文件）；修复后全部通过：
+1. **PHASE 2.5 `FINAL-P0-03-B`**（`2cf8a4d`）：新增正式受控入口 `FundingCashflowCalculator.apply_verified_settlement()`，复用 `validate_market_row()` 校验 `content_hash`/`revision_id`/`data_version`/`is_final=True`/`availability_basis`（仅剥离 `_PIT_QUERY_METADATA_WHITELIST`），强制 `OBSERVED_SETTLEMENT` 拒绝 `UNVERIFIED_FINAL_ONLY` Mark 与缺失 `mark_price_record`，并禁止缺少价格修订证据的结果覆盖已绑定权威状态。
+2. **PHASE 2.6 `P26-P1-01`**（`8650bb8`）：`check_spread_anomaly()` 优先支持正式 `SpreadSnapshotRecord` 字段 `bid_price`/`ask_price` 并支持 `require_explicit_times=True`；`check_realtime_freshness()`/`check_heartbeat()` 拒绝未来时间戳；`evaluate_realtime_snapshot()` 标记 `OFFLINE_REALTIME_DIAGNOSTIC` / `UNVERIFIED_DIAGNOSTIC`；新增正式入口 `evaluate_realtime_spread_from_store()` 并完成 `SpreadSnapshotRecord -> Ingestion -> SQLite/Parquet -> PIT -> Report -> Reopen` 端到端验收。
+3. **PHASE 2.6 `P26-P1-02`**（`8650bb8`）：`min_spread_samples` 纳入 `threshold_policy_digest()`；新增 `coverage_status`/`coverage_verified`（`funding_rate` 保守标记 `COVERAGE_UNVERIFIED` / `False`，保留诊断完整率），纳入 `report_content_digest` 与持久化 DDL，检测等效 `d44d76c` 缺列旧库抛 `MIGRATION_REQUIRED`。
+
+- **单次完整全量 pytest**：**`297 passed, 0 failed, 0 skipped`（`29.86s`，`99 warnings`，`TOTAL 6855 657 90%`）**。
+
+---
+
 # PHASE 2.5 / PHASE 2.6 FINAL TARGETED PATCH (R4) 整改报告
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`

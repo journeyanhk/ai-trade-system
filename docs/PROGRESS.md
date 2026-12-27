@@ -9,7 +9,7 @@
 | **PHASE 2.2**：交易所公开行情适配器 | **APPROVED WITH NON-BLOCKING COMMENTS** (`2d7790c`) | 2026-12-25 | CI Run `51709571812` 全绿，`110 passed`（92%） |
 | **PHASE 2.3**：历史行情下载与增量补齐 | **APPROVED WITH NON-BLOCKING COMMENTS (`2f695ce`)** | 2026-12-25 | CI Run `51736996837` 全绿，`140 passed`（90%） |
 | **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **APPROVED WITH NON-BLOCKING COMMENTS (`336faa5`)** | 2026-12-25 | CI Run `51757251514` 全绿，`167 passed`（90%） |
-| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`) + R4 STRICT ENTRY** | 2026-12-27 | 跨链同内容价格防回退、严格 Mark 证据入口与正式端到端闭环 |
-| **PHASE 2.6**：数据质量及异常监控 | **已完成 R4 FINAL TARGETED PATCH（待验收）** | 2026-12-27 | `threshold_policy_digest`、空摘要拒绝、`evaluate_realtime_snapshot()` 与 bps 单位修复，单次全量 `289 passed`（90%） |
+| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`) + R5 VERIFIED ENTRY** | 2026-12-27 | 新增 `apply_verified_settlement()` 复用正式契约校验与来源资格保护 |
+| **PHASE 2.6**：数据质量及异常监控 | **已完成 R5 MINIMAL BOUNDARY PATCH（待验收）** | 2026-12-27 | `bid_price`/`ask_price` 正式 Spread E2E、离线来源隔离、未来时间拒绝与 Funding `COVERAGE_UNVERIFIED`，单次全量 `297 passed`（90%） |
 | **PHASE 2.7**：数据版本、快照及查询服务 | 未开始 | — | 等待阶段审批 |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |

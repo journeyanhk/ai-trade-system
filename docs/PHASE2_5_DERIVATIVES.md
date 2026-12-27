@@ -31,4 +31,11 @@
 - **PASS**：本地全量单元与 SQLite 测试 **`172 passed, 0 failed, 0 skipped`（`24.71s`，`96 warnings`，覆盖率 `TOTAL 5281 513 90%`）**；`DERIV-01`~`36` 核心场景全部通过。
 - **FAIL / SKIPPED**：`0` / `0`（PG16 由 GitHub Actions CI 零跳过执行）。
 - **NOT RUN**：真实 Binance 衍生品公开端点低频实网探测（仅在合规受控环境按需执行）；`100k`/`1M` 根规模压测；多年历史全量下载。
-- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.5 独立源码 Review 复核。
+- **NOT INDEPENDENTLY VERIFIED**：待 PHASE 2.5 R5 独立增量源码 Review 复核。
+
+## 五、R5 正式受控费用入口边界（`FINAL-P0-03-B`）
+- **正式受控入口**：`FundingCashflowCalculator.apply_verified_settlement(funding_record=..., mark_price_record=..., position=..., calculation_mode=...)`。
+  - 复用 `validate_market_row()` 对 `funding_rate`（`SETTLED`）与 `mark_price`（`is_final=True`）做完整契约与内容哈希/修订身份重算核验；仅允许剥离明确 PIT 查询元数据白名单 `{"query_mode", "dataset_version_id"}`，严禁删改 `revision_id`/`content_hash` 掩盖篡改。
+  - 保留 Mark `availability_basis` 资格检查（`OBSERVED_SETTLEMENT` 严格拒绝 `UNVERIFIED_FINAL_ONLY`）。
+  - 必须绑定真实 `mark_price_record`（严禁 `mark_price_record=None` 仅凭裸价格参数计算）；`apply_or_adjust()` 同时禁止缺少价格修订证据的结果覆盖已绑定可信价格修订的权威状态。
+- **离线纯计算 / Fixture 入口**：保留既有 `calculate_single()` 与 `apply_or_adjust()`，与正式受控入口明确区分。
