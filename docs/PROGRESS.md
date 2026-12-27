@@ -9,7 +9,7 @@
 | **PHASE 2.2**：交易所公开行情适配器 | **APPROVED WITH NON-BLOCKING COMMENTS** (`2d7790c`) | 2026-12-25 | CI Run `51709571812` 全绿，`110 passed`（92%） |
 | **PHASE 2.3**：历史行情下载与增量补齐 | **APPROVED WITH NON-BLOCKING COMMENTS (`2f695ce`)** | 2026-12-25 | CI Run `51736996837` 全绿，`140 passed`（90%） |
 | **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **APPROVED WITH NON-BLOCKING COMMENTS (`336faa5`)** | 2026-12-25 | CI Run `51757251514` 全绿，`167 passed`（90%） |
-| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`)** | 2026-12-27 | CI Run `52042813523` 全绿，`250 passed`（90%）；用户已批准进入 PHASE 2.6 |
-| **PHASE 2.6**：数据质量及异常监控 | **已完成初始开发（待独立 Review）** | 2026-12-27 | `data/validation/` 确定性检测与 SQLite WAL 持久化，全量 `255 passed`（90%） |
+| **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED (`760d4c9`) + `FINAL-P0-03` 接线补齐 (`44b8706`)** | 2026-12-27 | 补齐 `physical_chain_id`、价格可见时间与交叉版本防回退 |
+| **PHASE 2.6**：数据质量及异常监控 | **已完成首次审查整改（待复核）** | 2026-12-27 | `P26-P0-01~04` / `P26-P1-01~03` 闭环，单次全量 `267 passed`（90%） |
 | **PHASE 2.7**：数据版本、快照及查询服务 | 未开始 | — | 等待阶段审批 |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |

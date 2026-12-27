@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.6-patch1] - 2026-12-27 (PHASE 2.5 剩余 `FINAL-P0-03` 闭环 & PHASE 2.6 首次审查整改)
+- **PHASE 2.5 (`44b8706`)**：`FundingSettlementEventFactory.from_settled_record()` 显式生成 `physical_chain_id`；`SettlementPriceEvidence.from_mark_price_record()` 取 `max(available_time, received_time)`；`calculate_single()` 校验完整费用可见时间；`apply_or_adjust()` 增加 Funding+Price 联合防回退。
+- **PHASE 2.6 (`d25a3eb`)**：`quality_anomalies` 复合主键 `(report_id, anomaly_id)` 且禁止静默覆盖不同内容报告；分离 `theoretical_slots`/`due_slots`/`pending_slots`；移除隐式 `SYSTEM_CORE` 默认；隔离 Funding `INDICATIVE`/`SETTLED`；补齐 60s 实时新鲜度、120s 心跳、5x 价差防泄漏；跨缺口重置零成交量与跳价；精确分离同槽重复与修订；单次全量 **`267 passed, 0 failed, 0 skipped`（`28.48s`，`TOTAL 6607 639 90%`）**。
+
 ## [0.2.6-dev] - 2026-12-27 (PHASE 2.5 正式验收 & PHASE 2.6 数据质量与异常监控)
 - **PHASE 2.5 APPROVED**：项目负责人正式验收 `760d4c90eae0415b09a3ce7f21285f63c6f76707`（CI Run `52042813523`，`250 passed`，90%），批准启动 PHASE 2.6。
 - 新增 `data/validation/`（`models.py`、`detector.py`、`store.py`、`__init__.py`）：

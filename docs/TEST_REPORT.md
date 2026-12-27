@@ -1,5 +1,19 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.5 剩余接线 & PHASE 2.6 首次审查整改测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **统一基线**：`ee3b723ad9a250166b9ace712b8bcf7b2366f9d0`（CI Run `52043399264`）
+- **前置失败回归**：
+  - `tests/test_phase2_5_final_wiring_regressions.py`：修复前 **`3 failed in 0.35s`** → 修复后全部通过
+  - `tests/test_phase2_6_review_regressions.py`：修复前 **`6 failed in 0.32s`** → 修复后全部通过
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`267 passed, 0 failed, 0 skipped`**（耗时 `28.48s`，`98 warnings`）
+- **总覆盖率**：**`TOTAL 6607 639 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.6 — 数据质量与异常监控初始交付测试结果
 
 - **代码分支**：`feature/phase2-data-center`
