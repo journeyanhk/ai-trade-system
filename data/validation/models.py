@@ -122,6 +122,8 @@ class DataQualityReport:
     query_mode: str | None = None
     trusted_data_zone: str | None = None
     threshold_policy_digest: str = ""
+    coverage_status: str = "VERIFIED"
+    coverage_verified: bool = True
 
     def __post_init__(self) -> None:
         ws = require_utc(self.window_start, "window_start")
@@ -182,6 +184,8 @@ class DataQualityReport:
             self.query_mode or "",
             self.trusted_data_zone or "",
             self.threshold_policy_digest,
+            self.coverage_status,
+            str(self.coverage_verified),
             ";".join(anom_digest_parts),
         ])
         computed_digest = hashlib.sha256(digest_raw.encode("utf-8")).hexdigest()

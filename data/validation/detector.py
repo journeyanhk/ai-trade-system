@@ -72,6 +72,7 @@ class DataQualityMonitor:
         max_realtime_stale_seconds: Decimal = Decimal("60"),
         max_heartbeat_gap_seconds: Decimal = Decimal("120"),
         abnormal_spread_multiplier: Decimal = Decimal("5"),
+        min_spread_samples: int = 5,
     ) -> None:
         self.max_latency_seconds = _require_nonneg_dec(max_latency_seconds, "max_latency_seconds")
         self.max_jump_ratio = _require_nonneg_dec(max_jump_ratio, "max_jump_ratio")
@@ -90,6 +91,9 @@ class DataQualityMonitor:
         self.abnormal_spread_multiplier = _require_nonneg_dec(abnormal_spread_multiplier, "abnormal_spread_multiplier")
         if self.abnormal_spread_multiplier <= Decimal("0"):
             raise DataContractError("abnormal_spread_multiplier 必须为正数")
+        if isinstance(min_spread_samples, bool) or not isinstance(min_spread_samples, int) or min_spread_samples < 1:
+            raise DataContractError("min_spread_samples 必须为严格正整数")
+        self.min_spread_samples = min_spread_samples
 
     def threshold_policy_digest(self) -> str:
         """P26-P1-02: 生成当前全部生效风控/质量阈值的确定性摘要。"""
@@ -103,6 +107,7 @@ class DataQualityMonitor:
             f"max_realtime_stale_seconds={self.max_realtime_stale_seconds}",
             f"max_heartbeat_gap_seconds={self.max_heartbeat_gap_seconds}",
             f"abnormal_spread_multiplier={self.abnormal_spread_multiplier}",
+            f"min_spread_samples={self.min_spread_samples}",
         ])
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -141,6 +146,10 @@ class DataQualityMonitor:
         """P26-P1-01: 实时行情过期检测（默认 60s，仅用于实时 snapshot，不套用于历史 K 线）。"""
         last_dt = require_utc(last_event_time, "last_event_time")
         now_dt = require_utc(now, "now")
+        if last_dt > now_dt:
+            raise DataContractError(
+                f"P26-P1-01: 实时行情时间 {last_dt.isoformat()} 晚于当前时间 {now_dt.isoformat()}（禁止负年龄被视为新鲜）"
+            )
         age = Decimal(str((now_dt - last_dt).total_seconds()))
         if age > self.max_realtime_stale_seconds:
             return DataAnomalyEvent(
@@ -165,6 +174,10 @@ class DataQualityMonitor:
         """P26-P1-01: 采集心跳超时检测（默认 120s）。"""
         hb = require_utc(last_heartbeat_time, "last_heartbeat_time")
         now_dt = require_utc(now, "now")
+        if hb > now_dt:
+            raise DataContractError(
+                f"P26-P1-01: 采集心跳时间 {hb.isoformat()} 晚于当前时间 {now_dt.isoformat()}（禁止负年龄被视为正常）"
+            )
         gap = Decimal(str((now_dt - hb).total_seconds()))
         if gap > self.max_heartbeat_gap_seconds:
             return DataAnomalyEvent(
@@ -188,12 +201,14 @@ class DataQualityMonitor:
         current_time: datetime,
         historical_samples: Sequence[Mapping[str, Any]],
         decision_time: datetime,
-        min_samples: int = 5,
+        min_samples: int | None = None,
+        require_explicit_times: bool = False,
     ) -> DataAnomalyEvent | None:
-        """P26-P1-01: 5 倍异常价差检测（严格仅使用 decision_time 之前可见的历史样本构建中位数基准）。"""
+        """P26-P1-01: 5 倍异常价差检测（优先识别正式 bid_price/ask_price，严格仅使用 decision_time 之前可见的历史样本）。"""
         ct = require_utc(current_time, "current_time")
         dt = require_utc(decision_time, "decision_time")
         cur = _require_nonneg_dec(current_spread, "current_spread")
+        eff_min_samples = self.min_spread_samples if min_samples is None else min_samples
 
         ex = exchange.strip().lower()
         mt = market_type.strip().lower()
@@ -206,6 +221,8 @@ class DataQualityMonitor:
                 continue
             if s.get("symbol") is not None and str(s["symbol"]).strip().upper() != sym:
                 continue
+            if require_explicit_times and (s.get("available_time") is None or s.get("received_time") is None):
+                continue
             ev_t = _parse_utc(s["event_time"], "event_time")
             av_t = _parse_utc(s.get("available_time", ev_t), "available_time")
             rx_t = _parse_utc(s.get("received_time", av_t), "received_time")
@@ -213,23 +230,25 @@ class DataQualityMonitor:
                 val: Decimal | None = None
                 if s.get("spread_bps") is not None:
                     val = _to_dec(s["spread_bps"])
+                elif s.get("bid_price") is not None and s.get("ask_price") is not None:
+                    val = compute_spread_bps(s["bid_price"], s["ask_price"])
                 elif s.get("bid") is not None and s.get("ask") is not None:
                     val = compute_spread_bps(s["bid"], s["ask"])
                 elif s.get("spread") is not None:
                     raise DataContractError(
-                        "P26-P1-01: 禁止将裸绝对 spread（ask-bid）直接混入 bps 基准；请提供 spread_bps 或 bid/ask"
+                        "P26-P1-01: 禁止将裸绝对 spread（ask-bid）直接混入 bps 基准；请提供 spread_bps、bid_price/ask_price 或 bid/ask"
                     )
                 if val is not None and val.is_finite() and val > Decimal("0"):
                     eligible_spreads.append(val)
 
-        if len(eligible_spreads) < min_samples:
+        if len(eligible_spreads) < eff_min_samples:
             return DataAnomalyEvent(
                 anomaly_type=AnomalyType.ABNORMAL_SPREAD,
                 severity=AnomalySeverity.WARNING,
                 exchange=exchange, market_type=market_type, symbol=symbol,
                 data_type="spread", timeframe="snapshot",
                 event_time=ct, detected_at=dt,
-                details=f"价差基准样本不足 ({len(eligible_spreads)} < {min_samples})，保守标记异常待审查",
+                details=f"价差基准样本不足 ({len(eligible_spreads)} < {eff_min_samples})，保守标记异常待审查",
                 metric_value=cur,
             )
         base = Decimal(str(median(eligible_spreads)))
@@ -539,6 +558,9 @@ class DataQualityMonitor:
         else:
             status = DataQualityStatus.HEALTHY
 
+        # P26-P1-02: Funding 在未接入可信适用周期规则证据前，保守标为 COVERAGE_UNVERIFIED（保留诊断完整率）
+        cov_verified = dt_name != "funding_rate"
+        cov_status = "VERIFIED" if cov_verified else "COVERAGE_UNVERIFIED"
         return DataQualityReport(
             exchange=ex, market_type=mt, symbol=sym, data_type=dt_name, timeframe=tf,
             window_start=ws, window_end=we, evaluated_at=ev_at, status=status,
@@ -551,6 +573,8 @@ class DataQualityMonitor:
             decision_time=dt_cut, research_as_of=ra_cut, data_cutoff=dc_cut, effective_cutoff=eff_cutoff,
             query_mode=query_mode, trusted_data_zone=trusted_data_zone,
             threshold_policy_digest=self.threshold_policy_digest(),
+            coverage_status=cov_status,
+            coverage_verified=cov_verified,
         )
 
     def evaluate_realtime_snapshot(
@@ -565,10 +589,10 @@ class DataQualityMonitor:
         historical_samples: Sequence[Mapping[str, Any]],
         now: datetime,
         data_type: str = "orderbook_snapshot",
-        min_samples: int = 5,
+        min_samples: int | None = None,
         quality_store: Any | None = None,
     ) -> DataQualityReport:
-        """P26-P1-01/02: 正式实时快照质量评估入口（组合新鲜度 60s、心跳 120s、价差 5x），返回可持久化报告。"""
+        """P26-P1-01/02: 手工/离线实时快照诊断入口（严禁无条件宣称 LIVE_OBSERVATION）。"""
         now_dt = require_utc(now, "now")
         ex = exchange.strip().lower()
         mt = market_type.strip().lower()
@@ -619,9 +643,108 @@ class DataQualityMonitor:
             theoretical_slots=1, due_slots=1, pending_slots=0,
             detector_version=DETECTOR_VERSION,
             decision_time=now_dt, effective_cutoff=now_dt,
-            query_mode="LIVE_REALTIME_SNAPSHOT",
-            trusted_data_zone="LIVE_OBSERVATION",
+            query_mode="OFFLINE_REALTIME_DIAGNOSTIC",
+            trusted_data_zone="UNVERIFIED_DIAGNOSTIC",
             threshold_policy_digest=self.threshold_policy_digest(),
+            coverage_status="VERIFIED",
+            coverage_verified=True,
+        )
+        if quality_store is not None:
+            quality_store.record_report(report)
+        return report
+
+    def evaluate_realtime_spread_from_store(
+        self,
+        store: Any,
+        *,
+        exchange: str,
+        market_type: str,
+        symbol: str,
+        now: datetime,
+        last_heartbeat_time: datetime,
+        actor_role: ActorRole,
+        timeframe: str = "snapshot",
+        quality_store: Any | None = None,
+    ) -> DataQualityReport:
+        """R5 P26-P1-01: 正式受控 Spread 实时质量入口（从可信存储读取 SpreadSnapshotRecord 并解析真实 trusted_data_zone）。"""
+        from data.storage.duckdb_store import PITQueryMode
+
+        now_dt = require_utc(now, "now")
+        ex = exchange.strip().lower()
+        mt = market_type.strip().lower()
+        sym = symbol.strip().upper()
+        rows = store.query_point_in_time(
+            exchange=ex,
+            market_type=mt,
+            symbol=sym,
+            data_type="spread",
+            timeframe=timeframe,
+            decision_time=now_dt,
+            actor_role=actor_role,
+            query_mode=PITQueryMode.OBSERVED_AS_OF,
+        )
+        trusted_zone_enum = store.resolve_trusted_zone(
+            exchange=ex,
+            market_type=mt,
+            symbol=sym,
+            data_type="spread",
+            timeframe=timeframe,
+        )
+        if not rows:
+            raise DataContractError("P26-P1-01: 正式 Spread 实时评估缺少可用 PIT 样本")
+        latest = rows[-1]
+        hist = rows[:-1]
+        last_ev_t = _parse_utc(latest["event_time"], "event_time")
+        cur_bps = compute_spread_bps(latest["bid_price"], latest["ask_price"])
+        anomalies: list[DataAnomalyEvent] = []
+
+        fresh_anom = self.check_realtime_freshness(
+            exchange=ex, market_type=mt, symbol=sym, data_type="spread",
+            last_event_time=last_ev_t, now=now_dt,
+        )
+        if fresh_anom is not None:
+            anomalies.append(fresh_anom)
+        hb_anom = self.check_heartbeat(
+            exchange=ex, market_type=mt,
+            last_heartbeat_time=last_heartbeat_time, now=now_dt,
+        )
+        if hb_anom is not None:
+            anomalies.append(hb_anom)
+        spread_anom = self.check_spread_anomaly(
+            exchange=ex, market_type=mt, symbol=sym,
+            current_spread=cur_bps, current_time=last_ev_t,
+            historical_samples=hist, decision_time=now_dt,
+            min_samples=self.min_spread_samples,
+            require_explicit_times=True,
+        )
+        if spread_anom is not None:
+            anomalies.append(spread_anom)
+
+        critical_count = sum(1 for a in anomalies if a.severity == AnomalySeverity.CRITICAL)
+        warning_count = sum(1 for a in anomalies if a.severity == AnomalySeverity.WARNING)
+        if critical_count > 0:
+            status = DataQualityStatus.UNHEALTHY
+        elif warning_count > 0:
+            status = DataQualityStatus.DEGRADED
+        else:
+            status = DataQualityStatus.HEALTHY
+        ws = min(last_ev_t, require_utc(last_heartbeat_time, "last_heartbeat_time"), now_dt - timedelta(seconds=1))
+        report = DataQualityReport(
+            exchange=ex, market_type=mt, symbol=sym, data_type="spread", timeframe=timeframe,
+            window_start=ws, window_end=now_dt, evaluated_at=now_dt, status=status,
+            expected_slots=1, observed_slots=1, missing_slots=0,
+            duplicate_count=0, late_count=0, revision_count=0,
+            critical_count=critical_count, warning_count=warning_count,
+            completeness_ratio=Decimal("1"),
+            anomalies=tuple(anomalies),
+            theoretical_slots=1, due_slots=1, pending_slots=0,
+            detector_version=DETECTOR_VERSION,
+            decision_time=now_dt, effective_cutoff=now_dt,
+            query_mode=PITQueryMode.OBSERVED_AS_OF.value,
+            trusted_data_zone=trusted_zone_enum.value,
+            threshold_policy_digest=self.threshold_policy_digest(),
+            coverage_status="VERIFIED",
+            coverage_verified=True,
         )
         if quality_store is not None:
             quality_store.record_report(report)

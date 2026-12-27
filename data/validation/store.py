@@ -44,7 +44,14 @@ class DataQualityStore:
             qr_info = con.execute("PRAGMA table_info(quality_reports)").fetchall()
             if qr_info:
                 qr_cols = {r[1] for r in qr_info}
-                req_qr_cols = {"report_content_digest", "query_mode", "trusted_data_zone", "threshold_policy_digest"}
+                req_qr_cols = {
+                    "report_content_digest",
+                    "query_mode",
+                    "trusted_data_zone",
+                    "threshold_policy_digest",
+                    "coverage_status",
+                    "coverage_verified",
+                }
                 missing_cols = sorted(req_qr_cols - qr_cols)
                 if missing_cols:
                     raise DataContractError(
@@ -83,7 +90,9 @@ class DataQualityStore:
                     report_content_digest TEXT NOT NULL DEFAULT '',
                     query_mode TEXT,
                     trusted_data_zone TEXT,
-                    threshold_policy_digest TEXT NOT NULL DEFAULT ''
+                    threshold_policy_digest TEXT NOT NULL DEFAULT '',
+                    coverage_status TEXT NOT NULL DEFAULT 'VERIFIED',
+                    coverage_verified INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_qr_lookup
                     ON quality_reports(exchange, market_type, symbol, data_type, timeframe, evaluated_at);
@@ -147,6 +156,8 @@ class DataQualityStore:
             report.query_mode,
             report.trusted_data_zone,
             str(report.threshold_policy_digest),
+            str(report.coverage_status),
+            1 if report.coverage_verified else 0,
         )
 
     def record_report(self, report: DataQualityReport) -> None:
@@ -163,7 +174,8 @@ class DataQualityStore:
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
-                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest
+                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
+                       coverage_status, coverage_verified
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report.report_id],
@@ -185,8 +197,9 @@ class DataQualityStore:
                  late_count, revision_count, critical_count, warning_count, completeness_ratio,
                  theoretical_slots, due_slots, pending_slots, detector_version,
                  decision_time, research_as_of, data_cutoff, effective_cutoff,
-                 report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
+                 coverage_status, coverage_verified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [report.report_id, *row_tuple],
             )
@@ -234,7 +247,8 @@ class DataQualityStore:
                        late_count, revision_count, critical_count, warning_count, completeness_ratio,
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
-                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest
+                       report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
+                       coverage_status, coverage_verified
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report_id],
@@ -300,6 +314,8 @@ class DataQualityStore:
                 query_mode=r[28],
                 trusted_data_zone=r[29],
                 threshold_policy_digest=str(r[30] or ""),
+                coverage_status=str(r[31] or "VERIFIED"),
+                coverage_verified=bool(int(r[32])),
             )
             persisted_digest = str(r[27] or "").strip()
             if not persisted_digest or loaded.report_content_digest != persisted_digest:
