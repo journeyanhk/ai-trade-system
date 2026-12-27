@@ -425,6 +425,15 @@ class DatasetService:
                                 raise DataContractError(
                                     "DSV-27: 原生严格 PIT 冻结入口尚未实现 EXPLORATORY_ESTIMATED 估算回放，拒绝降级绕过"
                                 )
+                            # R4 P0-A / DSV-R2-05: 校验冻结声明区域与市场 Store 实际注册区域一致（隔离封存测试 Fixture）
+                            if data_zone != DataZone.SEALED_HOLDOUT:
+                                reg_zone = self.market_store.resolve_trusted_zone(
+                                    exchange=ex, market_type=mt, symbol=sym, data_type=dt_name, timeframe=tf
+                                )
+                                if reg_zone != data_zone:
+                                    raise SecurityViolationError(
+                                        f"DSV-R2-05: 冻结声明区域 ({data_zone.value!r}) 与市场正式注册区域 ({reg_zone.value!r}) 冲突"
+                                    )
                             rows = self.market_store.query_quality_evidence_as_of(
                                 exchange=ex,
                                 market_type=mt,
@@ -469,8 +478,11 @@ class DatasetService:
                                         )
                                     else:
                                         exact_fp = rev_to_file.get(rev_id)
-                                if exact_fp is not None:
-                                    referenced_files.add(exact_fp)
+                                if exact_fp is None:
+                                    raise DataContractError(
+                                        f"R4 P1-B: 原生冻结记录 revision_id={rev_id!r} 无法归属至任何已提交 Parquet 文件"
+                                    )
+                                referenced_files.add(exact_fp)
                                 subtype = str(r.get("rate_kind") or "").strip().upper() if dt_name == "funding_rate" else ""
                                 vnum = parse_data_version_num(str(r.get("data_version") or "v1"))
                                 manifest_records.append(
@@ -604,8 +616,9 @@ class DatasetService:
                     if attempt == max_attempts - 1:
                         raise DataConflictError("DSV-R1-05: 冻结期间源数据持续并发变更，未能获取一致快照")
 
-                q_bindings = tuple(
-                    self._validate_quality_binding(
+                q_bindings_list: list[QualityReportBinding] = []
+                for rid in quality_report_ids:
+                    q = self._validate_quality_binding(
                         report_id=rid,
                         window_start=ws,
                         window_end=we,
@@ -615,27 +628,86 @@ class DatasetService:
                         data_qualification=data_qualification,
                         specs=series_specs,
                     )
-                    for rid in quality_report_ids
-                )
-                for q in q_bindings:
+                    q_recs = [
+                        mr
+                        for mr in manifest_records
+                        if mr.origin_type == DatasetOriginType.EXCHANGE_NATIVE
+                        and mr.exchange == q.exchange.strip().lower()
+                        and mr.market_type == q.market_type.strip().lower()
+                        and mr.symbol == q.symbol.strip().upper()
+                        and mr.data_type == q.data_type.strip().lower()
+                        and mr.timeframe == q.timeframe.strip()
+                    ]
+                    # R4 P0-B: 按查询模式区分可见性截止判断（MARKET_AS_OF 按 source_publish_time，不误拒本地较晚 received_time）
                     if q.effective_cutoff is not None:
-                        q_recs = [
-                            mr
-                            for mr in manifest_records
-                            if mr.origin_type == DatasetOriginType.EXCHANGE_NATIVE
-                            and mr.exchange == q.exchange.strip().lower()
-                            and mr.market_type == q.market_type.strip().lower()
-                            and mr.symbol == q.symbol.strip().upper()
-                            and mr.data_type == q.data_type.strip().lower()
-                            and mr.timeframe == q.timeframe.strip()
-                        ]
                         for mr in q_recs:
-                            mr_vis = max(mr.available_time, mr.received_time or mr.available_time)
-                            if mr_vis > q.effective_cutoff:
-                                raise DataContractError(
-                                    f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
-                                    f"早于冻结修订 {mr.revision_id!r} 可见时间 {mr_vis.isoformat()}，不得宣称完整覆盖"
-                                )
+                            if query_mode == PITQueryMode.OBSERVED_AS_OF:
+                                mr_vis = max(mr.available_time, mr.received_time or mr.available_time)
+                                if mr_vis > q.effective_cutoff:
+                                    raise DataContractError(
+                                        f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
+                                        f"早于冻结修订 {mr.revision_id!r} 可见时间 {mr_vis.isoformat()}，不得宣称完整覆盖"
+                                    )
+                            elif query_mode == PITQueryMode.MARKET_AS_OF:
+                                if mr.source_publish_time is not None and mr.source_publish_time > q.effective_cutoff:
+                                    raise DataContractError(
+                                        f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
+                                        f"早于冻结修订 {mr.revision_id!r} source_publish_time {mr.source_publish_time.isoformat()}"
+                                    )
+                    # R4 P0-B / DSV-R2-12: 核对实际冻结输入集合修订数与质量报告一致，并记录输入证据摘要
+                    q_rep = self.quality_store.get_report(rid) if self.quality_store is not None else None
+                    by_slot_vers: dict[tuple[datetime, str], set[int]] = {}
+                    ev_items: list[dict[str, Any]] = []
+                    for mr in q_recs:
+                        by_slot_vers.setdefault((mr.event_time, mr.subtype), set()).add(mr.data_version_num)
+                        ev_items.append(
+                            {
+                                "event_time": mr.event_time,
+                                "subtype": mr.subtype,
+                                "data_version_num": mr.data_version_num,
+                                "revision_id": mr.revision_id,
+                                "content_hash": mr.content_hash,
+                                "available_time": mr.available_time,
+                                "received_time": mr.received_time,
+                            }
+                        )
+                    actual_rev_count = sum(max(0, len(vs) - 1) for vs in by_slot_vers.values())
+                    if q_rep is not None and data_qualification == DataQualification.VERIFIED_PIT:
+                        if q_rep.revision_count != actual_rev_count:
+                            raise DataContractError(
+                                f"DSV-R2-12: 质量报告 {q.report_id!r} 修订计数 ({q_rep.revision_count}) "
+                                f"与冻结实际修订计数 ({actual_rev_count}) 不一致，拒绝声明完整覆盖"
+                            )
+                    from data.datasets.models import sha256_hex
+
+                    ev_digest = sha256_hex(canonical_json_bytes(ev_items))
+                    q_bindings_list.append(
+                        QualityReportBinding(
+                            report_id=q.report_id,
+                            report_content_digest=q.report_content_digest,
+                            detector_version=q.detector_version,
+                            threshold_policy_digest=q.threshold_policy_digest,
+                            quality_status=q.quality_status,
+                            coverage_status=q.coverage_status,
+                            coverage_verified=q.coverage_verified,
+                            exchange=q.exchange,
+                            market_type=q.market_type,
+                            symbol=q.symbol,
+                            data_type=q.data_type,
+                            timeframe=q.timeframe,
+                            window_start=q.window_start,
+                            window_end=q.window_end,
+                            completeness_ratio=q.completeness_ratio,
+                            missing_slots=q.missing_slots,
+                            critical_count=q.critical_count,
+                            warning_count=q.warning_count,
+                            query_mode=q.query_mode,
+                            trusted_data_zone=q.trusted_data_zone,
+                            effective_cutoff=q.effective_cutoff,
+                            input_evidence_digest=ev_digest,
+                        )
+                    )
+                q_bindings = tuple(q_bindings_list)
                 covered_keys = {
                     (q.exchange.strip().lower(), q.market_type.strip().lower(), q.symbol.strip().upper(), q.data_type.strip().lower(), q.timeframe.strip())
                     for q in q_bindings

@@ -115,11 +115,24 @@ class PlatformDataService:
         actor_identity: str,
         actor_role: ActorRole,
     ) -> Any:
-        """R3 P0-A: 仅使用 PlatformDataService 已绑定的受信任 dataset_service，禁止调用方临时注入可写服务。"""
+        """R4 P0-A: 仅允许非封存普通研究角色获取固定身份只读视图，禁止自选高权限角色或注入服务。"""
+        from core.security import SecurityViolationError
         from data.datasets.service import ReadOnlyResearchDataView as DatasetReadOnlyView
 
+        _ORDINARY_RESEARCH_ROLES = frozenset(
+            {
+                ActorRole.HUNTER_AGENT,
+                ActorRole.STRATEGIST_AGENT,
+                ActorRole.ANALYST_AGENT,
+                ActorRole.VERIFIER_AGENT,
+            }
+        )
         if self._dataset_service is None:
             raise DataServiceUnavailableError("PlatformDataService 未绑定受信任 dataset_service，拒绝创建研究视图")
+        if actor_role not in _ORDINARY_RESEARCH_ROLES:
+            raise SecurityViolationError(
+                f"DSV-R2-01: 普通研究视图工厂禁止调用方声明高权限角色 {actor_role.value}"
+            )
         return DatasetReadOnlyView(
             dataset_service=self._dataset_service,
             actor_identity=actor_identity,

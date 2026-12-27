@@ -122,6 +122,7 @@ def _manifest_from_json(raw_json: str) -> DatasetManifest:
             query_mode=q.get("query_mode"),
             trusted_data_zone=q.get("trusted_data_zone"),
             effective_cutoff=q.get("effective_cutoff"),
+            input_evidence_digest=q.get("input_evidence_digest"),
         )
         for q in data.get("quality_bindings") or ()
     )

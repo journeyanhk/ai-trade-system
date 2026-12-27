@@ -269,6 +269,7 @@ class QualityReportBinding:
     query_mode: str | None = None
     trusted_data_zone: str | None = None
     effective_cutoff: datetime | None = None
+    input_evidence_digest: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "window_start", require_utc(self.window_start, "window_start"))
@@ -299,6 +300,7 @@ class QualityReportBinding:
             "query_mode": self.query_mode,
             "trusted_data_zone": self.trusted_data_zone,
             "effective_cutoff": self.effective_cutoff,
+            "input_evidence_digest": self.input_evidence_digest,
         }
 
 
