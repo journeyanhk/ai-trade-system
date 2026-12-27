@@ -113,11 +113,13 @@ def test_r7_acc_03_settlement_price_evidence_and_independent_price_revision() ->
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     px_v1 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10000"), "close_time": t0, "available_time": t0 + timedelta(seconds=2),
         "data_version": "v1", "revision_id": "mark:v1",
     })
     px_v2 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10100"), "close_time": t0, "available_time": t0 + timedelta(seconds=10),
         "data_version": "v2", "revision_id": "mark:v2",
     })
@@ -154,6 +156,7 @@ def test_r7_acc_03_settlement_price_evidence_and_independent_price_revision() ->
     # Same price_revision_num=2 with conflicting price value MUST raise DataConflictError
     px_v2_conflict = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10200"), "close_time": t0, "available_time": t0 + timedelta(seconds=20),
         "data_version": "v2", "revision_id": "mark:v2_alt",
     })

@@ -160,10 +160,20 @@ class SettlementPriceEvidence:
         px = record.get("mark_price")
         if px is None:
             raise DataContractError("FINAL-P0-03: Mark 价格记录缺失 mark_price")
-        if record.get("data_type") is not None and str(record["data_type"]).strip().lower() != "mark_price":
-            raise DataContractError(f"FINAL-P0-03: 仅允许 mark_price 记录构建 Mark 价格证据，收到 {record.get('data_type')!r}")
-        if record.get("is_final") is False:
-            raise DataContractError("FINAL-P0-03: 未完成的 Mark 价格记录不得用于正式费用计算")
+        raw_dt = record.get("data_type")
+        if raw_dt is None or str(raw_dt).strip().lower() != "mark_price":
+            raise DataContractError(
+                f"FINAL-P0-03: 正式 Mark 价格证据必须显式提供 data_type='mark_price'，收到 {raw_dt!r}"
+            )
+        if record.get("is_final") is not True:
+            raise DataContractError(
+                f"FINAL-P0-03: 正式 Mark 价格证据必须显式提供 is_final=True，收到 {record.get('is_final')!r}"
+            )
+        if "content_hash" in record and not str(record.get("content_hash") or "").strip():
+            raise DataContractError("FINAL-P0-03: Mark 价格记录 content_hash 不得为空")
+        for req_key in ("exchange", "market_type", "symbol"):
+            if not str(record.get(req_key) or "").strip():
+                raise DataContractError(f"FINAL-P0-03: Mark 价格记录缺少有效 {req_key}")
         rev_id = str(record.get("revision_id") or "").strip()
         if not rev_id:
             raise DataContractError("FINAL-P0-03: 正式 Mark 价格记录必须提供真实非空 revision_id")
@@ -644,13 +654,15 @@ class FundingCashflowCalculator:
 
         if cross_chain:
             if same_economic_content:
-                # FINAL-P0-03-B: 经济内容相同但存在更高权威顺序时，更新已应用顺序以拦截后续迟到旧修订
+                # FINAL-P0-03-A/B: 经济内容相同但存在更高权威顺序时，先校验联合价格不回退再更新，且返回对象与 _applied[key] 一致
                 if (
                     prev.economic_revision_num is not None
                     and res.economic_revision_num is not None
                     and res.economic_revision_num > prev.economic_revision_num
                 ):
+                    _check_joint_price_regression(1)
                     self._applied[key] = res
+                    return res, Decimal("0")
                 return prev, Decimal("0")
             if prev.economic_revision_num is not None and res.economic_revision_num is not None:
                 if res.economic_revision_num < prev.economic_revision_num:

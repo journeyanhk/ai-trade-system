@@ -38,6 +38,7 @@ def test_p25_wire_02_future_price_visibility_blocks_early_accounting() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     px = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10000"), "close_time": t0,
         "available_time": t0 + timedelta(seconds=30), "received_time": t0 + timedelta(seconds=30),
         "data_version": "v1", "revision_id": "mark:v1",
@@ -58,11 +59,13 @@ def test_p25_wire_03_funding_v2_must_not_revert_price_v2_to_v1() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     px_v1 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10000"), "close_time": t0, "available_time": t0 + timedelta(seconds=2),
         "data_version": "v1", "revision_id": "mark:v1",
     })
     px_v2 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10100"), "close_time": t0, "available_time": t0 + timedelta(seconds=10),
         "data_version": "v2", "revision_id": "mark:v2",
     })

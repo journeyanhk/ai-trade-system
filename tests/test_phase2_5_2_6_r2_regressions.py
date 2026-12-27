@@ -59,11 +59,13 @@ def test_r2_fail_02_f2p1_to_f1p2_joint_conflict() -> None:
     t0 = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
     px_v1 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10000"), "close_time": t0, "available_time": t0 + timedelta(seconds=2),
         "data_version": "v1", "revision_id": "mark:v1",
     })
     px_v2 = SettlementPriceEvidence.from_mark_price_record({
         "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+        "data_type": "mark_price", "is_final": True,
         "mark_price": Decimal("10100"), "close_time": t0, "available_time": t0 + timedelta(seconds=10),
         "data_version": "v2", "revision_id": "mark:v2",
     })
