@@ -247,7 +247,7 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
         outcomes_lock = threading.Lock()
 
         def _try_reserve(idx: int) -> None:
-            local_mgr = DatabaseManager(pg_url)
+            local_mgr = DatabaseManager(eph_pg_url)
             try:
                 barrier.wait(timeout=10)
                 with local_mgr.session() as local_db:
@@ -276,7 +276,7 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
         t2.join(timeout=15)
         assert not t1.is_alive() and not t2.is_alive()
         assert sorted(outcomes) == ["EXHAUSTED", "OK"]
-        verify_mgr = DatabaseManager(pg_url)
+        verify_mgr = DatabaseManager(eph_pg_url)
         try:
             with verify_mgr.session() as db:
                 st_after = AIBudgetService.get_status(db, budget_cfg, empty_month)
