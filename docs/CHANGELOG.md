@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.0-rc] - 2026-12-30 (PHASE 2 最终综合验收与发布准备，未打标/未合并)
+- **PHASE 2.7 R7 独立审批通过**：`811eae9b44ee298f99291816d0de3424ea00aa77`（CI Run `52676585600`）获 `APPROVED WITH NON-BLOCKING COMMENTS`。
+- **82 项验收矩阵语义终校**：修正 `DSV-04/14/30`、`DSV-R1-06/07/08`、`DSV-R2-01`、`DSV-R2-04` 语义与引用（`valid_refs=108`，`missing_refs=0`，`PARTIAL=['DSV-26', 'DSV-R2-04']`，`NOT_IMPLEMENTED=['DSV-27']`）。
+- 新增 `docs/PHASE2_FINAL_ACCEPTANCE.md` 与 `docs/PHASE2_TECHNICAL_DEBT.md`；同步 `PROGRESS.md`、`DEVELOPMENT_PLAN.md`、`HANDOVER.md`、`TEST_REPORT.md` 与 `CHANGELOG.md`。无任何生产代码变更。
+
 ## [0.2.7-r7] - 2026-12-30 (PHASE 2.7 R7 验收追溯矩阵恢复与判别性测试闭环)
 - **工作包 A**：新增 `scripts/verify_phase2_7_matrix.py` 校验 `.venv/bin/pytest --collect-only -q tests/test_phase2_7*.py`；全面恢复 `docs/PHASE2_7_DATASET_VERSIONING.md` 82 项原始编号语义与真实 Node ID（`valid_refs=105`，`missing_refs=0`）。
 - **工作包 B**：新增 `tests/test_phase2_7_r7_concurrency_and_lineage.py`（读完 `A1` 后暂停原生交叉禁 `A1+B2`、真实双派生并发新血缘、同修订异 `received_time` 物理 Parquet 核验、`DSV-R1-02` 负向断言）与 `tests/test_phase2_7_r7_repro_and_pit_order.py`（新解释器全字段扩展复现、Funding/Mark 真实历史 PIT 顺序 `08:00:10/15/25` 与独立顺序均收敛 `-2.02`）。
