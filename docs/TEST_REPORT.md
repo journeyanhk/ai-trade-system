@@ -1,5 +1,18 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 R5 — QUALITY EVIDENCE IDENTITY 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`30a5d012e25ad57f8e0a8642496e82ab96e6c12f`（CI Run `52114397546`）
+- **前置失败回归**：`tests/test_phase2_7_r5_regressions.py`（修复前 **`2 failed in 1.31s`** → 修复后全部通过，红绿 Blob 一致）
+- **R5 专项集成验收**：`tests/test_phase2_7_r5_acceptance.py`（`3 passed`：R3 Manifest 兼容、双原生序列并发、跨模块质量摘要与新解释器复现）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`344 passed, 0 failed, 0 skipped`**（耗时 `37.16s`，`98 warnings`）
+- **总覆盖率**：**`TOTAL 7967 765 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.7 R4 — MINIMAL PRODUCTION PATCH 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

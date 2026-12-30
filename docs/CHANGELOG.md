@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r5] - 2026-12-30 (PHASE 2.7 R5 质量输入证据身份与兼容闭环)
+- **`P0-B`**：`data/validation/models.py` 新增共享 `compute_quality_input_evidence_digest()`；`DataQualityMonitor.evaluate_partition_from_store()` 与 `quality_reports.input_evidence_digest` 独立持久化实际评估输入 SHA-256；`DatasetService` 冻结时独立重算并强制比对（`VERIFIED_PIT`），彻底拦截缺失槽补录与同事件更早 Observation 导致的等计数异集合误绑定。
+- **`P1-B`**：`QualityReportBinding.to_canonical_dict()` 在 `input_evidence_digest is None` 时省略该键以无损兼容 R3 历史 Manifest 摘要；新增双原生序列并发、R3 Manifest 兼容及新解释器全模块复现验收；单次全量 **`344 passed, 0 failed, 0 skipped`（`37.16s`，`TOTAL 7967 765 90%`）**。
+
 ## [0.2.7-r4] - 2026-12-27 (PHASE 2.7 R4 最小生产补丁与集成证据)
 - **`P0-A`**：`PlatformDataService.create_dataset_research_view()` 禁止调用方自选高权限角色（仅允许普通研究角色）；冻结阶段校验声明区域与市场 Store 实际注册区域一致（受控允许 `LIVE_OBSERVATION` 的 `snapshot` 资源归档至 `HISTORICAL_RESEARCH`）。
 - **`P0-B`**：`QualityReportBinding` 新增 `input_evidence_digest`；按 `OBSERVED_AS_OF`/`MARKET_AS_OF` 区分可见性截止判断；核验 `VERIFIED_PIT` 报告 `revision_count` 与冻结实际修订计数一致（拒绝 `Q1` 覆盖早于截止补录的 `v2`）。

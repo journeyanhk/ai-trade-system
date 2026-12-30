@@ -2,7 +2,7 @@
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase2-data-center`
-- **R4 唯一固定基线**：`c428a39fc7f5cbeb6318667d6d858e57dd4ebab7`（CI Run `52111690156`）
+- **R5 唯一固定基线**：`30a5d012e25ad57f8e0a8642496e82ab96e6c12f`（CI Run `52114397546`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**未标记为 APPROVED，未进入 PHASE 3**）
 
 ## 一、Manifest 结构与权威来源
@@ -41,11 +41,11 @@
 - `PlatformDataService.initialize_from_runtime()` 支持启动期绑定受信任 `dataset_service`；`create_dataset_research_view()` 已移除外部传入 `dataset_service` 参数，未绑定时抛 `DataServiceUnavailableError`。
 - `HoldoutAccessAuditor` 在独立短事务中记录真实系统 UTC `request_time` 与单独的 `simulated_decision_time`；业务事务回滚不丢失审计；真实 SQLite `BEFORE INSERT TRIGGER` 故障时 Fail-Closed 阻断任何受保护数据返回。
 
-## 八、R3 & R4 收口强化摘要
-- **`P0-A`（可信研究主体与来源区域）**：`PlatformDataService.initialize_from_runtime()` 支持启动期绑定受信任 `dataset_service`；`create_dataset_research_view()` 禁止外部注入服务并禁止普通研究消费者声明 `SYSTEM_CORE`/`HUMAN_ADMIN`/`VALIDATION_RUNNER`（未绑定时抛 `DataServiceUnavailableError`）；冻结校验声明区域与市场 Store 实际注册区域一致（仅受控允许 `LIVE_OBSERVATION` 的 `snapshot` 资源归档至 `HISTORICAL_RESEARCH`）。
-- **`P0-B`（质量输入证据与模式语义）**：`QualityReportBinding` 新增 `input_evidence_digest`；冻结阶段按查询模式核验（`OBSERVED_AS_OF` 校验 `max(available_time, received_time)`，`MARKET_AS_OF` 校验 `source_publish_time`），并校验 `VERIFIED_PIT` 报告 `revision_count` 与冻结实际修订计数一致（拒绝 `08:05` 旧 `Q1` 覆盖 `08:04` 补录 `v2`）；存在质量绑定但 `quality_store=None` 时拒绝跳过验证。
+## 八、R3 / R4 / R5 收口强化摘要
+- **`P0-A`（已 CLOSED）**：`PlatformDataService.initialize_from_runtime()` 支持启动期绑定受信任 `dataset_service`；`create_dataset_research_view()` 禁止外部注入服务并禁止普通研究消费者声明 `SYSTEM_CORE`/`HUMAN_ADMIN`/`VALIDATION_RUNNER`（未绑定时抛 `DataServiceUnavailableError`）；冻结校验声明区域与市场 Store 实际注册区域一致（仅受控允许 `LIVE_OBSERVATION` 的 `snapshot` 资源归档至 `HISTORICAL_RESEARCH`）。
+- **`P0-B`（R5 真实输入摘要闭环）**：`data/validation/models.py` 提供共享确定性 `compute_quality_input_evidence_digest()`；`DataQualityMonitor.evaluate_partition_from_store()` 独立计算并持久化 `quality_reports.input_evidence_digest`；`DatasetService` 使用**同一函数**根据实际冻结输入重算 `frozen_ev_digest`，`VERIFIED_PIT` 强制双方非空且严格相等（彻底拦截缺失槽补录与同事件更早 Observation 导致同 `revision_count` 不同输入集合的误绑定）。
 - **`P0-C`（已 CLOSED）**：`query_bound_universe_as_of()` 缺省 `decision_time=None` 回落至 `as_of_time`（再取冻结上限 `min`），并在冻结阶段执行 `verify_version_integrity()`。
-- **`P1-B`**：零候选无法归属已提交 Parquet 文件时抛 `DataContractError`（严禁静默写入 `file_path=None`）；多文件歧义拒绝静默回退。
+- **`P1-B`**：`QualityReportBinding.to_canonical_dict()` 在 `input_evidence_digest is None` 时省略该键以无损兼容 R3 历史 Manifest 摘要；零候选无法归属已提交 Parquet 文件时抛 `DataContractError`。
 
 ## 九、DSV 验收状态诚实映射
 | 范围 | 状态 | 说明 |
@@ -53,7 +53,7 @@
 | `DSV-01`~`DSV-25`, `DSV-28`~`DSV-32` | `INTEGRATION_VERIFIED` / `PASS` | `tests/test_phase2_7_dataset_versioning.py` |
 | `DSV-26`, `DSV-27` | `PARTIAL` / `NOT_IMPLEMENTED` | 延迟模型元数据隔离已验证，`EXPLORATORY_ESTIMATED` 严格回放未实现并保守拒绝 |
 | `DSV-R1-01`~`03`, `DSV-R1-09`~`25` | `INTEGRATION_VERIFIED` / `PASS` | `r1_regressions` + `r1_acceptance` |
-| `DSV-R2-01`, `02`, `03`, `05`, `06`, `09`, `10`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18` | `INTEGRATION_VERIFIED` / `PASS` | `r2`/`r3`/`r4` 回归与验收（含双进程 A 崩溃 B 恢复与 `MARKET_AS_OF` 质量绑定） |
+| `DSV-R2-01`, `02`, `03`, `05`, `06`, `09`, `10`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18`, `22`, `23` | `INTEGRATION_VERIFIED` / `PASS` | `r2`/`r3`/`r4`/`r5` 回归与验收（含 R5 独立 `input_evidence_digest`、双原生序列并发、R3 Manifest 兼容、新解释器全模块复现） |
 | `DSV-R2-07`（双派生水位重试） | `MOCK_VERIFIED` | `test_dsv_r2_07_derived_watermark_detects_concurrent_update_and_retries`（使用 patch 控制水位序列） |
 | 实网长期运行 / 历史全量归档 / 百万根压测 | `NOT_RUN` | 保持 `LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED` |
 
