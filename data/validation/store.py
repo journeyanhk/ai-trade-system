@@ -51,6 +51,7 @@ class DataQualityStore:
                     "threshold_policy_digest",
                     "coverage_status",
                     "coverage_verified",
+                    "input_evidence_digest",
                 }
                 missing_cols = sorted(req_qr_cols - qr_cols)
                 if missing_cols:
@@ -121,9 +122,6 @@ class DataQualityStore:
                     ON quality_anomalies(symbol, anomaly_type, severity, event_time);
                 """
             )
-            cur_qr_cols = {r[1] for r in con.execute("PRAGMA table_info(quality_reports)").fetchall()}
-            if "input_evidence_digest" not in cur_qr_cols:
-                con.execute("ALTER TABLE quality_reports ADD COLUMN input_evidence_digest TEXT NOT NULL DEFAULT ''")
             con.commit()
         finally:
             con.close()

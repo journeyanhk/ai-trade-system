@@ -119,7 +119,7 @@ class DatasetService:
         data_zone: DataZone,
         data_qualification: DataQualification,
         specs: Sequence[DatasetSeriesSpec],
-    ) -> QualityReportBinding:
+    ) -> tuple[QualityReportBinding, Any]:
         """P27-P0-04: 严格核验质量报告市场身份、窗口、查询模式、可信区域及知识截止。"""
         if self.quality_store is None:
             raise DataContractError("PHASE 2.7: 未配置 quality_store，无法校验质量报告绑定")
@@ -171,28 +171,31 @@ class DatasetService:
                 f"DSV-R1-14: 质量报告 {report_id!r} 知识截止 {rep.effective_cutoff.isoformat()} "
                 f"晚于冻结截止 {eff_cutoff.isoformat()}，拒绝绑定未来评估输入"
             )
-        return QualityReportBinding(
-            report_id=rep.report_id,
-            report_content_digest=rep.report_content_digest,
-            detector_version=rep.detector_version,
-            threshold_policy_digest=rep.threshold_policy_digest,
-            quality_status=rep.status.value,
-            coverage_status=rep.coverage_status,
-            coverage_verified=bool(rep.coverage_verified),
-            exchange=rep.exchange,
-            market_type=rep.market_type,
-            symbol=rep.symbol,
-            data_type=rep.data_type,
-            timeframe=rep.timeframe,
-            window_start=rep.window_start,
-            window_end=rep.window_end,
-            completeness_ratio=rep.completeness_ratio,
-            missing_slots=rep.missing_slots,
-            critical_count=rep.critical_count,
-            warning_count=rep.warning_count,
-            query_mode=rep.query_mode,
-            trusted_data_zone=rep.trusted_data_zone,
-            effective_cutoff=rep.effective_cutoff,
+        return (
+            QualityReportBinding(
+                report_id=rep.report_id,
+                report_content_digest=rep.report_content_digest,
+                detector_version=rep.detector_version,
+                threshold_policy_digest=rep.threshold_policy_digest,
+                quality_status=rep.status.value,
+                coverage_status=rep.coverage_status,
+                coverage_verified=bool(rep.coverage_verified),
+                exchange=rep.exchange,
+                market_type=rep.market_type,
+                symbol=rep.symbol,
+                data_type=rep.data_type,
+                timeframe=rep.timeframe,
+                window_start=rep.window_start,
+                window_end=rep.window_end,
+                completeness_ratio=rep.completeness_ratio,
+                missing_slots=rep.missing_slots,
+                critical_count=rep.critical_count,
+                warning_count=rep.warning_count,
+                query_mode=rep.query_mode,
+                trusted_data_zone=rep.trusted_data_zone,
+                effective_cutoff=rep.effective_cutoff,
+            ),
+            rep,
         )
 
     def _validate_and_resolve_derived_key(
@@ -625,7 +628,7 @@ class DatasetService:
 
                 q_bindings_list: list[QualityReportBinding] = []
                 for rid in quality_report_ids:
-                    q = self._validate_quality_binding(
+                    q, q_rep = self._validate_quality_binding(
                         report_id=rid,
                         window_start=ws,
                         window_end=we,
@@ -661,10 +664,9 @@ class DatasetService:
                                         f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
                                         f"早于冻结修订 {mr.revision_id!r} source_publish_time {mr.source_publish_time.isoformat()}"
                                     )
-                    # R5 P0-B: 使用与 DataQualityMonitor 完全相同的规范化函数独立比对输入证据集合 SHA-256
+                    # R5/R6 P0-B: 复用单次读取的不可变质量报告，使用与 DataQualityMonitor 完全相同的规范化函数独立比对输入证据集合 SHA-256
                     from data.validation.models import compute_quality_input_evidence_digest
 
-                    q_rep = self.quality_store.get_report(rid) if self.quality_store is not None else None
                     frozen_ev_digest = compute_quality_input_evidence_digest(
                         [
                             {
@@ -688,8 +690,8 @@ class DatasetService:
                         origin_type="EXCHANGE_NATIVE",
                         query_mode=query_mode.value,
                     )
-                    if q_rep is not None and data_qualification == DataQualification.VERIFIED_PIT:
-                        if not q_rep.input_evidence_digest:
+                    if data_qualification == DataQualification.VERIFIED_PIT:
+                        if q_rep is None or not q_rep.input_evidence_digest:
                             raise DataContractError(
                                 f"DSV-R5-P0-B: VERIFIED_PIT 质量报告 {q.report_id!r} 缺少独立生成的 input_evidence_digest"
                             )
