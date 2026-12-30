@@ -1,6 +1,13 @@
-# HANDOVER.md — PHASE 1 最终验收交接文档
+# HANDOVER.md — PHASE 1 & PHASE 2 最终验收交接文档
 
-## 1. 最终验收基线
+## 0. PHASE 2 最终综合验收基线（当前最新）
+- **开发分支**：`feature/phase2-data-center`（基线 `main` = `ad4ad3ec0d176aea308f90c1b10f3e941d7a34eb` / `v0.1.0`）
+- **最终验收 Commit ID**：`811eae9b44ee298f99291816d0de3424ea00aa77`
+- **GitHub Actions Run ID**：`52676585600`（`unit-and-sqlite-tests` / `postgres-16-integration` / `docker-compose-verification` 全部 `SUCCESS`）
+- **独立审查结论**：PHASE 2.1–2.7 全部 **`APPROVED WITH NON-BLOCKING COMMENTS`**，详见 [PHASE2_FINAL_ACCEPTANCE.md](PHASE2_FINAL_ACCEPTANCE.md) 与 [PHASE2_TECHNICAL_DEBT.md](PHASE2_TECHNICAL_DEBT.md)
+- **待负责人审批动作**：创建/审批合并 PR（`main <- feature/phase2-data-center`），授权后创建 `v0.2.0` Tag & Release，随后方可单独授权启动 PHASE 3。
+
+## 1. PHASE 1 历史验收基线
 - **审查分支**：`fix/phase1-review`
 - **最终审查 Commit ID**：`59bcd61f0f8f8931926cf982c12a27d6eef195d2`
 - **GitHub Actions Run ID**：`51044036770`（`unit-and-sqlite-tests` / `postgres-16-integration` / `docker-compose-verification` 全部 `SUCCESS`）

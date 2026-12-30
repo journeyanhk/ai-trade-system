@@ -142,7 +142,7 @@ def test_15_unauthorized_modifications_and_holdout_blocked():
 def test_duckdb_and_parquet_contract(tmp_path: Path):
     store = DuckDBParquetStore(tmp_path / "test.duckdb", tmp_path / "parquet")
     now = datetime(2026, 12, 22, 8, 0, 0, tzinfo=timezone.utc)
-    p = store.write_ohlcv_parquet(
+    p = store.write_test_fixture_parquet(
         exchange="binance",
         market_type="spot",
         symbol="BTCUSDT",
