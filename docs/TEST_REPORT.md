@@ -1,5 +1,15 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 3 R1 — Market Hunter 正确性、证据绑定与 AI 预算事务安全
+
+- **分支**：`feature/phase3-market-hunter`（基线 `4eb0327ad9f31c8bb5f5fbad410ae82e100e64f3`）
+- **前置失败回归**：`tests/test_phase3_r1_regressions.py`（修复前 `4 failed in 1.49s` → 修复后 `4 passed`）
+- **专项验收**：`tests/test_phase3_r1_acceptance.py`（`5 passed in 1.69s`，含全新解释器复现）
+- **单次全量非 PG 测试**：**`372 passed, 0 failed, 0 skipped`**（`42.53s`，`101 warnings`）
+- **总覆盖率**：**`TOTAL 8529 797 91%`**
+
+---
+
 ## PHASE 2 FINAL ACCEPTANCE — 82 项语义校正与发布准备
 
 - **最终验收基线**：`811eae9b44ee298f99291816d0de3424ea00aa77`（CI Run `52676585600`，3/3 Jobs `success`）

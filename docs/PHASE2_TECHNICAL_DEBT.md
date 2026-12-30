@@ -4,7 +4,7 @@
 
 | 编号 | 技术债事项 | 当前状态 | 已存在的保护 | 剩余风险 | 最迟解决阶段 | 是否阻断 PHASE 3 只读研究 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| TD-02 | AI 首月空预算行并发预占保护 | OPEN（PHASE 1 遗留） | 已有预算检查与超限停用框架 | 空月份无行时多连接并发可能双批超额 | **PHASE 3 首次接入任何付费 LLM 前** | 阻断付费 LLM 接入，不阻断只读数据研究 |
+| TD-02 | AI 首月空预算行并发预占保护 | **CLOSED（PG16 并发已验）** | `ai_budget_month_locks` 单行锁 + 统一锁顺序（`month_lock -> reservation`）+ PG16 双连接 `$30+$30` 与 `reserve-vs-settle` 交叉验证 | 跨进程 `max_calls_per_task` 持久化限流待多 Agent 并发前完成 | **PHASE 3 首次接入任何付费 LLM 前** | 已闭环（仅限离线/单机） |
 | TD-P3-AUTH | 正式研究运行时可信身份绑定 | PARTIAL | `PlatformDataService.create_dataset_research_view()` 禁止自选高权限角色与外部注入 | 仍依赖进程内调用方传入普通角色身份，缺少独立凭据签发绑定 | **PHASE 3 正式接入多 Agent 研究任务前** | 建议优先收口，不阻断受控单任务开发 |
 | TD-03 / TD-P2-AUDIT | 正式封存允许接口（`ALLOW`）与全部管理操作统一独立审计 | PARTIAL | 正式生产封存永久关闭；拒绝路径（`DENY`）独立短事务审计 + Trigger Fail-Closed | 受控封存验证开放时，摘要 `ALLOW` 与全部管理操作尚未完全统一审计 | **PHASE 6 正式开放独立封存测试前** | 否（生产封存保持关闭） |
 | TD-04 / TD-P2-MIG | 真实大型历史数据库升级迁移与复杂状态灾备恢复 | OPEN | 旧版单主键质量表、缺列质量报告、缺失 Journal 重建均明确抛 `MIGRATION_REQUIRED` / 阻断 | 缺乏真实大型多版本历史数据库自动化 DDL 升级脚本与演练 | **正式生产长期部署前** | 否 |

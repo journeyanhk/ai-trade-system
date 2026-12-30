@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.1-dev] - 2026-12-30 (PHASE 3 R1 正确性、证据绑定与 AI 预算事务安全整改)
+- **`P3-P0-01/02`**：`agents/hunter/scanner.py` 按完整系列身份分组并保留 `(exchange, market_type, symbol)` 资产池资格；`PRICE_JUMP` 强制连续时槽；排除自身成交量基准并记录窗口与样本数；非 `8h` Funding 明确标记未支持；区分 `INSUFFICIENT_DATA` 与 `NO_ANOMALIES`。
+- **`P3-P0-03`**：`agents/budget.py` 全部写入口统一 `month_lock -> reservation` 锁顺序；新增 `BILLING_UNKNOWN` 保留与 `idempotency_key`（Alembic 迁移 `b2c3d4e5f608`）；`agents/gateway.py` 新增 `call_with_isolated_tx()` 三段式独立短事务；PG16 新增 `reserve-vs-settle` 并发交叉测试。
+- **`P3-P1-01/02/03/04`**：禁止跨资产证据冒充、严格 Pydantic 输出 Schema（禁交易字段）、统一失败持久化与稳定 `error_code`、`MarketHunterService.from_runtime()`、`HunterRunStore` 摘要完整性校验与禁同 `run_id` 覆盖；单次全量 **`372 passed, 0 failed, 0 skipped`（`42.53s`，`TOTAL 8529 797 91%`）**。
+
 ## [0.3.0-dev] - 2026-12-30 (PHASE 3 Market Hunter & 统一 AI 网关)
 - **`TD-02`**：新增 `ai_budget_month_locks` 表与 Alembic 迁移 `a1b2c3d4e5f7`；`AIBudgetService.reserve_budget()` 修复空月份并发竞态，并在 `tests/test_postgres_integration.py` 增加真实 PG16 双连接 `$30+$30` vs `$50` 并发测试。
 - 新增 `agents/gateway.py`（模型路由、`max_calls_per_task` 防死循环、原子预算预占/结算/释放、确定性 `OfflineMockProvider`）。

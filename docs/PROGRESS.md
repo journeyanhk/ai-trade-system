@@ -13,5 +13,5 @@
 | **PHASE 2.6**：数据质量及异常监控 | **APPROVED WITH NON-BLOCKING COMMENTS (`7003a41`)** | 2026-12-27 | 独立审查正式结束，CI Run `52060867672` 全绿 |
 | **PHASE 2.7**：数据版本、快照及查询服务 | **APPROVED WITH NON-BLOCKING COMMENTS (`811eae9`)** | 2026-12-30 | CI Run `52676585600` 全绿，`358 passed`（91%）；82 项矩阵 `valid_refs=108` / `missing_refs=0` |
 | **PHASE 2 总体验收**：数据中心发布准备 | **PR #2 已合并 (`c0cf98b`)** | 2026-12-30 | `feature/phase2-data-center` 已合并入 `main` |
-| **PHASE 3**：Market Hunter（统一 AI 网关与每日异常发现） | **首版实现已提交（待独立审查）** | 2026-12-30 | `feature/phase3-market-hunter`：完成 `TD-02` 空月份锁表与 PG16 并发测试、统一 AI 网关（离线 Mock）、确定性异常扫描与只读 `MarketHunterService`，单次全量 `363 passed`（91%） |
+| **PHASE 3**：Market Hunter（统一 AI 网关与每日异常发现） | **已完成 R1 整改（待独立增量审查）** | 2026-12-30 | `feature/phase3-market-hunter`：完整系列身份、连续时槽、跨资产证据拦截、AI 预算统一锁顺序+三段式事务+`BILLING_UNKNOWN`+`idempotency_key`（`b2c3d4e5f608`）、报告摘要完整性校验，单次全量 `372 passed`（91%） |
 | PHASE 4–13 | 未开始 | — | 遵循分阶段人工审批纪律 |
