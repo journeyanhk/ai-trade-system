@@ -278,7 +278,7 @@ class QualityReportBinding:
             object.__setattr__(self, "effective_cutoff", require_utc(self.effective_cutoff, "effective_cutoff"))
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "report_id": self.report_id,
             "report_content_digest": self.report_content_digest,
             "detector_version": self.detector_version,
@@ -300,8 +300,11 @@ class QualityReportBinding:
             "query_mode": self.query_mode,
             "trusted_data_zone": self.trusted_data_zone,
             "effective_cutoff": self.effective_cutoff,
-            "input_evidence_digest": self.input_evidence_digest,
         }
+        # R5 P1-B: 兼容 R3 历史 Manifest（无 input_evidence_digest 键时保持原规范序列化摘要不变）
+        if self.input_evidence_digest is not None:
+            d["input_evidence_digest"] = self.input_evidence_digest
+        return d
 
 
 @dataclass(frozen=True)

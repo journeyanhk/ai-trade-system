@@ -92,7 +92,8 @@ class DataQualityStore:
                     trusted_data_zone TEXT,
                     threshold_policy_digest TEXT NOT NULL DEFAULT '',
                     coverage_status TEXT NOT NULL DEFAULT 'VERIFIED',
-                    coverage_verified INTEGER NOT NULL DEFAULT 1
+                    coverage_verified INTEGER NOT NULL DEFAULT 1,
+                    input_evidence_digest TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_qr_lookup
                     ON quality_reports(exchange, market_type, symbol, data_type, timeframe, evaluated_at);
@@ -120,6 +121,9 @@ class DataQualityStore:
                     ON quality_anomalies(symbol, anomaly_type, severity, event_time);
                 """
             )
+            cur_qr_cols = {r[1] for r in con.execute("PRAGMA table_info(quality_reports)").fetchall()}
+            if "input_evidence_digest" not in cur_qr_cols:
+                con.execute("ALTER TABLE quality_reports ADD COLUMN input_evidence_digest TEXT NOT NULL DEFAULT ''")
             con.commit()
         finally:
             con.close()
@@ -158,6 +162,7 @@ class DataQualityStore:
             str(report.threshold_policy_digest),
             str(report.coverage_status),
             1 if report.coverage_verified else 0,
+            str(report.input_evidence_digest or ""),
         )
 
     def record_report(self, report: DataQualityReport) -> None:
@@ -175,7 +180,7 @@ class DataQualityStore:
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
                        report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
-                       coverage_status, coverage_verified
+                       coverage_status, coverage_verified, input_evidence_digest
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report.report_id],
@@ -198,8 +203,8 @@ class DataQualityStore:
                  theoretical_slots, due_slots, pending_slots, detector_version,
                  decision_time, research_as_of, data_cutoff, effective_cutoff,
                  report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
-                 coverage_status, coverage_verified)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 coverage_status, coverage_verified, input_evidence_digest)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [report.report_id, *row_tuple],
             )
@@ -248,7 +253,7 @@ class DataQualityStore:
                        theoretical_slots, due_slots, pending_slots, detector_version,
                        decision_time, research_as_of, data_cutoff, effective_cutoff,
                        report_content_digest, query_mode, trusted_data_zone, threshold_policy_digest,
-                       coverage_status, coverage_verified
+                       coverage_status, coverage_verified, input_evidence_digest
                 FROM quality_reports WHERE report_id = ?
                 """,
                 [report_id],
@@ -316,6 +321,7 @@ class DataQualityStore:
                 threshold_policy_digest=str(r[30] or ""),
                 coverage_status=str(r[31] or "VERIFIED"),
                 coverage_verified=bool(int(r[32])),
+                input_evidence_digest=str(r[33] or ""),
             )
             persisted_digest = str(r[27] or "").strip()
             if not persisted_digest or loaded.report_content_digest != persisted_digest:

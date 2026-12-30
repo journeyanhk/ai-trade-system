@@ -16,6 +16,7 @@ from data.validation.models import (
     DataAnomalyEvent,
     DataQualityReport,
     DataQualityStatus,
+    compute_quality_input_evidence_digest,
     require_utc,
 )
 
@@ -809,6 +810,16 @@ class DataQualityMonitor:
         )
         # P26-P1-02: 实际执行时间 evaluated_at 默认使用真实 utc_now，与历史 decision_time 分离
         actual_eval_at = evaluated_at if evaluated_at is not None else datetime.now(timezone.utc)
+        ev_digest = compute_quality_input_evidence_digest(
+            rows,
+            exchange=exchange,
+            market_type=market_type,
+            symbol=symbol,
+            data_type=data_type,
+            timeframe=timeframe,
+            origin_type="EXCHANGE_NATIVE",
+            query_mode=mode.value,
+        )
         report = self.evaluate_series(
             exchange=exchange,
             market_type=market_type,
@@ -825,6 +836,9 @@ class DataQualityMonitor:
             query_mode=mode.value,
             trusted_data_zone=trusted_zone_enum.value,
         )
+        from dataclasses import replace
+
+        report = replace(report, input_evidence_digest=ev_digest)
         if quality_store is not None:
             quality_store.record_report(report)
         return report

@@ -3,18 +3,95 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
+from typing import Any, Mapping, Sequence
 
-from data.contracts import DataContractError
+from data.contracts import DataContractError, parse_data_version_num
 
 
 def require_utc(dt: datetime, field_name: str) -> datetime:
     if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
         raise DataContractError(f"PHASE 2.6: 时间字段 {field_name!r} 必须为带时区 UTC datetime")
     return dt.astimezone(timezone.utc)
+
+
+def _iso_us(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return require_utc(val, "timestamp").isoformat(timespec="microseconds")
+    return require_utc(datetime.fromisoformat(str(val)), "timestamp").isoformat(timespec="microseconds")
+
+
+def compute_quality_input_evidence_digest(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    exchange: str,
+    market_type: str,
+    symbol: str,
+    data_type: str,
+    timeframe: str,
+    origin_type: str = "EXCHANGE_NATIVE",
+    query_mode: str = "",
+) -> str:
+    """R5 P0-B: 确定性规范化质量评估输入证据集合 SHA-256（供 DataQualityMonitor 与 DatasetService 共用）。"""
+    ex = exchange.strip().lower()
+    mt = market_type.strip().lower()
+    sym = symbol.strip().upper()
+    dt_name = data_type.strip().lower()
+    tf = timeframe.strip()
+    orig = origin_type.strip().upper()
+    qm = query_mode.strip().upper()
+
+    norm_items: list[dict[str, Any]] = []
+    for r in records:
+        sub = str(r.get("rate_kind") or r.get("subtype") or "").strip().upper() if dt_name == "funding_rate" else ""
+        raw_v = r.get("data_version_num")
+        vnum = int(raw_v) if raw_v is not None else parse_data_version_num(str(r.get("data_version") or "v1"))
+        norm_items.append(
+            {
+                "exchange": ex,
+                "market_type": mt,
+                "symbol": sym,
+                "data_type": dt_name,
+                "timeframe": tf,
+                "origin_type": orig,
+                "query_mode": qm,
+                "event_time": _iso_us(r.get("event_time")),
+                "subtype": sub,
+                "data_version_num": vnum,
+                "revision_id": str(r.get("revision_id") or ""),
+                "content_hash": str(r.get("content_hash") or ""),
+                "availability_basis": str(r.get("availability_basis") or ""),
+                "available_time": _iso_us(r.get("available_time")),
+                "received_time": _iso_us(r.get("received_time")),
+                "source_publish_time": _iso_us(r.get("source_publish_time")),
+            }
+        )
+    encoded_items = sorted(
+        json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for item in norm_items
+    )
+    payload = json.dumps(
+        {
+            "exchange": ex,
+            "market_type": mt,
+            "symbol": sym,
+            "data_type": dt_name,
+            "timeframe": tf,
+            "origin_type": orig,
+            "query_mode": qm,
+            "items": encoded_items,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class AnomalyType(str, Enum):
@@ -124,6 +201,7 @@ class DataQualityReport:
     threshold_policy_digest: str = ""
     coverage_status: str = "VERIFIED"
     coverage_verified: bool = True
+    input_evidence_digest: str = ""
 
     def __post_init__(self) -> None:
         ws = require_utc(self.window_start, "window_start")
@@ -186,6 +264,7 @@ class DataQualityReport:
             self.threshold_policy_digest,
             self.coverage_status,
             str(self.coverage_verified),
+            self.input_evidence_digest,
             ";".join(anom_digest_parts),
         ])
         computed_digest = hashlib.sha256(digest_raw.encode("utf-8")).hexdigest()

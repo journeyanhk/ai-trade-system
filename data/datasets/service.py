@@ -661,33 +661,44 @@ class DatasetService:
                                         f"DSV-R2-12: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
                                         f"早于冻结修订 {mr.revision_id!r} source_publish_time {mr.source_publish_time.isoformat()}"
                                     )
-                    # R4 P0-B / DSV-R2-12: 核对实际冻结输入集合修订数与质量报告一致，并记录输入证据摘要
+                    # R5 P0-B: 使用与 DataQualityMonitor 完全相同的规范化函数独立比对输入证据集合 SHA-256
+                    from data.validation.models import compute_quality_input_evidence_digest
+
                     q_rep = self.quality_store.get_report(rid) if self.quality_store is not None else None
-                    by_slot_vers: dict[tuple[datetime, str], set[int]] = {}
-                    ev_items: list[dict[str, Any]] = []
-                    for mr in q_recs:
-                        by_slot_vers.setdefault((mr.event_time, mr.subtype), set()).add(mr.data_version_num)
-                        ev_items.append(
+                    frozen_ev_digest = compute_quality_input_evidence_digest(
+                        [
                             {
                                 "event_time": mr.event_time,
                                 "subtype": mr.subtype,
                                 "data_version_num": mr.data_version_num,
                                 "revision_id": mr.revision_id,
                                 "content_hash": mr.content_hash,
+                                "availability_basis": mr.availability_basis,
                                 "available_time": mr.available_time,
                                 "received_time": mr.received_time,
+                                "source_publish_time": mr.source_publish_time,
                             }
-                        )
-                    actual_rev_count = sum(max(0, len(vs) - 1) for vs in by_slot_vers.values())
+                            for mr in q_recs
+                        ],
+                        exchange=q.exchange,
+                        market_type=q.market_type,
+                        symbol=q.symbol,
+                        data_type=q.data_type,
+                        timeframe=q.timeframe,
+                        origin_type="EXCHANGE_NATIVE",
+                        query_mode=query_mode.value,
+                    )
                     if q_rep is not None and data_qualification == DataQualification.VERIFIED_PIT:
-                        if q_rep.revision_count != actual_rev_count:
+                        if not q_rep.input_evidence_digest:
                             raise DataContractError(
-                                f"DSV-R2-12: 质量报告 {q.report_id!r} 修订计数 ({q_rep.revision_count}) "
-                                f"与冻结实际修订计数 ({actual_rev_count}) 不一致，拒绝声明完整覆盖"
+                                f"DSV-R5-P0-B: VERIFIED_PIT 质量报告 {q.report_id!r} 缺少独立生成的 input_evidence_digest"
                             )
-                    from data.datasets.models import sha256_hex
-
-                    ev_digest = sha256_hex(canonical_json_bytes(ev_items))
+                        if q_rep.input_evidence_digest != frozen_ev_digest:
+                            raise DataContractError(
+                                f"DSV-R5-P0-B: 质量报告 {q.report_id!r} 实际评估输入摘要 "
+                                f"({q_rep.input_evidence_digest[:12]}) 与冻结输入摘要 ({frozen_ev_digest[:12]}) 不一致"
+                            )
+                    ev_digest = frozen_ev_digest
                     q_bindings_list.append(
                         QualityReportBinding(
                             report_id=q.report_id,
