@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r7] - 2026-12-30 (PHASE 2.7 R7 验收追溯矩阵恢复与判别性测试闭环)
+- **工作包 A**：新增 `scripts/verify_phase2_7_matrix.py` 校验 `.venv/bin/pytest --collect-only -q tests/test_phase2_7*.py`；全面恢复 `docs/PHASE2_7_DATASET_VERSIONING.md` 82 项原始编号语义与真实 Node ID（`valid_refs=105`，`missing_refs=0`）。
+- **工作包 B**：新增 `tests/test_phase2_7_r7_concurrency_and_lineage.py`（读完 `A1` 后暂停原生交叉禁 `A1+B2`、真实双派生并发新血缘、同修订异 `received_time` 物理 Parquet 核验、`DSV-R1-02` 负向断言）与 `tests/test_phase2_7_r7_repro_and_pit_order.py`（新解释器全字段扩展复现、Funding/Mark 真实历史 PIT 顺序 `08:00:10/15/25` 与独立顺序均收敛 `-2.02`）。
+- **工作包 C**：`data/datasets/service.py` 新增最小保守 `P1-03` 守卫（`VERIFIED_PIT` 禁止将存在 `pending_slots > 0` 的较早截止报告当作较晚冻结截止完整覆盖证明）；新增 `tests/test_phase2_7_r7_quality_and_audit.py`（含 `DSV-R2-04` 封存统一拒绝与独立审计）；单次全量 **`358 passed, 0 failed, 0 skipped`（`37.41s`，`TOTAL 7965 753 91%`）**。
+
 ## [0.2.7-r6] - 2026-12-30 (PHASE 2.7 R6 兼容性与全量集成证据收口)
 - **工作包 A**：`data/validation/store.py` 移除静默 `ALTER TABLE quality_reports ADD COLUMN input_evidence_digest` 并将 `"input_evidence_digest"` 纳入 `req_qr_cols`（旧质量库明确抛 `MIGRATION_REQUIRED` 且不清库）；`data/datasets/service.py` 消除 `_freeze_internal()` 二次 `get_report()` 读取并在 `VERIFIED_PIT` 下无条件强制核验 `input_evidence_digest`。
 - **工作包 B**：新增 `tests/test_phase2_7_r6_acceptance.py`（确定性暂停/恢复真实 `_capture_source_watermarks` 双原生并发、真实组件修订 L1→L2 血缘 PIT、重开逐条 Parquet 文件归属、单数据集全模块全新解释器复现）。

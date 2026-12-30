@@ -1,5 +1,21 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 R7 — ACCEPTANCE TRACEABILITY & DISCRIMINATING TESTS 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`f4a16c742b791e98b8ea194258b396dee7da8885`（CI Run `52672547384`）
+- **82 项映射校验**：`scripts/verify_phase2_7_matrix.py`（`collected_nodeids=56`，`matrix_rows=82/82`，`valid_refs=105`，**`missing_refs=0`**，`doc_only_rows=2`，`PARTIAL=['DSV-26']`，`NOT_IMPLEMENTED=['DSV-27', 'DSV-R1-06']`）
+- **前置失败回归（`P1-03`）**：`tests/test_phase2_7_r7_quality_and_audit.py`（修复前 **`1 failed, 1 passed in 0.43s`** → 修复后 **`2 passed in 0.44s`**，红绿 Blob 一致）
+- **新增判别性专项测试**：
+  - `tests/test_phase2_7_r7_concurrency_and_lineage.py`（`4 passed in 0.90s`：原生中途交叉 `A1` 后暂停、真实双派生并发新血缘、同修订异 `received_time` 物理 Parquet 核验、`DSV-R1-02` 负向断言）
+  - `tests/test_phase2_7_r7_repro_and_pit_order.py`（`2 passed in 1.45s`：新解释器全字段扩展复现、Funding/Mark 真实历史 PIT 顺序收敛 `-2.02`）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`358 passed, 0 failed, 0 skipped`**（耗时 `37.41s`，`87 warnings`）
+- **总覆盖率**：**`TOTAL 7965 753 91%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.7 R6 — FINAL COMPATIBILITY & INTEGRATION EVIDENCE CLOSURE 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

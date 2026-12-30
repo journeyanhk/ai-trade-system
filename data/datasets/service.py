@@ -700,6 +700,12 @@ class DatasetService:
                                 f"DSV-R5-P0-B: 质量报告 {q.report_id!r} 实际评估输入摘要 "
                                 f"({q_rep.input_evidence_digest[:12]}) 与冻结输入摘要 ({frozen_ev_digest[:12]}) 不一致"
                             )
+                        # R7 P1-03: 严禁将存在 pending_slots 的较早截止报告当作较晚冻结截止的完整覆盖证明
+                        if q.effective_cutoff is not None and q.effective_cutoff < eff_cutoff and int(getattr(q_rep, "pending_slots", 0)) > 0:
+                            raise DataContractError(
+                                f"P1-03: 质量报告 {q.report_id!r} 截止时间 {q.effective_cutoff.isoformat()} "
+                                f"早于冻结截止 {eff_cutoff.isoformat()} 且存在 pending_slots={q_rep.pending_slots}，不得充当完整质量覆盖证明"
+                            )
                     ev_digest = frozen_ev_digest
                     q_bindings_list.append(
                         QualityReportBinding(
