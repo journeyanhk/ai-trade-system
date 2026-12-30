@@ -219,6 +219,15 @@ class SystemHeartbeat(Base):
     details_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
+class AIBudgetMonthLock(Base):
+    """TD-02: 按计费月稳定的单行锁表，防止空月份无预占记录时的多连接并发竞态。"""
+
+    __tablename__ = "ai_budget_month_locks"
+
+    billing_month: Mapped[str] = mapped_column(String(7), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
+
+
 class AIBudgetReservation(Base):
     __tablename__ = "ai_budget_reservations"
 

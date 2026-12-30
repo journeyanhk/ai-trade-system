@@ -223,3 +223,64 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
         assert report_down.allow_new_risk is False
         assert report_down.risk_reduction_available is False
         assert "database_unavailable" in report_down.degraded_reasons
+
+        # 8. TD-02 / R2-P1-01: 空月份 AI 预算多连接真实并发预占保护（$50 月额度下两个并发 $30 申请只能批准一个）
+        import threading
+        from agents.budget import AIBudgetExhaustedError, AIBudgetService
+        from core.config_schema import AIBudgetConfig
+
+        empty_month = "2099-01"
+        budget_cfg = AIBudgetConfig(
+            monthly_budget_usd=Decimal("50.00"),
+            warning_threshold_ratio=Decimal("0.80"),
+            hard_stop_threshold_ratio=Decimal("1.00"),
+            max_calls_per_task=20,
+            allow_ai_budget_auto_increase=False,
+            model_routing={
+                "simple_task": "low_cost_fast",
+                "complex_research": "high_reasoning",
+                "independent_verification": "strict_reasoning",
+            },
+        )
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+        outcomes_lock = threading.Lock()
+
+        def _try_reserve(idx: int) -> None:
+            local_mgr = DatabaseManager(pg_url)
+            try:
+                barrier.wait(timeout=10)
+                with local_mgr.session() as local_db:
+                    AIBudgetService.reserve_budget(
+                        local_db,
+                        budget_cfg=budget_cfg,
+                        task_type="pg_concurrency_test",
+                        model_tier="low_cost_fast",
+                        estimated_cost_usd=Decimal("30.00"),
+                        trace_id=f"tr_pg_bud_{idx}",
+                        billing_month=empty_month,
+                    )
+                with outcomes_lock:
+                    outcomes.append("OK")
+            except AIBudgetExhaustedError:
+                with outcomes_lock:
+                    outcomes.append("EXHAUSTED")
+            finally:
+                local_mgr.engine.dispose()
+
+        t1 = threading.Thread(target=_try_reserve, args=(1,))
+        t2 = threading.Thread(target=_try_reserve, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert sorted(outcomes) == ["EXHAUSTED", "OK"]
+        verify_mgr = DatabaseManager(pg_url)
+        try:
+            with verify_mgr.session() as db:
+                st_after = AIBudgetService.get_status(db, budget_cfg, empty_month)
+                assert st_after.reserved_usd == Decimal("30.00000000")
+                assert st_after.remaining_usd == Decimal("20.00000000")
+        finally:
+            verify_mgr.engine.dispose()

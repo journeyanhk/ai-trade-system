@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.config_schema import AIBudgetConfig
-from core.models import AIBudgetReservation, AIBudgetUsage
+from core.models import AIBudgetMonthLock, AIBudgetReservation, AIBudgetUsage
 from core.time_utils import to_shanghai, utc_now
 from core.types import new_id, quantize_money
 
@@ -122,13 +122,36 @@ class AIBudgetService:
         est = _validate_non_negative_amount(estimated_cost_usd, field_name="estimated_cost_usd")
         month = billing_month or AIBudgetService.current_billing_month()
 
-        # 事务并发保护：锁定当月已有预占记录（PG 下 FOR UPDATE）
-        if db.bind and db.bind.dialect.name != "sqlite":
+        # TD-02 / R2-P1-01: 确保当月单行锁记录存在并在 PG 下以 FOR UPDATE 串行化预占（修复空月份并发竞态）
+        dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
             db.execute(
-                select(AIBudgetReservation)
-                .where(AIBudgetReservation.billing_month == month)
+                pg_insert(AIBudgetMonthLock)
+                .values(billing_month=month, created_at=utc_now())
+                .on_conflict_do_nothing(index_elements=["billing_month"])
+            )
+            db.execute(
+                select(AIBudgetMonthLock)
+                .where(AIBudgetMonthLock.billing_month == month)
                 .with_for_update()
-            ).scalars().all()
+            ).scalar_one()
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+            db.execute(
+                sqlite_insert(AIBudgetMonthLock)
+                .values(billing_month=month, created_at=utc_now())
+                .on_conflict_do_nothing(index_elements=["billing_month"])
+            )
+        else:
+            existing_lock = db.execute(
+                select(AIBudgetMonthLock).where(AIBudgetMonthLock.billing_month == month)
+            ).scalar_one_or_none()
+            if existing_lock is None:
+                db.add(AIBudgetMonthLock(billing_month=month, created_at=utc_now()))
+                db.flush()
 
         st = AIBudgetService.get_status(db, budget_cfg, month)
         if st.state == "HARD_STOP" or est > st.remaining_usd:
