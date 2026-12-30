@@ -1,16 +1,18 @@
-"""PHASE 3 Market Hunter 服务：仅消费只读冻结数据视图，经由统一 AI 网关生成可追溯研究假设。"""
+"""PHASE 3 R1 Market Hunter 服务：完整证据归属校验、严格 AI Output Schema、统一失败持久化与受控运行时入口。"""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from agents.gateway import AIGateway
-from agents.hunter.models import HunterRunReport, ResearchHypothesis
+from agents.budget import AIBudgetExhaustedError
+from agents.gateway import AIGateway, AILoopLimitExceededError, ProviderBillingUnknownError
+from agents.hunter.models import AIHypothesisEnvelope, HunterRunReport, ResearchHypothesis
 from agents.hunter.scanner import DeterministicAnomalyScanner
 from agents.hunter.store import HunterRunStore
 from core.security import ActorRole, SecurityViolationError
@@ -27,6 +29,8 @@ class MarketHunterService:
         gateway: AIGateway,
         run_store: HunterRunStore,
         scanner: DeterministicAnomalyScanner | None = None,
+        config_version_id: str | None = None,
+        config_hash: str | None = None,
     ) -> None:
         actor_role = getattr(readonly_view, "_actor_role", None)
         if actor_role != ActorRole.HUNTER_AGENT:
@@ -37,10 +41,41 @@ class MarketHunterService:
         self.gateway = gateway
         self.run_store = run_store
         self.scanner = scanner or DeterministicAnomalyScanner()
+        self.config_version_id = config_version_id
+        self.config_hash = config_hash
+
+    @classmethod
+    def from_runtime(
+        cls,
+        *,
+        platform_data_service: Any,
+        actor_identity: str,
+        gateway: AIGateway,
+        run_store: HunterRunStore,
+        config_version_id: str,
+        config_hash: str,
+        scanner: DeterministicAnomalyScanner | None = None,
+    ) -> "MarketHunterService":
+        """正式运行时受控组装入口：通过 PlatformDataService 固定 HUNTER_AGENT 只读视图。"""
+        ro_view = platform_data_service.create_dataset_research_view(
+            actor_identity=actor_identity,
+            actor_role=ActorRole.HUNTER_AGENT,
+        )
+        return cls(
+            readonly_view=ro_view,
+            gateway=gateway,
+            run_store=run_store,
+            scanner=scanner,
+            config_version_id=config_version_id,
+            config_hash=config_hash,
+        )
+
+    def _persist(self, report: HunterRunReport) -> HunterRunReport:
+        return self.run_store.save_run(report)
 
     def run_once(
         self,
-        db: Session,
+        db: Session | None = None,
         *,
         dataset_version_id: str,
         decision_time: datetime,
@@ -49,32 +84,77 @@ class MarketHunterService:
         funding_timeframe: str = "8h",
         estimated_cost_usd: Decimal = Decimal("0.05"),
         billing_month: str | None = None,
+        run_id: str | None = None,
+        session_factory: Callable[[], Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> HunterRunReport:
-        run_id = new_id("hrun")
+        rid = run_id or new_id("hrun")
         tid = trace_id or new_id("tr_hunter")
 
-        scan = self.scanner.scan(
-            self.readonly_view,
-            dataset_version_id=dataset_version_id,
-            decision_time=decision_time,
-            timeframe=timeframe,
-            funding_timeframe=funding_timeframe,
-        )
-
-        # 无异常信号时不调用 LLM，节约预算
-        if not scan.signals:
-            report = HunterRunReport(
-                run_id=run_id,
-                trace_id=tid,
-                dataset_version_id=scan.dataset_version_id,
-                manifest_digest=scan.manifest_digest,
-                decision_time=decision_time,
-                status="NO_ANOMALIES",
-                scanned_symbols=scan.scanned_symbols,
-                skipped_reasons=scan.skipped_reasons,
+        def _fail(status: str, err_code: str, reason: str, mf_digest: str = "", syms: tuple[str, ...] = (), sigs: tuple[Any, ...] = (), skipped: tuple[str, ...] = ()) -> HunterRunReport:
+            return self._persist(
+                HunterRunReport(
+                    run_id=rid,
+                    trace_id=tid,
+                    dataset_version_id=dataset_version_id,
+                    manifest_digest=mf_digest,
+                    decision_time=decision_time,
+                    status=status,  # type: ignore[arg-type]
+                    error_code=err_code,
+                    config_version_id=self.config_version_id,
+                    config_hash=self.config_hash,
+                    scanned_symbols=syms,
+                    skipped_reasons=skipped,
+                    signals=sigs,
+                    rejection_reasons=(reason,),
+                )
             )
-            self.run_store.save_run(report)
-            return report
+
+        try:
+            scan = self.scanner.scan(
+                self.readonly_view,
+                dataset_version_id=dataset_version_id,
+                decision_time=decision_time,
+                timeframe=timeframe,
+                funding_timeframe=funding_timeframe,
+            )
+        except SecurityViolationError as exc:
+            return _fail("FAILED", "PERMISSION_DENIED", str(exc))
+        except Exception as exc:
+            return _fail("FAILED", "SCAN_ERROR", f"{type(exc).__name__}:{exc}")
+
+        if scan.insufficient_data:
+            return self._persist(
+                HunterRunReport(
+                    run_id=rid,
+                    trace_id=tid,
+                    dataset_version_id=scan.dataset_version_id,
+                    manifest_digest=scan.manifest_digest,
+                    decision_time=decision_time,
+                    status="INSUFFICIENT_DATA",
+                    error_code="INSUFFICIENT_DATA",
+                    config_version_id=self.config_version_id,
+                    config_hash=self.config_hash,
+                    scanned_symbols=scan.scanned_symbols,
+                    skipped_reasons=scan.skipped_reasons,
+                )
+            )
+
+        if not scan.signals:
+            return self._persist(
+                HunterRunReport(
+                    run_id=rid,
+                    trace_id=tid,
+                    dataset_version_id=scan.dataset_version_id,
+                    manifest_digest=scan.manifest_digest,
+                    decision_time=decision_time,
+                    status="NO_ANOMALIES",
+                    config_version_id=self.config_version_id,
+                    config_hash=self.config_hash,
+                    scanned_symbols=scan.scanned_symbols,
+                    skipped_reasons=scan.skipped_reasons,
+                )
+            )
 
         signal_by_id = {s.signal_id: s for s in scan.signals}
         allowed_symbols = set(scan.scanned_symbols)
@@ -83,91 +163,136 @@ class MarketHunterService:
             "manifest_digest": scan.manifest_digest,
             "signals": [s.model_dump(mode="json") for s in scan.signals],
         }
-        gw_res = self.gateway.call(
-            db,
-            task_type="market_hunter_synthesis",
-            trace_id=tid,
-            system_prompt=(
-                "You are Market Hunter, a read-only crypto quant researcher. "
-                "Output strict JSON: {\"hypotheses\": [{\"symbol\": ..., \"title\": ..., \"rationale\": ..., "
-                "\"evidence_signal_ids\": [...], \"confidence_label\": \"LOW|MEDIUM|HIGH\"}]}. "
-                "Never emit order, sizing, or leverage instructions."
-            ),
-            user_prompt=json.dumps(user_payload, ensure_ascii=False),
-            estimated_cost_usd=estimated_cost_usd,
-            billing_month=billing_month,
+        sys_prompt = (
+            "You are Market Hunter, a read-only crypto quant researcher. "
+            "Output strict JSON: {\"hypotheses\": [{\"symbol\": ..., \"title\": ..., \"rationale\": ..., "
+            "\"evidence_signal_ids\": [...], \"confidence_label\": \"LOW|MEDIUM|HIGH\"}]}. "
+            "Never emit order, sizing, or leverage instructions."
         )
+        try:
+            if session_factory is not None:
+                gw_res = self.gateway.call_with_isolated_tx(
+                    session_factory,
+                    task_type="market_hunter_synthesis",
+                    trace_id=tid,
+                    system_prompt=sys_prompt,
+                    user_prompt=json.dumps(user_payload, ensure_ascii=False),
+                    estimated_cost_usd=estimated_cost_usd,
+                    billing_month=billing_month,
+                    idempotency_key=idempotency_key,
+                )
+            else:
+                if db is None:
+                    raise ValueError("必须提供 db 或 session_factory")
+                gw_res = self.gateway.call(
+                    db,
+                    task_type="market_hunter_synthesis",
+                    trace_id=tid,
+                    system_prompt=sys_prompt,
+                    user_prompt=json.dumps(user_payload, ensure_ascii=False),
+                    estimated_cost_usd=estimated_cost_usd,
+                    billing_month=billing_month,
+                    idempotency_key=idempotency_key,
+                )
+        except AIBudgetExhaustedError as exc:
+            return _fail("FAILED", "BUDGET_EXHAUSTED", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except AILoopLimitExceededError as exc:
+            return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except ProviderBillingUnknownError as exc:
+            return _fail("FAILED", "BILLING_UNKNOWN", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except Exception as exc:
+            return _fail("FAILED", "PROVIDER_ERROR", f"{type(exc).__name__}:{exc}", scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+
+        # P3-P1-01: 严格 JSON + Pydantic Schema 校验
+        try:
+            parsed = json.loads(gw_res.content)
+            if not isinstance(parsed, dict):
+                raise ValueError("AI JSON 根对象必须为 dict")
+            envelope = AIHypothesisEnvelope.model_validate(parsed)
+        except (ValueError, ValidationError, TypeError) as exc:
+            return self._persist(
+                HunterRunReport(
+                    run_id=rid,
+                    trace_id=tid,
+                    dataset_version_id=scan.dataset_version_id,
+                    manifest_digest=scan.manifest_digest,
+                    decision_time=decision_time,
+                    status="FAILED",
+                    error_code="INVALID_AI_OUTPUT",
+                    config_version_id=self.config_version_id,
+                    config_hash=self.config_hash,
+                    scanned_symbols=scan.scanned_symbols,
+                    skipped_reasons=scan.skipped_reasons,
+                    signals=scan.signals,
+                    rejection_reasons=(f"invalid_ai_output:{exc}",),
+                    ai_usage_id=gw_res.usage_id,
+                    ai_model_tier=gw_res.model_tier,
+                    ai_cost_usd=gw_res.cost_usd,
+                )
+            )
 
         hypotheses: list[ResearchHypothesis] = []
         rejections: list[str] = []
-        try:
-            parsed = json.loads(gw_res.content)
-            raw_list = parsed.get("hypotheses", []) if isinstance(parsed, dict) else []
-            if not isinstance(raw_list, list):
-                raise ValueError("hypotheses 字段必须为列表")
-        except Exception as exc:
-            report = HunterRunReport(
-                run_id=run_id,
-                trace_id=tid,
-                dataset_version_id=scan.dataset_version_id,
-                manifest_digest=scan.manifest_digest,
-                decision_time=decision_time,
-                status="FAILED",
-                scanned_symbols=scan.scanned_symbols,
-                skipped_reasons=scan.skipped_reasons,
-                signals=scan.signals,
-                rejection_reasons=(f"invalid_ai_json:{exc}",),
-                ai_usage_id=gw_res.usage_id,
-                ai_model_tier=gw_res.model_tier,
-                ai_cost_usd=gw_res.cost_usd,
-            )
-            self.run_store.save_run(report)
-            return report
-
-        for idx, item in enumerate(raw_list):
-            if not isinstance(item, dict):
-                rejections.append(f"hyp[{idx}]:not_dict")
-                continue
-            sym = str(item.get("symbol") or "").upper()
-            ev_ids = tuple(str(x) for x in (item.get("evidence_signal_ids") or ()))
+        for idx, draft in enumerate(envelope.hypotheses):
+            sym = draft.symbol.upper()
             if sym not in allowed_symbols:
                 rejections.append(f"hyp[{idx}]:unknown_symbol:{sym}")
                 continue
-            if not ev_ids or any(eid not in signal_by_id for eid in ev_ids):
-                rejections.append(f"hyp[{idx}]:invalid_evidence_signal_ids")
+            bad_ev = False
+            ev_sigs = []
+            for eid in draft.evidence_signal_ids:
+                sig = signal_by_id.get(eid)
+                if sig is None:
+                    rejections.append(f"hyp[{idx}]:unknown_signal_id:{eid}")
+                    bad_ev = True
+                    break
+                # P3-P1-01: 严禁跨资产证据冒充（BTC 异常不得用于证明 ETH）
+                if sig.symbol != sym:
+                    rejections.append(f"hyp[{idx}]:cross_asset_evidence_forbidden:{sig.symbol}->{sym}")
+                    bad_ev = True
+                    break
+                if draft.market_type and sig.market_type != draft.market_type.lower():
+                    rejections.append(f"hyp[{idx}]:market_type_mismatch:{sig.market_type}->{draft.market_type}")
+                    bad_ev = True
+                    break
+                ev_sigs.append(sig)
+            if bad_ev or not ev_sigs:
                 continue
-            conf = str(item.get("confidence_label") or "LOW").upper()
-            if conf not in {"LOW", "MEDIUM", "HIGH"}:
-                conf = "LOW"
             hypotheses.append(
                 ResearchHypothesis(
                     hypothesis_id=new_id("hyp"),
                     dataset_version_id=scan.dataset_version_id,
                     manifest_digest=scan.manifest_digest,
+                    exchange=ev_sigs[0].exchange,
+                    market_type=ev_sigs[0].market_type,
                     symbol=sym,
-                    title=str(item.get("title") or "").strip(),
-                    rationale=str(item.get("rationale") or "").strip(),
-                    evidence_signal_ids=ev_ids,
-                    confidence_label=conf,  # type: ignore[arg-type]
+                    title=draft.title,
+                    rationale=draft.rationale,
+                    evidence_signal_ids=tuple(draft.evidence_signal_ids),
+                    confidence_label=draft.confidence_label,
                 )
             )
 
         status = "COMPLETED" if hypotheses else "REJECTED"
-        report = HunterRunReport(
-            run_id=run_id,
-            trace_id=tid,
-            dataset_version_id=scan.dataset_version_id,
-            manifest_digest=scan.manifest_digest,
-            decision_time=decision_time,
-            status=status,
-            scanned_symbols=scan.scanned_symbols,
-            skipped_reasons=scan.skipped_reasons,
-            signals=scan.signals,
-            hypotheses=tuple(hypotheses),
-            rejection_reasons=tuple(rejections),
-            ai_usage_id=gw_res.usage_id,
-            ai_model_tier=gw_res.model_tier,
-            ai_cost_usd=gw_res.cost_usd,
+        err_code = None if hypotheses else "ALL_HYPOTHESES_REJECTED"
+        return self._persist(
+            HunterRunReport(
+                run_id=rid,
+                trace_id=tid,
+                dataset_version_id=scan.dataset_version_id,
+                manifest_digest=scan.manifest_digest,
+                decision_time=decision_time,
+                status=status,  # type: ignore[arg-type]
+                error_code=err_code,
+                config_version_id=self.config_version_id,
+                config_hash=self.config_hash,
+                scanned_symbols=scan.scanned_symbols,
+                skipped_reasons=scan.skipped_reasons,
+                signals=scan.signals,
+                hypotheses=tuple(hypotheses),
+                rejection_reasons=tuple(rejections),
+                ai_usage_id=gw_res.usage_id,
+                ai_model_tier=gw_res.model_tier,
+                ai_cost_usd=gw_res.cost_usd,
+            )
         )
-        self.run_store.save_run(report)
-        return report

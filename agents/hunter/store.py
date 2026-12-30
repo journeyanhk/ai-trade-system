@@ -1,15 +1,15 @@
-"""PHASE 3 Market Hunter 不可变运行报告存储（SQLite WAL，保留全部失败与拒绝记录）。"""
+"""PHASE 3 R1 Market Hunter 不可变运行报告存储（SQLite WAL，摘要完整性校验，禁止覆盖与静默篡改）。"""
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
 
-from agents.hunter.models import HunterRunReport
+from agents.hunter.models import HunterRunReport, compute_report_content_digest
 
 
 class HunterRunStore:
-    """持久化全部 Market Hunter 运行报告（禁止静默删除或覆盖历史失败记录）。"""
+    """持久化全部 Market Hunter 运行报告（追加写入、禁止重复 run_id 覆盖、重开校验 SHA-256 摘要）。"""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -33,6 +33,7 @@ class HunterRunStore:
                     manifest_digest TEXT NOT NULL,
                     decision_time TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    report_content_digest TEXT NOT NULL DEFAULT '',
                     report_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
@@ -42,36 +43,64 @@ class HunterRunStore:
         finally:
             con.close()
 
-    def save_run(self, report: HunterRunReport) -> None:
+    def save_run(self, report: HunterRunReport) -> HunterRunReport:
+        digest = report.report_content_digest or compute_report_content_digest(report)
+        stamped = report.model_copy(update={"report_content_digest": digest})
         con = self._connect()
         try:
-            con.execute(
-                """
-                INSERT INTO hunter_runs (
-                    run_id, trace_id, dataset_version_id, manifest_digest,
-                    decision_time, status, report_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    report.run_id,
-                    report.trace_id,
-                    report.dataset_version_id,
-                    report.manifest_digest,
-                    report.decision_time.isoformat(),
-                    report.status,
-                    report.model_dump_json(),
-                    report.created_at.isoformat(),
-                ),
-            )
-            con.commit()
+            try:
+                con.execute(
+                    """
+                    INSERT INTO hunter_runs (
+                        run_id, trace_id, dataset_version_id, manifest_digest,
+                        decision_time, status, report_content_digest, report_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stamped.run_id,
+                        stamped.trace_id,
+                        stamped.dataset_version_id,
+                        stamped.manifest_digest,
+                        stamped.decision_time.isoformat(),
+                        stamped.status,
+                        stamped.report_content_digest,
+                        stamped.model_dump_json(),
+                        stamped.created_at.isoformat(),
+                    ),
+                )
+                con.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"禁止覆盖已存在的 run_id: {stamped.run_id}") from exc
         finally:
             con.close()
+        return stamped
+
+    @staticmethod
+    def _verify_and_parse(row: tuple[str, str, str, str, str, str, str]) -> HunterRunReport:
+        run_id, trace_id, dsv_id, mf_digest, status, persisted_digest, report_json = row
+        rep = HunterRunReport.model_validate_json(report_json)
+        expected = compute_report_content_digest(rep)
+        if not persisted_digest or persisted_digest != expected or rep.report_content_digest != expected:
+            raise ValueError(f"hunter_runs 报告摘要完整性校验失败: run_id={run_id}")
+        if (
+            rep.run_id != run_id
+            or rep.trace_id != trace_id
+            or rep.dataset_version_id != dsv_id
+            or rep.manifest_digest != mf_digest
+            or rep.status != status
+        ):
+            raise ValueError(f"hunter_runs 索引列与报告正文不一致: run_id={run_id}")
+        return rep
 
     def get_run(self, run_id: str) -> HunterRunReport | None:
         con = self._connect()
         try:
-            row = con.execute("SELECT report_json FROM hunter_runs WHERE run_id = ?", (run_id,)).fetchone()
-            return HunterRunReport.model_validate_json(row[0]) if row else None
+            row = con.execute(
+                "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                "FROM hunter_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return self._verify_and_parse(row) if row else None
         finally:
             con.close()
 
@@ -80,11 +109,15 @@ class HunterRunStore:
         try:
             if dataset_version_id is not None:
                 rows = con.execute(
-                    "SELECT report_json FROM hunter_runs WHERE dataset_version_id = ? ORDER BY created_at ASC",
+                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                    "FROM hunter_runs WHERE dataset_version_id = ? ORDER BY created_at ASC",
                     (dataset_version_id,),
                 ).fetchall()
             else:
-                rows = con.execute("SELECT report_json FROM hunter_runs ORDER BY created_at ASC").fetchall()
-            return [HunterRunReport.model_validate_json(r[0]) for r in rows]
+                rows = con.execute(
+                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                    "FROM hunter_runs ORDER BY created_at ASC"
+                ).fetchall()
+            return [self._verify_and_parse(r) for r in rows]
         finally:
             con.close()

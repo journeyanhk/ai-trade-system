@@ -234,7 +234,7 @@ def test_r1_reg_04_sqlite_tampered_report_must_be_detected_on_reopen(tmp_path: P
     with mgr.session() as db:
         rep = hunter.run_once(db, dataset_version_id="dsv_tmp", decision_time=cutoff, billing_month="2099-06")
     con = sqlite3.connect(str(store.db_path))
-    con.execute("UPDATE hunter_runs SET report_json = replace(report_json, 'NO_ANOMALIES', 'COMPLETED') WHERE run_id = ?", [rep.run_id])
+    con.execute("UPDATE hunter_runs SET report_json = replace(report_json, ?, 'COMPLETED') WHERE run_id = ?", [rep.status, rep.run_id])
     con.commit()
     con.close()
     with pytest.raises(ValueError):
