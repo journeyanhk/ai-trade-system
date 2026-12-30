@@ -1,4 +1,4 @@
-"""AI 研究月度预算账本：区分预算预占、真实费用结算、释放与 80%/100% 边界熔断 (P1-01)。"""
+"""AI 研究月度预算账本：统一月锁顺序、空月份并发保护、BILLING_UNKNOWN 保留与幂等预占 (P1-01 / TD-02 / P3-P0-03)。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ class AIBudgetExhaustedError(RuntimeError):
 
 
 class AIBudgetStateError(ValueError):
-    """重复结算、非法状态或非法金额。"""
+    """重复结算、非法状态、BILLING_UNKNOWN 误释放或非法金额。"""
 
 
 @dataclass(frozen=True)
@@ -45,8 +45,41 @@ def _validate_non_negative_amount(amount: Decimal, *, field_name: str, allow_zer
     return q
 
 
+def _lock_month_row(db: Session, month: str) -> None:
+    """P3-P0-03: 统一锁顺序第一步 —— 确保并锁定当月 ai_budget_month_locks 单行。"""
+    dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        db.execute(
+            pg_insert(AIBudgetMonthLock)
+            .values(billing_month=month, created_at=utc_now())
+            .on_conflict_do_nothing(index_elements=["billing_month"])
+        )
+        db.execute(
+            select(AIBudgetMonthLock)
+            .where(AIBudgetMonthLock.billing_month == month)
+            .with_for_update()
+        ).scalar_one()
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        db.execute(
+            sqlite_insert(AIBudgetMonthLock)
+            .values(billing_month=month, created_at=utc_now())
+            .on_conflict_do_nothing(index_elements=["billing_month"])
+        )
+    else:
+        existing_lock = db.execute(
+            select(AIBudgetMonthLock).where(AIBudgetMonthLock.billing_month == month)
+        ).scalar_one_or_none()
+        if existing_lock is None:
+            db.add(AIBudgetMonthLock(billing_month=month, created_at=utc_now()))
+            db.flush()
+
+
 class AIBudgetService:
-    """管理 AI 研究费用预算预占、真实结算、释放与调用审计。"""
+    """管理 AI 研究费用预算预占、真实结算、未知账单保留、释放与调用审计。"""
 
     @staticmethod
     def billing_month_for(dt_utc: datetime | None = None) -> str:
@@ -72,7 +105,7 @@ class AIBudgetService:
         total = db.execute(
             select(func.coalesce(func.sum(AIBudgetReservation.estimated_cost_usd), 0)).where(
                 AIBudgetReservation.billing_month == month,
-                AIBudgetReservation.status == "RESERVED",
+                AIBudgetReservation.status.in_(("RESERVED", "BILLING_UNKNOWN")),
             )
         ).scalar_one()
         return quantize_money(str(total), field_name="reserved_usd")
@@ -109,6 +142,12 @@ class AIBudgetService:
         )
 
     @staticmethod
+    def get_reservation_by_idempotency_key(db: Session, idempotency_key: str) -> AIBudgetReservation | None:
+        return db.execute(
+            select(AIBudgetReservation).where(AIBudgetReservation.idempotency_key == idempotency_key)
+        ).scalar_one_or_none()
+
+    @staticmethod
     def reserve_budget(
         db: Session,
         *,
@@ -118,40 +157,17 @@ class AIBudgetService:
         estimated_cost_usd: Decimal,
         trace_id: str,
         billing_month: str | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[AIBudgetReservation, BudgetStatus]:
         est = _validate_non_negative_amount(estimated_cost_usd, field_name="estimated_cost_usd")
         month = billing_month or AIBudgetService.current_billing_month()
 
-        # TD-02 / R2-P1-01: 确保当月单行锁记录存在并在 PG 下以 FOR UPDATE 串行化预占（修复空月份并发竞态）
-        dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
-        if dialect == "postgresql":
-            from sqlalchemy.dialects.postgresql import insert as pg_insert
+        _lock_month_row(db, month)
 
-            db.execute(
-                pg_insert(AIBudgetMonthLock)
-                .values(billing_month=month, created_at=utc_now())
-                .on_conflict_do_nothing(index_elements=["billing_month"])
-            )
-            db.execute(
-                select(AIBudgetMonthLock)
-                .where(AIBudgetMonthLock.billing_month == month)
-                .with_for_update()
-            ).scalar_one()
-        elif dialect == "sqlite":
-            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
-            db.execute(
-                sqlite_insert(AIBudgetMonthLock)
-                .values(billing_month=month, created_at=utc_now())
-                .on_conflict_do_nothing(index_elements=["billing_month"])
-            )
-        else:
-            existing_lock = db.execute(
-                select(AIBudgetMonthLock).where(AIBudgetMonthLock.billing_month == month)
-            ).scalar_one_or_none()
-            if existing_lock is None:
-                db.add(AIBudgetMonthLock(billing_month=month, created_at=utc_now()))
-                db.flush()
+        if idempotency_key is not None:
+            existing = AIBudgetService.get_reservation_by_idempotency_key(db, idempotency_key)
+            if existing is not None:
+                return existing, AIBudgetService.get_status(db, budget_cfg, existing.billing_month)
 
         st = AIBudgetService.get_status(db, budget_cfg, month)
         if st.state == "HARD_STOP" or est > st.remaining_usd:
@@ -168,12 +184,29 @@ class AIBudgetService:
             estimated_cost_usd=est,
             status="RESERVED",
             trace_id=trace_id,
+            idempotency_key=idempotency_key,
             created_at=now,
             updated_at=now,
         )
         db.add(res)
         db.flush()
         return res, AIBudgetService.get_status(db, budget_cfg, month)
+
+    @staticmethod
+    def _load_locked_reservation(db: Session, reservation_id: str) -> AIBudgetReservation:
+        month = db.execute(
+            select(AIBudgetReservation.billing_month).where(AIBudgetReservation.reservation_id == reservation_id)
+        ).scalar_one_or_none()
+        if month is None:
+            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
+        _lock_month_row(db, month)
+        stmt = select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == reservation_id)
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        res = db.execute(stmt).scalar_one_or_none()
+        if res is None:
+            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
+        return res
 
     @staticmethod
     def settle_reservation(
@@ -191,13 +224,8 @@ class AIBudgetService:
         if input_tokens < 0 or output_tokens < 0 or latency_ms < 0:
             raise AIBudgetStateError("token 数量与耗时不能为负数")
 
-        stmt = select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == reservation_id)
-        if db.bind and db.bind.dialect.name != "sqlite":
-            stmt = stmt.with_for_update()
-        res = db.execute(stmt).scalar_one_or_none()
-        if res is None:
-            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
-        if res.status != "RESERVED":
+        res = AIBudgetService._load_locked_reservation(db, reservation_id)
+        if res.status not in {"RESERVED", "BILLING_UNKNOWN"}:
             raise AIBudgetStateError(f"禁止重复结算或结算已释放预占: {reservation_id} (status={res.status})")
 
         res.status = "SETTLED"
@@ -210,7 +238,7 @@ class AIBudgetService:
             model_tier=res.model_tier,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=actual,  # 实际已产生费用必须如实记账
+            cost_usd=actual,
             latency_ms=latency_ms,
             outcome=outcome,
             trace_id=res.trace_id,
@@ -221,19 +249,32 @@ class AIBudgetService:
         return usage, AIBudgetService.get_status(db, budget_cfg, res.billing_month)
 
     @staticmethod
-    def release_reservation(
+    def mark_billing_unknown(
         db: Session,
         *,
         budget_cfg: AIBudgetConfig,
         reservation_id: str,
     ) -> BudgetStatus:
-        stmt = select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == reservation_id)
-        if db.bind and db.bind.dialect.name != "sqlite":
-            stmt = stmt.with_for_update()
-        res = db.execute(stmt).scalar_one_or_none()
-        if res is None:
-            raise AIBudgetStateError(f"预算预占不存在: {reservation_id}")
+        res = AIBudgetService._load_locked_reservation(db, reservation_id)
         if res.status != "RESERVED":
+            raise AIBudgetStateError(f"仅 RESERVED 状态可标记 BILLING_UNKNOWN: {reservation_id} (status={res.status})")
+        res.status = "BILLING_UNKNOWN"
+        res.updated_at = utc_now()
+        db.flush()
+        return AIBudgetService.get_status(db, budget_cfg, res.billing_month)
+
+    @staticmethod
+    def release_reservation(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        reservation_id: str,
+        allow_unknown_release: bool = False,
+    ) -> BudgetStatus:
+        res = AIBudgetService._load_locked_reservation(db, reservation_id)
+        if res.status == "BILLING_UNKNOWN" and not allow_unknown_release:
+            raise AIBudgetStateError(f"BILLING_UNKNOWN 预占未对账前禁止无条件释放: {reservation_id}")
+        if res.status not in {"RESERVED", "BILLING_UNKNOWN"}:
             raise AIBudgetStateError(f"仅 RESERVED 状态可释放: {reservation_id} (status={res.status})")
         res.status = "RELEASED"
         res.updated_at = utc_now()
@@ -255,9 +296,9 @@ class AIBudgetService:
         trace_id: str,
         billing_month: str | None = None,
     ) -> tuple[AIBudgetUsage, BudgetStatus]:
-        """兼容直记接口：内部先校验额度再如实记账。"""
         cost = _validate_non_negative_amount(cost_usd, field_name="cost_usd")
         month = billing_month or AIBudgetService.current_billing_month()
+        _lock_month_row(db, month)
         status_before = AIBudgetService.get_status(db, budget_cfg, month)
         if status_before.state == "HARD_STOP":
             raise AIBudgetExhaustedError(

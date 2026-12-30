@@ -1,4 +1,4 @@
-"""PHASE 3 统一 AI 网关：模型路由、单任务调用上限防死循环、原子预算预占/结算/释放与可追溯审计。"""
+"""PHASE 3 统一 AI 网关：独立三段式事务（不持锁等待网络）、BILLING_UNKNOWN 保留、幂等键与循环上限保护。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,18 @@ from core.types import quantize_money
 
 class AILoopLimitExceededError(RuntimeError):
     """单任务 AI 调用次数超过 max_calls_per_task 上限，防止无限循环调用。"""
+
+
+class ProviderBillingUnknownError(RuntimeError):
+    """Provider 调用结果未知，可能已产生计费；严禁无条件释放预占或静默重复调用。"""
+
+
+class ProviderFailedBeforeDispatchError(RuntimeError):
+    """Provider 调用在发送前明确失败（CONFIRMED_NOT_BILLED），允许安全释放预占。"""
+
+
+class DuplicateIdempotentCallError(RuntimeError):
+    """相同 idempotency_key 已处于 RESERVED / BILLING_UNKNOWN / SETTLED 状态，禁止重复计费调用。"""
 
 
 @dataclass(frozen=True)
@@ -102,7 +114,7 @@ class GatewayCallResult:
 
 
 class AIGateway:
-    """受控研究 AI 网关：任何 LLM 调用必须经过预算预占、路由、循环保护与真实结算。"""
+    """受控研究 AI 网关：支持 session_factory 三段式独立事务，严禁持月份锁等待外部模型调用。"""
 
     def __init__(
         self,
@@ -118,7 +130,6 @@ class AIGateway:
         self._task_call_counts: dict[str, int] = {}
 
     def resolve_model_tier(self, task_type: str) -> str:
-        """按已批准 config.research.ai_budget.model_routing 决定模型层级。"""
         routing = self.budget_cfg.model_routing
         if task_type in routing:
             return routing[task_type]
@@ -129,6 +140,104 @@ class AIGateway:
         }
         mapped = key_map.get(task_type, "simple_task")
         return routing.get(mapped, "low_cost_fast")
+
+    def _consume_task_quota(self, logical_task_id: str) -> None:
+        with self._lock:
+            used = self._task_call_counts.get(logical_task_id, 0)
+            if used >= self.budget_cfg.max_calls_per_task:
+                raise AILoopLimitExceededError(
+                    f"任务 {logical_task_id!r} AI 调用次数已达上限 max_calls_per_task={self.budget_cfg.max_calls_per_task}"
+                )
+            self._task_call_counts[logical_task_id] = used + 1
+
+    def call_with_isolated_tx(
+        self,
+        session_factory: Callable[[], Any],
+        *,
+        task_type: str,
+        trace_id: str,
+        system_prompt: str,
+        user_prompt: str,
+        estimated_cost_usd: Decimal,
+        max_tokens: int = 1024,
+        billing_month: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> GatewayCallResult:
+        """P3-P0-03 三段式独立事务调用（不持月份锁等待外部模型网络）。"""
+        self._consume_task_quota(trace_id)
+        model_tier = self.resolve_model_tier(task_type)
+
+        with session_factory() as db1:
+            if idempotency_key is not None:
+                prev = AIBudgetService.get_reservation_by_idempotency_key(db1, idempotency_key)
+                if prev is not None and prev.status in {"RESERVED", "BILLING_UNKNOWN", "SETTLED"}:
+                    raise DuplicateIdempotentCallError(
+                        f"idempotency_key={idempotency_key!r} 已存在 (status={prev.status})，禁止重复计费调用"
+                    )
+            res, st_after_res = AIBudgetService.reserve_budget(
+                db1,
+                budget_cfg=self.budget_cfg,
+                task_type=task_type,
+                model_tier=model_tier,
+                estimated_cost_usd=estimated_cost_usd,
+                trace_id=trace_id,
+                billing_month=billing_month,
+                idempotency_key=idempotency_key,
+            )
+            res_id = res.reservation_id
+            warn_on_res = st_after_res.state == "WARNING"
+
+        t_start = time.monotonic()
+        try:
+            resp = self.provider.invoke(
+                model_tier=model_tier,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=max_tokens,
+            )
+        except ProviderBillingUnknownError:
+            with session_factory() as db2:
+                AIBudgetService.mark_billing_unknown(db2, budget_cfg=self.budget_cfg, reservation_id=res_id)
+            raise
+        except Exception:
+            with session_factory() as db2:
+                AIBudgetService.release_reservation(db2, budget_cfg=self.budget_cfg, reservation_id=res_id)
+            raise
+
+        latency_ms = resp.latency_ms if resp.latency_ms >= 0 else int((time.monotonic() - t_start) * 1000)
+        with session_factory() as db3:
+            usage, st_after = AIBudgetService.settle_reservation(
+                db3,
+                budget_cfg=self.budget_cfg,
+                reservation_id=res_id,
+                actual_cost_usd=resp.actual_cost_usd,
+                input_tokens=resp.input_tokens,
+                output_tokens=resp.output_tokens,
+                latency_ms=latency_ms,
+                outcome="SUCCESS",
+            )
+            usage_id = usage.usage_id
+            cost_usd = usage.cost_usd
+            final_state = st_after.state
+
+        digest = hashlib.sha256(resp.content.encode("utf-8")).hexdigest()
+        return GatewayCallResult(
+            trace_id=trace_id,
+            task_type=task_type,
+            model_tier=model_tier,
+            provider_name=resp.provider_name,
+            reservation_id=res_id,
+            usage_id=usage_id,
+            content=resp.content,
+            content_sha256=digest,
+            input_tokens=resp.input_tokens,
+            output_tokens=resp.output_tokens,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            budget_state=final_state,
+            budget_warning=(final_state in {"WARNING", "HARD_STOP"} or warn_on_res),
+            outcome="SUCCESS",
+        )
 
     def call(
         self,
@@ -141,17 +250,16 @@ class AIGateway:
         estimated_cost_usd: Decimal,
         max_tokens: int = 1024,
         billing_month: str | None = None,
+        idempotency_key: str | None = None,
     ) -> GatewayCallResult:
-        with self._lock:
-            used = self._task_call_counts.get(trace_id, 0)
-            if used >= self.budget_cfg.max_calls_per_task:
-                raise AILoopLimitExceededError(
-                    f"任务 {trace_id!r} AI 调用次数已达上限 max_calls_per_task={self.budget_cfg.max_calls_per_task}"
-                )
-            self._task_call_counts[trace_id] = used + 1
-
+        self._consume_task_quota(trace_id)
         model_tier = self.resolve_model_tier(task_type)
-        # 1. 原子预算预占（失败直接抛 AIBudgetExhaustedError，不触发任何模型调用）
+        if idempotency_key is not None:
+            prev = AIBudgetService.get_reservation_by_idempotency_key(db, idempotency_key)
+            if prev is not None and prev.status in {"RESERVED", "BILLING_UNKNOWN", "SETTLED"}:
+                raise DuplicateIdempotentCallError(
+                    f"idempotency_key={idempotency_key!r} 已存在 (status={prev.status})，禁止重复计费调用"
+                )
         res, st_after_res = AIBudgetService.reserve_budget(
             db,
             budget_cfg=self.budget_cfg,
@@ -160,6 +268,7 @@ class AIGateway:
             estimated_cost_usd=estimated_cost_usd,
             trace_id=trace_id,
             billing_month=billing_month,
+            idempotency_key=idempotency_key,
         )
         t_start = time.monotonic()
         try:
@@ -169,17 +278,14 @@ class AIGateway:
                 user_prompt=user_prompt,
                 max_tokens=max_tokens,
             )
+        except ProviderBillingUnknownError:
+            AIBudgetService.mark_billing_unknown(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
+            raise
         except Exception:
-            # 2a. 模型调用失败（未产生可结算账单）释放预占
-            AIBudgetService.release_reservation(
-                db,
-                budget_cfg=self.budget_cfg,
-                reservation_id=res.reservation_id,
-            )
+            AIBudgetService.release_reservation(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
             raise
 
         latency_ms = resp.latency_ms if resp.latency_ms >= 0 else int((time.monotonic() - t_start) * 1000)
-        # 2b. 如实结算实际费用
         usage, st_after = AIBudgetService.settle_reservation(
             db,
             budget_cfg=self.budget_cfg,

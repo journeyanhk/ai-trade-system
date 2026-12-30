@@ -238,6 +238,7 @@ class AIBudgetReservation(Base):
     estimated_cost_usd: Mapped[Decimal] = mapped_column(MONEY_TYPE, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESERVED")  # RESERVED | SETTLED | RELEASED
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDatetime, nullable=False, default=utc_now)
 
