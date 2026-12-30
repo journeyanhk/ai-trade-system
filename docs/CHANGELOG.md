@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.2.7-r6] - 2026-12-30 (PHASE 2.7 R6 兼容性与全量集成证据收口)
+- **工作包 A**：`data/validation/store.py` 移除静默 `ALTER TABLE quality_reports ADD COLUMN input_evidence_digest` 并将 `"input_evidence_digest"` 纳入 `req_qr_cols`（旧质量库明确抛 `MIGRATION_REQUIRED` 且不清库）；`data/datasets/service.py` 消除 `_freeze_internal()` 二次 `get_report()` 读取并在 `VERIFIED_PIT` 下无条件强制核验 `input_evidence_digest`。
+- **工作包 B**：新增 `tests/test_phase2_7_r6_acceptance.py`（确定性暂停/恢复真实 `_capture_source_watermarks` 双原生并发、真实组件修订 L1→L2 血缘 PIT、重开逐条 Parquet 文件归属、单数据集全模块全新解释器复现）。
+- **工作包 C**：补齐 `docs/PHASE2_7_DATASET_VERSIONING.md` 82 项原始编号（`DSV-01..32`、`DSV-R1-01..26`、`DSV-R2-01..24`）诚实映射；同步 `TEST_REPORT.md`/`PROGRESS.md`/`CHANGELOG.md`；单次全量 **`350 passed, 0 failed, 0 skipped`（`36.41s`，`TOTAL 7963 762 90%`）**。
+
 ## [0.2.7-r5] - 2026-12-30 (PHASE 2.7 R5 质量输入证据身份与兼容闭环)
 - **`P0-B`**：`data/validation/models.py` 新增共享 `compute_quality_input_evidence_digest()`；`DataQualityMonitor.evaluate_partition_from_store()` 与 `quality_reports.input_evidence_digest` 独立持久化实际评估输入 SHA-256；`DatasetService` 冻结时独立重算并强制比对（`VERIFIED_PIT`），彻底拦截缺失槽补录与同事件更早 Observation 导致的等计数异集合误绑定。
 - **`P1-B`**：`QualityReportBinding.to_canonical_dict()` 在 `input_evidence_digest is None` 时省略该键以无损兼容 R3 历史 Manifest 摘要；新增双原生序列并发、R3 Manifest 兼容及新解释器全模块复现验收；单次全量 **`344 passed, 0 failed, 0 skipped`（`37.16s`，`TOTAL 7967 765 90%`）**。

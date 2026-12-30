@@ -1,5 +1,18 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 2.7 R6 — FINAL COMPATIBILITY & INTEGRATION EVIDENCE CLOSURE 测试结果
+
+- **代码分支**：`feature/phase2-data-center`
+- **唯一固定基线**：`8b9f5a0175a963945d8af3632b68b76c28cacfb2`（CI Run `52669621733`）
+- **前置失败回归**：`tests/test_phase2_7_r6_regressions.py`（修复前 **`1 failed, 1 passed in 0.99s`** → 修复后 **`2 passed in 0.35s`**，红绿 Blob 一致）
+- **R6 专项集成验收**：`tests/test_phase2_7_r6_acceptance.py`（`4 passed in 1.54s`：确定性双原生并发、真实组件修订 L1→L2 血缘 PIT、重开逐条文件归属、单数据集全模块新解释器复现）
+- **单次完整本地全量测试**：`.venv/bin/pytest --ignore=tests/test_postgres_integration.py --cov=core --cov=agents --cov=portfolio --cov=risk --cov=data --cov=strategies --cov=bot --cov=api --cov-report=term-missing -q`
+- **真实结果**：**`350 passed, 0 failed, 0 skipped`**（耗时 `36.41s`，`100 warnings`）
+- **总覆盖率**：**`TOTAL 7963 762 90%`**
+- **状态保留**：`LIVE_PROBE_NOT_RUN`、`LIMITED_HISTORY`、`NOT_INDEPENDENTLY_VERIFIED`。
+
+---
+
 ## PHASE 2.7 R5 — QUALITY EVIDENCE IDENTITY 测试结果
 
 - **代码分支**：`feature/phase2-data-center`

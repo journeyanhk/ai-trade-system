@@ -11,5 +11,5 @@
 | **PHASE 2.4**：多周期 K 线生成与 PIT 血缘 | **APPROVED WITH NON-BLOCKING COMMENTS (`336faa5`)** | 2026-12-25 | CI Run `51757251514` 全绿，`167 passed`（90%） |
 | **PHASE 2.5**：永续行情与资金费用基础 | **APPROVED WITH NON-BLOCKING COMMENTS (`54e8a18`)** | 2026-12-27 | 统一 `price_event_key` 公共守卫正式通过，CI Run `52064071891` 全绿 |
 | **PHASE 2.6**：数据质量及异常监控 | **APPROVED WITH NON-BLOCKING COMMENTS (`7003a41`)** | 2026-12-27 | 独立审查正式结束，CI Run `52060867672` 全绿 |
-| **PHASE 2.7**：数据版本、快照及查询服务 | **已完成 R5 质量输入身份闭环（待最终验收）** | 2026-12-30 | 共享 `input_evidence_digest` 严格比对、R3 Manifest 兼容与双原生并发/新进程全模块复现，单次全量 `344 passed`（90%） |
+| **PHASE 2.7**：数据版本、快照及查询服务 | **已完成 R6 兼容性与全量证据收口（待最终验收）** | 2026-12-30 | 旧质量库 `MIGRATION_REQUIRED` 保护、单次报告读取防御、确定性双原生并发、真实组件修订 L1→L2 血缘 PIT、全模块新进程复现与 82 项诚实映射，单次全量 `350 passed`（90%） |
 | PHASE 3–13 | 未开始 | — | 遵循分阶段人工审批纪律 |
