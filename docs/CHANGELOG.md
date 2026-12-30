@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.0-dev] - 2026-12-30 (PHASE 3 Market Hunter & 统一 AI 网关)
+- **`TD-02`**：新增 `ai_budget_month_locks` 表与 Alembic 迁移 `a1b2c3d4e5f7`；`AIBudgetService.reserve_budget()` 修复空月份并发竞态，并在 `tests/test_postgres_integration.py` 增加真实 PG16 双连接 `$30+$30` vs `$50` 并发测试。
+- 新增 `agents/gateway.py`（模型路由、`max_calls_per_task` 防死循环、原子预算预占/结算/释放、确定性 `OfflineMockProvider`）。
+- 新增 `agents/hunter/`（`models.py`、`scanner.py`、`store.py`、`service.py`），强制绑定 `HUNTER_AGENT` 只读视图，无异常省预算，过滤幻觉标的并持久化全部失败/无信号记录；单次全量 **`363 passed, 0 failed, 0 skipped`（`40.53s`，`TOTAL 8290 781 91%`）**。
+
 ## [0.2.0-rc] - 2026-12-30 (PHASE 2 最终综合验收与发布准备，未打标/未合并)
 - **PHASE 2.7 R7 独立审批通过**：`811eae9b44ee298f99291816d0de3424ea00aa77`（CI Run `52676585600`）获 `APPROVED WITH NON-BLOCKING COMMENTS`。
 - **82 项验收矩阵语义终校**：修正 `DSV-04/14/30`、`DSV-R1-06/07/08`、`DSV-R2-01`、`DSV-R2-04` 语义与引用（`valid_refs=108`，`missing_refs=0`，`PARTIAL=['DSV-26', 'DSV-R2-04']`，`NOT_IMPLEMENTED=['DSV-27']`）。
