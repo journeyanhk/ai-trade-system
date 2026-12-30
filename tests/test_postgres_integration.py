@@ -284,3 +284,84 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
                 assert st_after.remaining_usd == Decimal("20.00000000")
         finally:
             verify_mgr.engine.dispose()
+
+        # 9. MH-R1-21: PG16 真实独立连接预占(30) 与 结算(已有30 -> 实际30) 并发交叉，不得丢失预算占用
+        mix_month = "2099-07"
+        seed_mgr = DatabaseManager(eph_pg_url)
+        try:
+            with seed_mgr.session() as seed_db:
+                r_existing, _ = AIBudgetService.reserve_budget(
+                    seed_db,
+                    budget_cfg=budget_cfg,
+                    task_type="pg_mix_seed",
+                    model_tier="low_cost_fast",
+                    estimated_cost_usd=Decimal("30.00"),
+                    trace_id="tr_pg_mix_seed",
+                    billing_month=mix_month,
+                )
+                existing_res_id = r_existing.reservation_id
+        finally:
+            seed_mgr.engine.dispose()
+        mix_barrier = threading.Barrier(2)
+        mix_outcomes: dict[str, str] = {}
+        mix_lock = threading.Lock()
+
+        def _mix_reserve() -> None:
+            m = DatabaseManager(eph_pg_url)
+            try:
+                mix_barrier.wait(timeout=10)
+                with m.session() as db:
+                    AIBudgetService.reserve_budget(
+                        db,
+                        budget_cfg=budget_cfg,
+                        task_type="pg_mix_reserve",
+                        model_tier="low_cost_fast",
+                        estimated_cost_usd=Decimal("30.00"),
+                        trace_id="tr_pg_mix_res",
+                        billing_month=mix_month,
+                    )
+                with mix_lock:
+                    mix_outcomes["reserve"] = "OK"
+            except AIBudgetExhaustedError:
+                with mix_lock:
+                    mix_outcomes["reserve"] = "EXHAUSTED"
+            finally:
+                m.engine.dispose()
+
+        def _mix_settle() -> None:
+            m = DatabaseManager(eph_pg_url)
+            try:
+                mix_barrier.wait(timeout=10)
+                with m.session() as db:
+                    AIBudgetService.settle_reservation(
+                        db,
+                        budget_cfg=budget_cfg,
+                        reservation_id=existing_res_id,
+                        actual_cost_usd=Decimal("30.00"),
+                        input_tokens=100,
+                        output_tokens=50,
+                        latency_ms=10,
+                        outcome="SUCCESS",
+                    )
+                with mix_lock:
+                    mix_outcomes["settle"] = "OK"
+            finally:
+                m.engine.dispose()
+
+        mt1 = threading.Thread(target=_mix_reserve)
+        mt2 = threading.Thread(target=_mix_settle)
+        mt1.start()
+        mt2.start()
+        mt1.join(timeout=15)
+        mt2.join(timeout=15)
+        assert not mt1.is_alive() and not mt2.is_alive()
+        assert mix_outcomes == {"reserve": "EXHAUSTED", "settle": "OK"}
+        check_mgr = DatabaseManager(eph_pg_url)
+        try:
+            with check_mgr.session() as db:
+                st_mix = AIBudgetService.get_status(db, budget_cfg, mix_month)
+                assert st_mix.spent_usd == Decimal("30.00000000")
+                assert st_mix.reserved_usd == Decimal("0.00000000")
+                assert st_mix.remaining_usd == Decimal("20.00000000")
+        finally:
+            check_mgr.engine.dispose()
