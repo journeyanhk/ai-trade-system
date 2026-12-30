@@ -18,9 +18,9 @@ def main() -> int:
     db_url = os.environ["RESTORE_VERIFY_URL"]
     mgr = DatabaseManager(db_url)
     with mgr.session() as db:
-        # 1. 核对 Alembic 迁移版本为 head (f6a7b8c9d0e1)
+        # 1. 核对 Alembic 迁移版本为 head (a1b2c3d4e5f7)
         rev = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert rev == "f6a7b8c9d0e1", f"unexpected alembic_version: {rev}"
+        assert rev == "a1b2c3d4e5f7", f"unexpected alembic_version: {rev}"
 
         # 2. 核对账户权益与历史高点
         a = db.get(PaperAccount, "A_SPOT")
