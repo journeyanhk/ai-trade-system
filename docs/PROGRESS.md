@@ -13,5 +13,5 @@
 | **PHASE 2.6**：数据质量及异常监控 | **APPROVED WITH NON-BLOCKING COMMENTS (`7003a41`)** | 2026-12-27 | 独立审查正式结束，CI Run `52060867672` 全绿 |
 | **PHASE 2.7**：数据版本、快照及查询服务 | **APPROVED WITH NON-BLOCKING COMMENTS (`811eae9`)** | 2026-12-30 | CI Run `52676585600` 全绿，`358 passed`（91%）；82 项矩阵 `valid_refs=108` / `missing_refs=0` |
 | **PHASE 2 总体验收**：数据中心发布准备 | **PR #2 已合并 (`c0cf98b`)** | 2026-12-30 | `feature/phase2-data-center` 已合并入 `main` |
-| **PHASE 3**：Market Hunter（统一 AI 网关与每日异常发现） | **已完成 R3 整改（待独立增量审查）** | 2026-12-31 | `feature/phase3-market-hunter`：可信 `from_runtime()` 绑定 DB `ACTIVE` 配置、`logical_task_id` 分离、重复 `run_id` 前置拦截、管理员对账接口、`ResearchDataEligibility`、成交量缺失槽位守卫、结构化 `coverage_status` 与零原文泄漏脱敏，单次全量 `391 passed`（91%） |
+| **PHASE 3**：Market Hunter（统一 AI 网关与每日异常发现） | **已完成 R4 整改（待独立增量审查）** | 2026-12-31 | `feature/phase3-market-hunter`：原子运行权 `hunter_run_claims`、移除 `allow_unknown_release` 公开绕过、受控对账校验、全终态保留覆盖统计、Funding 计入 `series_count`、R2 历史报告 `MIGRATION_REQUIRED` 与 42 行矩阵终校，单次全量 `400 passed`（91%） |
 | PHASE 4–13 | 未开始 | — | 遵循分阶段人工审批纪律 |

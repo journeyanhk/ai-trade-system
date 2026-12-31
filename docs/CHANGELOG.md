@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.4-dev] - 2026-12-31 (PHASE 3 R4 原子运行权、受控对账与覆盖统计闭环)
+- **`agents/hunter/store.py` & `service.py`**：新增 `hunter_run_claims` 原子运行权申请（并发同 `run_id` 不覆写主报告）；无显式 Key 时以 `logical_task_id` 自动派生稳定幂等 Key；统一通过 `_cov(scan)` 向全部终态传递真实覆盖统计。
+- **`agents/budget.py` & `scanner.py`**：移除公开 `allow_unknown_release` 布尔绕过；`reconcile_unknown_reservation()` 严格校验 `BILLING_UNKNOWN` 与显式 `actual_cost_usd`；Funding 计入 `series_count` 与跳过统计；R2 历史报告缺覆盖字段明确抛 `MIGRATION_REQUIRED`；更新 42 行验收矩阵；单次全量 **`400 passed, 0 failed, 0 skipped`（`43.30s`，`TOTAL 8717 795 91%`）**。
+
 ## [0.3.3-dev] - 2026-12-31 (PHASE 3 R3 可信运行时、研究资格守卫与证据闭环)
 - **工作包 A**：`MarketHunterService.from_runtime()` 绑定数据库 `ACTIVE` 配置快照与固定 `HUNTER_AGENT` 只读视图，正式模式禁传 `db` 与 `billing_month`；分离 `logical_task_id` 与 `trace_id`；Provider 调用前拦截重复 `run_id`；新增 `reconcile_unknown_reservation()` 管理权限守卫；未分类发送后异常报告 `error_code="BILLING_UNKNOWN"`。
 - **工作包 B/C**：新增 `agents/hunter/eligibility.py`（`ResearchDataEligibility`）；成交量基准增加缺失时槽守卫（`volume_baseline_slot_gap`）；`HunterScanResult`/`HunterRunReport` 增加结构化覆盖计数字段与 `coverage_status`；AI `ValidationError` 仅写固定安全说明；单次全量 **`391 passed, 0 failed, 0 skipped`（`42.64s`，`TOTAL 8680 797 91%`）**。

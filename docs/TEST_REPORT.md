@@ -1,5 +1,15 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 3 R4 — 最终运行时正确性、原子运行权与覆盖统计收口
+
+- **分支**：`feature/phase3-market-hunter`（基线 `5f611bf582e94785fb5557a6aeed52efe4c9049c`）
+- **前置失败回归**：`tests/test_phase3_r4_regressions.py`（修复前 `6 failed in 1.42s` → 修复后 `6 passed`，**红绿 Blob 严格一致**）
+- **专项验收**：`tests/test_phase3_r4_acceptance.py`（`3 passed in 1.69s`，含 16 字段全新解释器复现）
+- **单次全量非 PG 测试**：**`400 passed, 0 failed, 0 skipped`**（`43.30s`，`104 warnings`）
+- **总覆盖率**：**`TOTAL 8717 795 91%`**
+
+---
+
 ## PHASE 3 R3 — 可信运行时、研究资格守卫与证据闭环
 
 - **分支**：`feature/phase3-market-hunter`（基线 `9bc7f8d96ee0b0e5b4576af56293ba4ee3f30b54`）
