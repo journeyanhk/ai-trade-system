@@ -144,6 +144,11 @@ class HunterRunReport(BaseModel):
     config_version_id: str | None = None
     config_hash: str | None = None
     scanned_symbols: tuple[str, ...]
+    series_count: int = 0
+    completed_detectors_count: int = 0
+    skipped_detectors_count: int = 0
+    quality_rejected_count: int = 0
+    coverage_status: Literal["FULL", "PARTIAL", "INSUFFICIENT", "QUALITY_REJECTED"] = "FULL"
     skipped_reasons: tuple[str, ...] = ()
     signals: tuple[AnomalySignal, ...] = ()
     hypotheses: tuple[ResearchHypothesis, ...] = ()

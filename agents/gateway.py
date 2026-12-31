@@ -191,13 +191,15 @@ class AIGateway:
         max_tokens: int = 1024,
         billing_month: str | None = None,
         idempotency_key: str | None = None,
+        logical_task_id: str | None = None,
     ) -> GatewayCallResult:
-        """P3-P0-03 / P3-R1-P0-A 三段式独立事务调用：月份锁内原子申请幂等派发权，不持锁等待网络，未分类异常保守标记 BILLING_UNKNOWN。"""
-        self._consume_task_quota(trace_id)
+        """P3-P0-03 / P3-R1-P0-A / R3-A3 三段式独立事务调用：以 logical_task_id（独立于 trace_id）作为幂等与配额归属。"""
+        eff_task_id = logical_task_id or trace_id
+        self._consume_task_quota(eff_task_id)
         model_tier = self.resolve_model_tier(task_type)
         req_digest = compute_request_digest(
             task_type=task_type,
-            logical_task_id=trace_id,
+            logical_task_id=eff_task_id,
             model_tier=model_tier,
             max_tokens=max_tokens,
             system_prompt=system_prompt,
@@ -289,12 +291,14 @@ class AIGateway:
         max_tokens: int = 1024,
         billing_month: str | None = None,
         idempotency_key: str | None = None,
+        logical_task_id: str | None = None,
     ) -> GatewayCallResult:
-        self._consume_task_quota(trace_id)
+        eff_task_id = logical_task_id or trace_id
+        self._consume_task_quota(eff_task_id)
         model_tier = self.resolve_model_tier(task_type)
         req_digest = compute_request_digest(
             task_type=task_type,
-            logical_task_id=trace_id,
+            logical_task_id=eff_task_id,
             model_tier=model_tier,
             max_tokens=max_tokens,
             system_prompt=system_prompt,

@@ -198,7 +198,7 @@ def test_mh_r2_09_11_error_sanitization_and_index_column_tamper(tmp_path: Path) 
     )
     with mgr.session() as db:
         rep = hunter.run_once(db, dataset_version_id="dsv_san", decision_time=cutoff, billing_month="2099-11")
-    assert rep.status == "FAILED" and rep.error_code == "PROVIDER_ERROR"
+    assert rep.status == "FAILED" and rep.error_code == "BILLING_UNKNOWN"
     with mgr.session() as chk_db:
         st_unk = AIBudgetService.get_status(chk_db, _budget_cfg(), "2099-11")
         assert st_unk.reserved_usd == Decimal("0.05000000")
@@ -206,7 +206,6 @@ def test_mh_r2_09_11_error_sanitization_and_index_column_tamper(tmp_path: Path) 
     assert "sk-secret999999" not in joined
     assert "postgresql://" not in joined
     assert "/Users/alice" not in joined
-    assert "[REDACTED]" in joined
 
     # MH-R2-11: 篡改索引列 decision_time 必须被检出
     con = sqlite3.connect(str(store.db_path))

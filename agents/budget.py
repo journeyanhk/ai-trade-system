@@ -280,6 +280,45 @@ class AIBudgetService:
         return AIBudgetService.get_status(db, budget_cfg, res.billing_month)
 
     @staticmethod
+    def reconcile_unknown_reservation(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        reservation_id: str,
+        actor_role: Any,
+        confirmed_billed: bool,
+        actual_cost_usd: Decimal = Decimal("0"),
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        latency_ms: int = 0,
+    ) -> BudgetStatus:
+        """A5: 仅允许受信任管理角色对 BILLING_UNKNOWN 预占执行正式对账结算或释放。"""
+        from core.security import ActorRole, SecurityViolationError
+
+        if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
+            raise SecurityViolationError(
+                f"无权对 BILLING_UNKNOWN 预占执行对账操作: role={actor_role!r}"
+            )
+        if confirmed_billed:
+            _, st = AIBudgetService.settle_reservation(
+                db,
+                budget_cfg=budget_cfg,
+                reservation_id=reservation_id,
+                actual_cost_usd=actual_cost_usd,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                latency_ms=latency_ms,
+                outcome="RECONCILED_BILLED",
+            )
+            return st
+        return AIBudgetService.release_reservation(
+            db,
+            budget_cfg=budget_cfg,
+            reservation_id=reservation_id,
+            allow_unknown_release=True,
+        )
+
+    @staticmethod
     def release_reservation(
         db: Session,
         *,

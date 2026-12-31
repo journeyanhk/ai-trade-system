@@ -208,7 +208,7 @@ def test_mh_r1_14_15_16_17_18_28_failures_preserved_and_no_overwrite(tmp_path: P
 
     with mgr.session() as db:
         r_pf = MarketHunterService(readonly_view=view, gateway=AIGateway(provider=OfflineMockProvider(handler=_prov_fail), budget_cfg=_budget_cfg()), run_store=store).run_once(db, dataset_version_id="dsv_fail", decision_time=cutoff, billing_month="2099-07")
-    assert r_pf.status == "FAILED" and r_pf.error_code == "PROVIDER_ERROR"
+    assert r_pf.status == "FAILED" and r_pf.error_code == "BILLING_UNKNOWN"
 
     # 4) 预算耗尽不调用 Provider 且保留记录
     prov_tiny = OfflineMockProvider()

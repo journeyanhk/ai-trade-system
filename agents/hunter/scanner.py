@@ -60,6 +60,11 @@ class HunterScanResult:
     signals: tuple[AnomalySignal, ...]
     skipped_reasons: tuple[str, ...]
     evaluated_series_count: int = 0
+    series_count: int = 0
+    completed_detectors_count: int = 0
+    skipped_detectors_count: int = 0
+    quality_rejected_count: int = 0
+    coverage_status: str = "FULL"
     insufficient_data: bool = False
 
 
@@ -130,6 +135,7 @@ class DeterministicAnomalyScanner:
             ohlcv_groups[key].append(r)
 
         evaluated_series = 0
+        skipped_detectors = 0
         scanned_symbols: set[str] = set()
 
         for skey in sorted(ohlcv_groups.keys()):
@@ -138,21 +144,24 @@ class DeterministicAnomalyScanner:
             bars = sorted(ohlcv_groups[skey], key=lambda x: x["event_time"])
             if len(bars) < 2:
                 skipped.append(f"{ex}:{mt}:{sym}:{origin}:ohlcv_insufficient_bars({len(bars)})")
+                skipped_detectors += 1
                 continue
 
             prev_bar, cur_bar = bars[-2], bars[-1]
-            # P3-P0-02 / MH-R2-07: 未知周期或缺失时间槽均禁止按单周期收益率计算 PRICE_JUMP
             if tf_delta is None:
                 skipped.append(f"{ex}:{mt}:{sym}:{origin}:price_jump_unsupported_timeframe({tf})")
+                skipped_detectors += 1
             elif prev_bar["event_time"] + tf_delta != cur_bar["event_time"]:
                 skipped.append(
                     f"{ex}:{mt}:{sym}:{origin}:price_jump_slot_gap({prev_bar['event_time'].isoformat()}->{cur_bar['event_time'].isoformat()})"
                 )
+                skipped_detectors += 1
             else:
                 prev_close = Decimal(str(prev_bar["close"])) if prev_bar.get("close") is not None else None
                 cur_close = Decimal(str(cur_bar["close"])) if cur_bar.get("close") is not None else None
                 if prev_close is None or cur_close is None or prev_close <= Decimal("0"):
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:price_jump_missing_or_invalid_close")
+                    skipped_detectors += 1
                 else:
                     evaluated_series += 1
                     ret_abs = abs(cur_close - prev_close) / prev_close
@@ -192,19 +201,28 @@ class DeterministicAnomalyScanner:
                             )
                         )
 
-            # 成交量异常（当前样本严禁进入自身基准）
+            # 成交量异常（当前样本严禁进入自身基准，且基准窗口不得静默跨越缺失时槽）
             prior = bars[:-1]
             if len(prior) < self.thresholds.min_volume_baseline_bars:
                 skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_baseline_insufficient({len(prior)})")
+                skipped_detectors += 1
+            elif tf_delta is None:
+                skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_unsupported_timeframe({tf})")
+                skipped_detectors += 1
+            elif any(bars[i]["event_time"] + tf_delta != bars[i + 1]["event_time"] for i in range(len(bars) - 1)):
+                skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_baseline_slot_gap")
+                skipped_detectors += 1
             else:
                 cur_vol = Decimal(str(cur_bar["volume"])) if cur_bar.get("volume") is not None else None
                 prior_vols = [Decimal(str(r["volume"])) for r in prior if r.get("volume") is not None]
                 if cur_vol is None or len(prior_vols) < len(prior):
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_missing")
+                    skipped_detectors += 1
                 else:
                     avg_vol = sum(prior_vols, Decimal("0")) / Decimal(len(prior_vols))
                     if avg_vol <= Decimal("0"):
                         skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_baseline_zero")
+                        skipped_detectors += 1
                     else:
                         evaluated_series += 1
                         mult = cur_vol / avg_vol
@@ -307,6 +325,13 @@ class DeterministicAnomalyScanner:
                         )
                     )
 
+        total_series = len(ohlcv_groups)
+        if evaluated_series == 0 and not signals:
+            cov_status = "INSUFFICIENT"
+        elif skipped_detectors > 0:
+            cov_status = "PARTIAL"
+        else:
+            cov_status = "FULL"
         return HunterScanResult(
             dataset_version_id=dataset_version_id,
             manifest_digest=manifest_digest,
@@ -314,5 +339,10 @@ class DeterministicAnomalyScanner:
             signals=tuple(signals),
             skipped_reasons=tuple(skipped),
             evaluated_series_count=evaluated_series,
+            series_count=total_series,
+            completed_detectors_count=evaluated_series,
+            skipped_detectors_count=skipped_detectors,
+            quality_rejected_count=0,
+            coverage_status=cov_status,
             insufficient_data=(evaluated_series == 0 and not signals),
         )

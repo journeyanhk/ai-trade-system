@@ -11,13 +11,15 @@ from typing import Any, Callable
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from agents.budget import AIBudgetConflictError, AIBudgetExhaustedError
+from agents.budget import AIBudgetConflictError, AIBudgetExhaustedError, AIBudgetService
 from agents.gateway import (
     AIGateway,
     AILoopLimitExceededError,
     DuplicateIdempotentCallError,
     ProviderBillingUnknownError,
+    ProviderFailedBeforeDispatchError,
 )
+from agents.hunter.eligibility import ResearchDataEligibility
 from agents.hunter.models import AIHypothesisEnvelope, HunterRunReport, ResearchHypothesis
 from agents.hunter.scanner import DeterministicAnomalyScanner
 from agents.hunter.store import HunterRunStore
@@ -52,6 +54,8 @@ class MarketHunterService:
         scanner: DeterministicAnomalyScanner | None = None,
         config_version_id: str | None = None,
         config_hash: str | None = None,
+        session_factory: Callable[[], Any] | None = None,
+        formal_runtime: bool = False,
     ) -> None:
         actor_role = getattr(readonly_view, "_actor_role", None)
         if actor_role != ActorRole.HUNTER_AGENT:
@@ -64,31 +68,45 @@ class MarketHunterService:
         self.scanner = scanner or DeterministicAnomalyScanner()
         self.config_version_id = config_version_id
         self.config_hash = config_hash
+        self._session_factory = session_factory
+        self._formal_runtime = formal_runtime
 
     @classmethod
     def from_runtime(
         cls,
         *,
         platform_data_service: Any,
+        db_mgr: Any,
+        provider: Any,
         actor_identity: str,
-        gateway: AIGateway,
         run_store: HunterRunStore,
-        config_version_id: str,
-        config_hash: str,
         scanner: DeterministicAnomalyScanner | None = None,
     ) -> "MarketHunterService":
-        """正式运行时受控组装入口：通过 PlatformDataService 固定 HUNTER_AGENT 只读视图。"""
+        """R3-A1/A2 正式运行时受控组装入口：强制绑定 ACTIVE 配置快照、HUNTER_AGENT 只读视图与独立事务工厂。"""
+        from core.config_service import ConfigService
+
+        with db_mgr.session() as db:
+            snap = ConfigService.get_active_snapshot(db)
+            if snap is None:
+                raise RuntimeError("ACTIVE_CONFIG_MISSING: 数据库缺少 ACTIVE 配置快照，禁止回退 YAML")
+            bundle = ConfigService.parse_snapshot_bundle(snap)
+            cfg_ver_id = snap.config_version_id
+            cfg_hash = snap.config_hash
+
         ro_view = platform_data_service.create_dataset_research_view(
             actor_identity=actor_identity,
             actor_role=ActorRole.HUNTER_AGENT,
         )
+        gw = AIGateway(provider=provider, budget_cfg=bundle.research.ai_budget)
         return cls(
             readonly_view=ro_view,
-            gateway=gateway,
+            gateway=gw,
             run_store=run_store,
             scanner=scanner,
-            config_version_id=config_version_id,
-            config_hash=config_hash,
+            config_version_id=cfg_ver_id,
+            config_hash=cfg_hash,
+            session_factory=db_mgr.session,
+            formal_runtime=True,
         )
 
     def _persist(self, report: HunterRunReport) -> HunterRunReport:
@@ -101,6 +119,7 @@ class MarketHunterService:
         dataset_version_id: str,
         decision_time: datetime,
         trace_id: str | None = None,
+        logical_task_id: str | None = None,
         timeframe: str = "1h",
         funding_timeframe: str = "8h",
         estimated_cost_usd: Decimal = Decimal("0.05"),
@@ -109,8 +128,25 @@ class MarketHunterService:
         session_factory: Callable[[], Any] | None = None,
         idempotency_key: str | None = None,
     ) -> HunterRunReport:
+        if self._formal_runtime:
+            if db is not None:
+                raise SecurityViolationError("MH-R2-04: 正式运行时禁止传入调用方 db 回退单事务预算路径")
+            if billing_month is not None:
+                raise SecurityViolationError("R3-A2: 正式运行时禁止调用方自行指定 billing_month")
+            eff_billing_month = AIBudgetService.current_billing_month()
+            eff_sf = self._session_factory
+        else:
+            eff_billing_month = billing_month
+            eff_sf = session_factory or self._session_factory
+
         rid = run_id or new_id("hrun")
         tid = trace_id or new_id("tr_hunter")
+        eff_task_id = logical_task_id or rid
+
+        if self.run_store.get_run(rid) is not None:
+            raise ValueError(f"禁止重复运行已存在的 run_id: {rid}")
+
+        eff_idem_key = idempotency_key or (f"hunter:{rid}:{dataset_version_id}" if run_id is not None else None)
 
         def _fail(status: str, err_code: str, reason: str, mf_digest: str = "", syms: tuple[str, ...] = (), sigs: tuple[Any, ...] = (), skipped: tuple[str, ...] = ()) -> HunterRunReport:
             return self._persist(
@@ -132,6 +168,26 @@ class MarketHunterService:
             )
 
         try:
+            summary = self.readonly_view.get_dataset_summary(dataset_version_id)
+            elig = ResearchDataEligibility.evaluate(summary)
+            if not elig.eligible:
+                return self._persist(
+                    HunterRunReport(
+                        run_id=rid,
+                        trace_id=tid,
+                        dataset_version_id=dataset_version_id,
+                        manifest_digest=str(summary.get("manifest_digest") or ""),
+                        decision_time=decision_time,
+                        status="QUALITY_REJECTED",
+                        error_code=elig.reason_code or "QUALITY_REJECTED",
+                        config_version_id=self.config_version_id,
+                        config_hash=self.config_hash,
+                        scanned_symbols=(),
+                        coverage_status="QUALITY_REJECTED",
+                        quality_rejected_count=1,
+                        rejection_reasons=elig.reasons,
+                    )
+                )
             scan = self.scanner.scan(
                 self.readonly_view,
                 dataset_version_id=dataset_version_id,
@@ -157,6 +213,10 @@ class MarketHunterService:
                     config_version_id=self.config_version_id,
                     config_hash=self.config_hash,
                     scanned_symbols=scan.scanned_symbols,
+                    series_count=scan.series_count,
+                    completed_detectors_count=scan.completed_detectors_count,
+                    skipped_detectors_count=scan.skipped_detectors_count,
+                    coverage_status=scan.coverage_status,  # type: ignore[arg-type]
                     skipped_reasons=scan.skipped_reasons,
                 )
             )
@@ -173,6 +233,10 @@ class MarketHunterService:
                     config_version_id=self.config_version_id,
                     config_hash=self.config_hash,
                     scanned_symbols=scan.scanned_symbols,
+                    series_count=scan.series_count,
+                    completed_detectors_count=scan.completed_detectors_count,
+                    skipped_detectors_count=scan.skipped_detectors_count,
+                    coverage_status=scan.coverage_status,  # type: ignore[arg-type]
                     skipped_reasons=scan.skipped_reasons,
                 )
             )
@@ -191,16 +255,17 @@ class MarketHunterService:
             "Never emit order, sizing, or leverage instructions."
         )
         try:
-            if session_factory is not None:
+            if eff_sf is not None:
                 gw_res = self.gateway.call_with_isolated_tx(
-                    session_factory,
+                    eff_sf,
                     task_type="market_hunter_synthesis",
                     trace_id=tid,
+                    logical_task_id=eff_task_id,
                     system_prompt=sys_prompt,
                     user_prompt=json.dumps(user_payload, ensure_ascii=False),
                     estimated_cost_usd=estimated_cost_usd,
-                    billing_month=billing_month,
-                    idempotency_key=idempotency_key,
+                    billing_month=eff_billing_month,
+                    idempotency_key=eff_idem_key,
                 )
             else:
                 if db is None:
@@ -209,11 +274,12 @@ class MarketHunterService:
                     db,
                     task_type="market_hunter_synthesis",
                     trace_id=tid,
+                    logical_task_id=eff_task_id,
                     system_prompt=sys_prompt,
                     user_prompt=json.dumps(user_payload, ensure_ascii=False),
                     estimated_cost_usd=estimated_cost_usd,
-                    billing_month=billing_month,
-                    idempotency_key=idempotency_key,
+                    billing_month=eff_billing_month,
+                    idempotency_key=eff_idem_key,
                 )
         except AIBudgetExhaustedError as exc:
             return _fail("FAILED", "BUDGET_EXHAUSTED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
@@ -223,18 +289,17 @@ class MarketHunterService:
             return _fail("FAILED", "DUPLICATE_DISPATCH", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
         except AILoopLimitExceededError as exc:
             return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
-        except ProviderBillingUnknownError as exc:
-            return _fail("FAILED", "BILLING_UNKNOWN", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
-        except Exception as exc:
-            return _fail("FAILED", "PROVIDER_ERROR", _sanitize_error_message(f"{type(exc).__name__}:{exc}"), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except ProviderFailedBeforeDispatchError as exc:
+            return _fail("FAILED", "PROVIDER_PRE_DISPATCH_ERROR", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except (ProviderBillingUnknownError, Exception) as exc:
+            return _fail("FAILED", "BILLING_UNKNOWN", _sanitize_error_message(f"billing_unknown:{type(exc).__name__}"), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
 
-        # P3-P1-01: 严格 JSON + Pydantic Schema 校验
         try:
             parsed = json.loads(gw_res.content)
             if not isinstance(parsed, dict):
                 raise ValueError("AI JSON 根对象必须为 dict")
             envelope = AIHypothesisEnvelope.model_validate(parsed)
-        except (ValueError, ValidationError, TypeError) as exc:
+        except (ValueError, ValidationError, TypeError):
             return self._persist(
                 HunterRunReport(
                     run_id=rid,
@@ -247,9 +312,13 @@ class MarketHunterService:
                     config_version_id=self.config_version_id,
                     config_hash=self.config_hash,
                     scanned_symbols=scan.scanned_symbols,
+                    series_count=scan.series_count,
+                    completed_detectors_count=scan.completed_detectors_count,
+                    skipped_detectors_count=scan.skipped_detectors_count,
+                    coverage_status=scan.coverage_status,  # type: ignore[arg-type]
                     skipped_reasons=scan.skipped_reasons,
                     signals=scan.signals,
-                    rejection_reasons=(f"invalid_ai_output:{exc}",),
+                    rejection_reasons=("invalid_ai_output:schema_validation_failed",),
                     ai_usage_id=gw_res.usage_id,
                     ai_model_tier=gw_res.model_tier,
                     ai_cost_usd=gw_res.cost_usd,
