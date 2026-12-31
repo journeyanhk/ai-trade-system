@@ -1,17 +1,33 @@
-# PHASE 3 — MARKET HUNTER & UNIFIED AI GATEWAY (R1)
+# PHASE 3 — MARKET HUNTER & UNIFIED AI GATEWAY (R2)
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase3-market-hunter`
-- **R1 唯一固定基线**：`4eb0327ad9f31c8bb5f5fbad410ae82e100e64f3`（CI Run `52686019974`）
+- **R2 唯一固定基线**：`d9d90d89417fd099cca283daa467fba0deef91d1`（CI Run `52689696355`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**PHASE 3 未通过最终独立审批；离线 Mock 验证不等于真实 LLM 验证；研究异常不等于交易信号；保持 `Paper Only`**）
 
-## 一、R1 核心整改摘要
-- **`P3-P0-01`（完整市场系列身份）**：`scanner.py` 按 `(exchange, market_type, symbol, data_type, timeframe, origin_type)` 严格分组；资产池资格保留 `(exchange, market_type, symbol)`，严禁混合 Spot/Perp 或原生/派生。
-- **`P3-P0-02`（连续时槽与缺失语义）**：`PRICE_JUMP` 强制连续两根已完成 K线（缺失槽位跳过）；成交量基准排除当前样本并记录 `baseline_window_start`/`end`/`baseline_sample_count`；`Funding` 仅使用 `SETTLED`，非 `8h` 明确记录 `funding_unsupported_timeframe`；新增 `INSUFFICIENT_DATA` 状态。
-- **`P3-P0-03`（AI 预算完整事务安全）**：全部写入口（`reserve_budget`、`settle_reservation`、`release_reservation`、`record_usage`、`mark_billing_unknown`）统一按 `ai_budget_month_locks -> ai_budget_reservations` 顺序加锁；`AIGateway.call_with_isolated_tx()` 实现三段式独立短事务（不持月份锁等待外部模型网络）；`BILLING_UNKNOWN` 保留预占禁止无条件释放；支持 `idempotency_key`（Alembic 迁移 `b2c3d4e5f608`）防重复计费。
-- **`P3-P1-01/02/03/04`**：严格校验单资产假设证据归属（禁止 BTC 证据冒充 ETH）、`AIHypothesisEnvelope` Pydantic Schema（禁交易字段/禁整数 `evidence_signal_ids`/禁空标题）、统一失败持久化与稳定 `error_code`、受控 `MarketHunterService.from_runtime()` 入口、`HunterRunStore` SHA-256 完整性校验与禁同 `run_id` 覆盖。
+## 一、R2 新增核心整改摘要
+- **`P3-R1-P0-A`（原子幂等派发权）**：`reserve_budget()` 在月份锁事务内校验 `idempotency_key` 与 `request_digest`（Alembic 迁移 `c3d4e5f6a709`）；同一 Key 并发最多一次派发，已 `RELEASED`/`SETTLED`/`RESERVED`/`BILLING_UNKNOWN` 均拒绝复用；不同请求语义抛 `AIBudgetConflictError`。
+- **未分类异常保守计费**：仅 `ProviderFailedBeforeDispatchError` 允许释放预占；`TimeoutError` 及任何未分类异常保守标记 `BILLING_UNKNOWN`。
+- **扫描器与报告加固**：`effective_cutoff = min(decision_time, manifest.research_as_of, manifest.data_cutoff)`；未知 OHLCV 周期拒绝绕过连续性守卫；仅实际完成计算的检测器递增 `evaluated_series_count`（非连续两根 K线返回 `INSUFFICIENT_DATA`）；严禁单假设混用同 symbol 不同 `market_type` 证据；异常信息脱敏（`[REDACTED]`）；旧版 `hunter_runs` 缺列抛 `MIGRATION_REQUIRED`；重开校对 `decision_time` / `created_at` 索引列与正文一致。
 
-## 二、`MH-R1-01`–`MH-R1-30` 验收映射
+## 二、`MH-R2-01`–`MH-R2-12` 回归映射
+
+| 编号 | 语义 | 真实 pytest Node ID | 验证类型 | 结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| MH-R2-01 | 同 Key 双 Gateway 并发最多一次派发 | `tests/test_phase3_r2_acceptance.py::test_mh_r2_01_03_concurrent_same_key_and_conflict` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-02 | 已 `RELEASED` 预占禁直接复用派发 | `tests/test_phase3_r2_regressions.py::test_r2_reg_01_released_idempotency_key_must_be_rejected` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-03 | 同 Key 不同请求语义明确冲突 | `tests/test_phase3_r2_acceptance.py::test_mh_r2_01_03_concurrent_same_key_and_conflict` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-04 | 正式 Hunter 独立 `session_factory` 事务防回滚 | `tests/test_phase3_r2_acceptance.py::test_mh_r1_02_04_14_22_spot_perp_volume_universe_unknown_signal_and_formal_tx` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-05 | 未分类发送后异常（`TimeoutError`）保留预占 | `tests/test_phase3_r2_regressions.py::test_r2_reg_02_unclassified_provider_exception_must_keep_budget_reserved` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-06 | `effective_cutoff` 按 Manifest 截止取 `min` | `tests/test_phase3_r2_regressions.py::test_r2_reg_04_effective_cutoff_must_be_capped_by_manifest_cutoff` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-07 | 未知检测周期禁绕过连续性守卫 | `tests/test_phase3_r2_acceptance.py::test_mh_r2_07_unknown_timeframe_does_not_bypass_continuity_guard` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-08 | 同 symbol 不同 `market_type` 证据混用拒绝 | `tests/test_phase3_r2_regressions.py::test_r2_reg_05_mixed_market_type_evidence_must_be_rejected` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-09 | 异常信息脱敏，报告不留敏感原文 | `tests/test_phase3_r2_acceptance.py::test_mh_r2_09_11_error_sanitization_and_index_column_tamper` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-10 | 旧 `hunter_runs` 缺列抛 `MIGRATION_REQUIRED` | `tests/test_phase3_r2_regressions.py::test_r2_reg_06_legacy_hunter_db_missing_digest_column_requires_migration` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-11 | `decision_time`/`created_at` 索引篡改检出 | `tests/test_phase3_r2_acceptance.py::test_mh_r2_09_11_error_sanitization_and_index_column_tamper` | INTEGRATION_VERIFIED | PASS |
+| MH-R2-12 | 非连续两根 K线返回 `INSUFFICIENT_DATA` | `tests/test_phase3_r2_regressions.py::test_r2_reg_03_non_consecutive_two_bars_must_return_insufficient_data` | INTEGRATION_VERIFIED | PASS |
+
+## 三、`MH-R1-01`–`MH-R1-30` 验收映射
 
 | 编号 | 语义 | 真实 pytest Node ID | 验证类型 | 结果 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -38,7 +54,7 @@
 | MH-R1-21 | PG16 并发预占(30) vs 结算(30) | `tests/test_postgres_integration.py::test_pg_full_lifecycle_migrations_concurrency_and_recovery` | INTEGRATION_VERIFIED | CI 验证中 |
 | MH-R1-22 | 调用方回滚不丢失费用账本 | `tests/test_phase3_r1_acceptance.py::test_mh_r1_22_23_25_gateway_isolated_tx_billing_unknown_and_idempotency` | INTEGRATION_VERIFIED | PASS |
 | MH-R1-23 | `BILLING_UNKNOWN` 不释放预占 | `tests/test_phase3_r1_acceptance.py::test_mh_r1_22_23_25_gateway_isolated_tx_billing_unknown_and_idempotency` | INTEGRATION_VERIFIED | PASS |
-| MH-R1-24 | 三段式独立短事务不持锁等待网络 | `tests/test_phase3_r1_acceptance.py::test_mh_r1_22_23_25_gateway_isolated_tx_billing_unknown_and_idempotency` | INTEGRATION_VERIFIED | PASS |
+| MH-R1-24 | 三段式独立短事务不持锁等待网络（PG16 并发） | `tests/test_postgres_integration.py::test_pg_full_lifecycle_migrations_concurrency_and_recovery` | INTEGRATION_VERIFIED | CI 验证中 |
 | MH-R1-25 | 重复 `idempotency_key` 禁重复计费 | `tests/test_phase3_r1_acceptance.py::test_mh_r1_22_23_25_gateway_isolated_tx_billing_unknown_and_idempotency` | INTEGRATION_VERIFIED | PASS |
 | MH-R1-26 | 修订历史基准改变证据摘要 | `tests/test_phase3_r1_acceptance.py::test_mh_r1_26_29_30_baseline_revision_future_isolation_and_fresh_interpreter` | INTEGRATION_VERIFIED | PASS |
 | MH-R1-27 | SQLite 报告篡改重开检出 | `tests/test_phase3_r1_regressions.py::test_r1_reg_04_sqlite_tampered_report_must_be_detected_on_reopen` | INTEGRATION_VERIFIED | PASS |

@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.2-dev] - 2026-12-31 (PHASE 3 R2 原子幂等派发、保守计费与验收闭环)
+- **`P3-R1-P0-A`**：月份锁内原子校验 `idempotency_key` 与 `request_digest`（Alembic 迁移 `c3d4e5f6a709`）；拒绝复用 `RELEASED` 预占；未分类发送后异常（如 `TimeoutError`）保守标记 `BILLING_UNKNOWN`；PG16 新增 `MH-R1-24` Provider 暂停期间同月并发预占测试。
+- **`scanner`/`store`/`service`**：`effective_cutoff` 取 `min(decision_time, manifest.research_as_of, manifest.data_cutoff)`；未知 OHLCV 周期拒绝绕过连续性；仅实际计算检测器递增 `evaluated_series_count`；拒绝同 symbol 不同 `market_type` 证据混用；敏感异常脱敏；旧 `hunter_runs` 缺列抛 `MIGRATION_REQUIRED`；校验 `decision_time`/`created_at` 索引列；单次全量 **`382 passed, 0 failed, 0 skipped`（`44.41s`，`TOTAL 8579 788 91%`）**。
+
 ## [0.3.1-dev] - 2026-12-30 (PHASE 3 R1 正确性、证据绑定与 AI 预算事务安全整改)
 - **`P3-P0-01/02`**：`agents/hunter/scanner.py` 按完整系列身份分组并保留 `(exchange, market_type, symbol)` 资产池资格；`PRICE_JUMP` 强制连续时槽；排除自身成交量基准并记录窗口与样本数；非 `8h` Funding 明确标记未支持；区分 `INSUFFICIENT_DATA` 与 `NO_ANOMALIES`。
 - **`P3-P0-03`**：`agents/budget.py` 全部写入口统一 `month_lock -> reservation` 锁顺序；新增 `BILLING_UNKNOWN` 保留与 `idempotency_key`（Alembic 迁移 `b2c3d4e5f608`）；`agents/gateway.py` 新增 `call_with_isolated_tx()` 三段式独立短事务；PG16 新增 `reserve-vs-settle` 并发交叉测试。
