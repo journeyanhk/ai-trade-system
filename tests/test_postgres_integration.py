@@ -427,3 +427,126 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
                 assert st_nb.remaining_usd == Decimal("35.00000000")
         finally:
             final_nb_mgr.engine.dispose()
+
+        # 11. MH-R1-22: 正式 from_runtime() Hunter 预算事务独立于调用方未提交业务事务（回滚业务事务不影响 Reservation/Usage）
+        import json as _json
+        import sqlite3 as _sqlite3
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        from sqlalchemy import select as _select
+
+        from agents.hunter import HunterRunStore, MarketHunterService
+        from core.models import AIBudgetReservation, AIBudgetUsage, AuditLog
+        from core.security import DataZone
+        from data.collectors.base import initialize_trusted_data_store
+        from data.collectors.ingestion import MarketIngestionService
+        from data.datasets import DataQualification, DatasetSeriesSpec, DatasetService, DatasetVersionStore
+        from data.service import PlatformDataService
+        from data.storage.duckdb_store import PITQueryMode
+
+        iso_settings = AppSettings(
+            app_env="development", trading_mode="paper", database_url=eph_pg_url,
+            duckdb_path=tmp_path / "pg_iso.duckdb", parquet_root=tmp_path / "pg_iso_pq",
+            log_dir=tmp_path / "pg_iso_logs", config_dir=Path("./config"),
+            admin_api_token="dev_strong_token_123456",
+        )
+        iso_boot, iso_mgr, iso_duck = bootstrap_system(iso_settings)
+        assert iso_boot.active_config is not None
+        initialize_trusted_data_store(iso_duck, config=iso_boot.active_config, actor_role=ActorRole.SYSTEM_CORE, freeze=True)
+        t0_iso = _dt(2026, 12, 1, 0, 0, tzinfo=_tz.utc)
+        ing_iso = MarketIngestionService(iso_duck)
+        for h_i, (c_i, v_i) in enumerate([("90000", "10"), ("90000", "10"), ("96000", "50")]):
+            cf_i = Decimal(c_i)
+            ing_iso.ingest_records(
+                exchange="binance", market_type="perp", symbol="BTCUSDT", data_type="ohlcv", timeframe="1h",
+                records=[{
+                    "source": "offline_fixture", "exchange": "binance", "market_type": "perp", "symbol": "BTCUSDT",
+                    "data_type": "ohlcv", "timeframe": "1h", "event_time": t0_iso + _td(hours=h_i),
+                    "open_time": t0_iso + _td(hours=h_i), "close_time": t0_iso + _td(hours=h_i + 1),
+                    "available_time": t0_iso + _td(hours=h_i + 1), "received_time": t0_iso + _td(hours=h_i + 1, seconds=5),
+                    "availability_basis": "OBSERVED_LIVE", "data_version": "v1", "is_final": True,
+                    "open": cf_i, "high": cf_i + Decimal("50"), "low": cf_i - Decimal("50"),
+                    "close": cf_i, "volume": Decimal(v_i),
+                }],
+            )
+        cutoff_iso = t0_iso + _td(hours=4)
+        vs_iso = DatasetVersionStore(tmp_path / "pg_iso_dsv.sqlite")
+        dsvc_iso = DatasetService(version_store=vs_iso, market_store=iso_duck)
+        dsvc_iso.freeze_dataset(
+            dataset_version_id="dsv_pg_iso", dataset_name="pg_iso", dataset_purpose="mh_r1_22",
+            data_qualification=DataQualification.VERIFIED_PIT, data_zone=DataZone.HISTORICAL_RESEARCH,
+            query_mode=PITQueryMode.OBSERVED_AS_OF, research_as_of=cutoff_iso, data_cutoff=cutoff_iso,
+            window_start=t0_iso, window_end=t0_iso + _td(hours=3),
+            series_specs=[DatasetSeriesSpec("binance", "perp", "BTCUSDT", "ohlcv", "1h")],
+            actor_role=ActorRole.SYSTEM_CORE, actor_identity="sys",
+        )
+        pds_iso = PlatformDataService.initialize_from_runtime(iso_settings, actor_role=ActorRole.SYSTEM_CORE, dataset_service=dsvc_iso)
+        iso_run_store = HunterRunStore(tmp_path / "pg_iso_hunter.sqlite")
+
+        def _iso_handler(model_tier: str, sys_p: str, usr_p: str, max_tokens: int) -> ProviderResponse:
+            sig_id = _json.loads(usr_p)["signals"][0]["signal_id"]
+            return ProviderResponse(
+                content=_json.dumps({
+                    "hypotheses": [{
+                        "symbol": "BTCUSDT", "title": "PG isolated", "rationale": "Sharp move",
+                        "evidence_signal_ids": [sig_id], "confidence_label": "LOW",
+                    }]
+                }),
+                input_tokens=80, output_tokens=30, actual_cost_usd=Decimal("0.03"), latency_ms=12,
+                provider_name="offline_mock",
+            )
+
+        iso_hunter = MarketHunterService.from_runtime(
+            platform_data_service=pds_iso, db_mgr=iso_mgr,
+            provider=OfflineMockProvider(handler=_iso_handler),
+            actor_identity="hunter:pg_iso", run_store=iso_run_store,
+        )
+        biz_mgr = DatabaseManager(eph_pg_url)
+        biz_trace = TraceContext(trace_id="tr_pg_iso_rollback")
+        try:
+            with biz_mgr.SessionLocal() as biz_db:
+                AuditService.append(
+                    biz_db,
+                    event_type="PG_ISO_TEST",
+                    actor_role=ActorRole.SYSTEM_CORE.value,
+                    actor_id="test:pg_iso",
+                    action="UNCOMMITTED_PROBE",
+                    resource_type="test",
+                    resource_id="res_pg_iso_rollback",
+                    trace=biz_trace,
+                )
+                biz_db.flush()
+                # 在调用方业务事务未提交期间，独立连接运行正式 MarketHunterService.from_runtime()
+                rep_iso = iso_hunter.run_once(
+                    dataset_version_id="dsv_pg_iso",
+                    decision_time=cutoff_iso,
+                    run_id="run_pg_iso_22",
+                    trace_id="tr_pg_hunter_22",
+                )
+                assert rep_iso.status == "COMPLETED"
+                biz_db.rollback()
+        finally:
+            biz_mgr.engine.dispose()
+
+        verify_iso_mgr = DatabaseManager(eph_pg_url)
+        try:
+            with verify_iso_mgr.session() as vdb:
+                rolled_back_audit = vdb.execute(
+                    _select(AuditLog).where(AuditLog.resource_id == "res_pg_iso_rollback")
+                ).scalar_one_or_none()
+                assert rolled_back_audit is None
+                usage_iso = vdb.execute(
+                    _select(AIBudgetUsage).where(AIBudgetUsage.usage_id == rep_iso.ai_usage_id)
+                ).scalar_one_or_none()
+                assert usage_iso is not None
+                res_iso = vdb.execute(
+                    _select(AIBudgetReservation).where(AIBudgetReservation.reservation_id == usage_iso.reservation_id)
+                ).scalar_one_or_none()
+                assert res_iso is not None and res_iso.status == "SETTLED"
+        finally:
+            verify_iso_mgr.engine.dispose()
+            iso_mgr.engine.dispose()
+
+        con_iso = _sqlite3.connect(str(iso_run_store.db_path))
+        cs_iso = con_iso.execute("SELECT claim_status FROM hunter_run_claims WHERE run_id = 'run_pg_iso_22'").fetchone()[0]
+        con_iso.close()
+        assert cs_iso == rep_iso.status

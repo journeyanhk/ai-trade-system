@@ -273,7 +273,9 @@ class AIBudgetService:
     ) -> tuple[AIBudgetUsage, BudgetStatus]:
         res = AIBudgetService._load_locked_reservation(db, reservation_id)
         if res.status != "RESERVED":
-            raise AIBudgetStateError(f"仅 RESERVED 状态允许普通结算: {reservation_id} (status={res.status})")
+            raise AIBudgetStateError(
+                f"禁止重复结算或非 RESERVED 状态结算 (仅 RESERVED 状态允许普通结算): {reservation_id} (status={res.status})"
+            )
         return AIBudgetService._settle_locked_reservation(
             db,
             budget_cfg=budget_cfg,
