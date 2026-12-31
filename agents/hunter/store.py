@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agents.hunter.models import HunterRunReport, compute_report_content_digest
+
+_R3_COVERAGE_KEYS = (
+    "series_count",
+    "completed_detectors_count",
+    "skipped_detectors_count",
+    "quality_rejected_count",
+    "coverage_status",
+)
 
 
 class HunterRunStore:
@@ -45,6 +55,65 @@ class HunterRunStore:
                     created_at TEXT NOT NULL
                 )
                 """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hunter_run_claims (
+                    run_id TEXT PRIMARY KEY,
+                    logical_task_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    dataset_version_id TEXT NOT NULL,
+                    decision_time TEXT NOT NULL,
+                    claim_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def claim_run(
+        self,
+        *,
+        run_id: str,
+        logical_task_id: str,
+        trace_id: str,
+        dataset_version_id: str,
+        decision_time: datetime,
+    ) -> None:
+        """R4-A2: 原子申请运行权；重复 run_id 立即拒绝，杜绝并发请求覆盖主报告。"""
+        con = self._connect()
+        try:
+            try:
+                con.execute(
+                    """
+                    INSERT INTO hunter_run_claims (
+                        run_id, logical_task_id, trace_id, dataset_version_id,
+                        decision_time, claim_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'CLAIMED', ?)
+                    """,
+                    (
+                        run_id,
+                        logical_task_id,
+                        trace_id,
+                        dataset_version_id,
+                        decision_time.isoformat(),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+                con.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"禁止重复运行已申请的 run_id: {run_id}") from exc
+        finally:
+            con.close()
+
+    def update_claim_status(self, run_id: str, claim_status: str) -> None:
+        con = self._connect()
+        try:
+            con.execute(
+                "UPDATE hunter_run_claims SET claim_status = ? WHERE run_id = ?",
+                (claim_status, run_id),
             )
             con.commit()
         finally:
@@ -87,6 +156,11 @@ class HunterRunStore:
     @staticmethod
     def _verify_and_parse(row: tuple[str, str, str, str, str, str, str, str, str]) -> HunterRunReport:
         run_id, trace_id, dsv_id, mf_digest, dec_time, status, persisted_digest, report_json, created_at = row
+        raw_obj = json.loads(report_json)
+        if isinstance(raw_obj, dict) and any(k not in raw_obj for k in _R3_COVERAGE_KEYS):
+            raise ValueError(
+                f"MIGRATION_REQUIRED: 检测到 R2 历史报告缺少 R3 覆盖字段 (run_id={run_id})，禁止静默重算或覆盖"
+            )
         rep = HunterRunReport.model_validate_json(report_json)
         expected = compute_report_content_digest(rep)
         if not persisted_digest or persisted_digest != expected or rep.report_content_digest != expected:

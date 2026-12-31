@@ -287,19 +287,26 @@ class AIBudgetService:
         reservation_id: str,
         actor_role: Any,
         confirmed_billed: bool,
-        actual_cost_usd: Decimal = Decimal("0"),
+        actual_cost_usd: Decimal | None = None,
         input_tokens: int = 0,
         output_tokens: int = 0,
         latency_ms: int = 0,
     ) -> BudgetStatus:
-        """A5: 仅允许受信任管理角色对 BILLING_UNKNOWN 预占执行正式对账结算或释放。"""
+        """A5 / R4-C: 仅允许受信任管理角色对 BILLING_UNKNOWN 预占执行正式对账结算或释放。"""
         from core.security import ActorRole, SecurityViolationError
 
         if actor_role not in {ActorRole.SYSTEM_CORE, ActorRole.HUMAN_ADMIN}:
             raise SecurityViolationError(
                 f"无权对 BILLING_UNKNOWN 预占执行对账操作: role={actor_role!r}"
             )
+        res = AIBudgetService._load_locked_reservation(db, reservation_id)
+        if res.status != "BILLING_UNKNOWN":
+            raise AIBudgetStateError(
+                f"仅 BILLING_UNKNOWN 状态可执行对账: {reservation_id} (status={res.status})"
+            )
         if confirmed_billed:
+            if actual_cost_usd is None:
+                raise AIBudgetStateError("确认已收费时必须显式提供 actual_cost_usd，禁止默认 0")
             _, st = AIBudgetService.settle_reservation(
                 db,
                 budget_cfg=budget_cfg,
@@ -311,12 +318,10 @@ class AIBudgetService:
                 outcome="RECONCILED_BILLED",
             )
             return st
-        return AIBudgetService.release_reservation(
-            db,
-            budget_cfg=budget_cfg,
-            reservation_id=reservation_id,
-            allow_unknown_release=True,
-        )
+        res.status = "RELEASED"
+        res.updated_at = utc_now()
+        db.flush()
+        return AIBudgetService.get_status(db, budget_cfg, res.billing_month)
 
     @staticmethod
     def release_reservation(
@@ -324,12 +329,10 @@ class AIBudgetService:
         *,
         budget_cfg: AIBudgetConfig,
         reservation_id: str,
-        allow_unknown_release: bool = False,
     ) -> BudgetStatus:
+        """R4-C: 普通释放入口仅允许释放 RESERVED 预占；严禁通过公开布尔参数释放 BILLING_UNKNOWN。"""
         res = AIBudgetService._load_locked_reservation(db, reservation_id)
-        if res.status == "BILLING_UNKNOWN" and not allow_unknown_release:
-            raise AIBudgetStateError(f"BILLING_UNKNOWN 预占未对账前禁止无条件释放: {reservation_id}")
-        if res.status not in {"RESERVED", "BILLING_UNKNOWN"}:
+        if res.status != "RESERVED":
             raise AIBudgetStateError(f"仅 RESERVED 状态可释放: {reservation_id} (status={res.status})")
         res.status = "RELEASED"
         res.updated_at = utc_now()

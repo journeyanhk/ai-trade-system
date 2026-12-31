@@ -263,8 +263,10 @@ class DeterministicAnomalyScanner:
                             )
 
         # Funding Rate 极端值检测（仅支持明确配置的 8h SETTLED 记录）
+        f_groups: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
         if funding_timeframe != self.thresholds.supported_funding_timeframe:
             skipped.append(f"funding_unsupported_timeframe:{funding_timeframe}")
+            skipped_detectors += 1
         else:
             all_funding = readonly_view.query_dataset_as_of(
                 dataset_version_id=dataset_version_id,
@@ -272,7 +274,6 @@ class DeterministicAnomalyScanner:
                 data_type="funding_rate",
                 timeframe=funding_timeframe,
             )
-            f_groups: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
             for r in all_funding:
                 ex = str(r.get("exchange") or "binance").strip().lower()
                 mt = str(r.get("market_type") or "perp").strip().lower()
@@ -290,6 +291,7 @@ class DeterministicAnomalyScanner:
                 rate_val = Decimal(str(latest_f["funding_rate"])) if latest_f.get("funding_rate") is not None else None
                 if rate_val is None:
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:funding_rate_missing")
+                    skipped_detectors += 1
                     continue
                 evaluated_series += 1
                 if abs(rate_val) >= self.thresholds.funding_abs_threshold:
@@ -325,7 +327,7 @@ class DeterministicAnomalyScanner:
                         )
                     )
 
-        total_series = len(ohlcv_groups)
+        total_series = len(ohlcv_groups) + len(f_groups)
         if evaluated_series == 0 and not signals:
             cov_status = "INSUFFICIENT"
         elif skipped_detectors > 0:

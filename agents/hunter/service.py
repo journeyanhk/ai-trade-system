@@ -143,13 +143,46 @@ class MarketHunterService:
         tid = trace_id or new_id("tr_hunter")
         eff_task_id = logical_task_id or rid
 
-        if self.run_store.get_run(rid) is not None:
-            raise ValueError(f"禁止重复运行已存在的 run_id: {rid}")
+        # R4-A2: 原子申请运行权（仅胜者允许扫描、调用 Provider 与写主报告，杜绝并发覆盖）
+        self.run_store.claim_run(
+            run_id=rid,
+            logical_task_id=eff_task_id,
+            trace_id=tid,
+            dataset_version_id=dataset_version_id,
+            decision_time=decision_time,
+        )
 
-        eff_idem_key = idempotency_key or (f"hunter:{rid}:{dataset_version_id}" if run_id is not None else None)
+        # R4-A1: 即使未显式传入 run_id/idempotency_key，只要提供了 logical_task_id 也强制绑定稳定幂等 Key
+        eff_idem_key = idempotency_key or (
+            f"hunter_task:{logical_task_id}:{dataset_version_id}"
+            if logical_task_id is not None
+            else (f"hunter:{rid}:{dataset_version_id}" if run_id is not None else None)
+        )
 
-        def _fail(status: str, err_code: str, reason: str, mf_digest: str = "", syms: tuple[str, ...] = (), sigs: tuple[Any, ...] = (), skipped: tuple[str, ...] = ()) -> HunterRunReport:
-            return self._persist(
+        def _persist_terminal(report: HunterRunReport) -> HunterRunReport:
+            saved = self._persist(report)
+            self.run_store.update_claim_status(rid, saved.status)
+            return saved
+
+        def _cov(scan_obj: Any | None) -> dict[str, Any]:
+            if scan_obj is None:
+                return {
+                    "series_count": 0,
+                    "completed_detectors_count": 0,
+                    "skipped_detectors_count": 0,
+                    "quality_rejected_count": 0,
+                    "coverage_status": "INSUFFICIENT",
+                }
+            return {
+                "series_count": scan_obj.series_count,
+                "completed_detectors_count": scan_obj.completed_detectors_count,
+                "skipped_detectors_count": scan_obj.skipped_detectors_count,
+                "quality_rejected_count": scan_obj.quality_rejected_count,
+                "coverage_status": scan_obj.coverage_status,
+            }
+
+        def _fail(status: str, err_code: str, reason: str, mf_digest: str = "", syms: tuple[str, ...] = (), sigs: tuple[Any, ...] = (), skipped: tuple[str, ...] = (), scan_obj: Any | None = None) -> HunterRunReport:
+            return _persist_terminal(
                 HunterRunReport(
                     run_id=rid,
                     trace_id=tid,
@@ -164,6 +197,7 @@ class MarketHunterService:
                     skipped_reasons=skipped,
                     signals=sigs,
                     rejection_reasons=(reason,),
+                    **_cov(scan_obj),
                 )
             )
 
@@ -282,17 +316,17 @@ class MarketHunterService:
                     idempotency_key=eff_idem_key,
                 )
         except AIBudgetExhaustedError as exc:
-            return _fail("FAILED", "BUDGET_EXHAUSTED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "BUDGET_EXHAUSTED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
         except AIBudgetConflictError as exc:
-            return _fail("FAILED", "IDEMPOTENCY_CONFLICT", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "IDEMPOTENCY_CONFLICT", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
         except DuplicateIdempotentCallError as exc:
-            return _fail("FAILED", "DUPLICATE_DISPATCH", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "DUPLICATE_DISPATCH", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
         except AILoopLimitExceededError as exc:
-            return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
         except ProviderFailedBeforeDispatchError as exc:
-            return _fail("FAILED", "PROVIDER_PRE_DISPATCH_ERROR", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "PROVIDER_PRE_DISPATCH_ERROR", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
         except (ProviderBillingUnknownError, Exception) as exc:
-            return _fail("FAILED", "BILLING_UNKNOWN", _sanitize_error_message(f"billing_unknown:{type(exc).__name__}"), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "BILLING_UNKNOWN", _sanitize_error_message(f"billing_unknown:{type(exc).__name__}"), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons, scan)
 
         try:
             parsed = json.loads(gw_res.content)
@@ -378,7 +412,7 @@ class MarketHunterService:
 
         status = "COMPLETED" if hypotheses else "REJECTED"
         err_code = None if hypotheses else "ALL_HYPOTHESES_REJECTED"
-        return self._persist(
+        return _persist_terminal(
             HunterRunReport(
                 run_id=rid,
                 trace_id=tid,
@@ -397,5 +431,6 @@ class MarketHunterService:
                 ai_usage_id=gw_res.usage_id,
                 ai_model_tier=gw_res.model_tier,
                 ai_cost_usd=gw_res.cost_usd,
+                **_cov(scan),
             )
         )
