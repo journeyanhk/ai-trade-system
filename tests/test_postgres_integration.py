@@ -365,3 +365,65 @@ def test_pg_full_lifecycle_migrations_concurrency_and_recovery(tmp_path: Path):
                 assert st_mix.remaining_usd == Decimal("20.00000000")
         finally:
             check_mgr.engine.dispose()
+
+        # 10. MH-R1-24: Provider 调用期间不得长期持有月份行锁（独立 PG 连接在 Provider 暂停期间完成同月预占 COMMIT）
+        nb_month = "2099-08"
+        in_provider = threading.Event()
+        release_provider = threading.Event()
+        nb_errors: list[Exception] = []
+
+        from agents.gateway import AIGateway, OfflineMockProvider, ProviderResponse
+
+        def _slow_provider(*a):
+            in_provider.set()
+            assert release_provider.wait(timeout=15), "provider release timed out"
+            return ProviderResponse('{"hypotheses":[]}', 50, 20, Decimal("5.00"), 10)
+
+        gw_nb = AIGateway(provider=OfflineMockProvider(handler=_slow_provider), budget_cfg=budget_cfg)
+
+        def _caller_a() -> None:
+            m = DatabaseManager(eph_pg_url)
+            try:
+                gw_nb.call_with_isolated_tx(
+                    m.session,
+                    task_type="simple_task", trace_id="tr_pg_nb_a",
+                    system_prompt="s", user_prompt="u", estimated_cost_usd=Decimal("5.00"),
+                    billing_month=nb_month, idempotency_key="idem_pg_nb_a",
+                )
+            except Exception as exc:
+                nb_errors.append(exc)
+            finally:
+                m.engine.dispose()
+
+        th_a = threading.Thread(target=_caller_a)
+        th_a.start()
+        assert in_provider.wait(timeout=10), "caller A did not reach provider"
+        # 在 Provider 尚未返回时，独立连接必须成功完成同月 $10 预占并 COMMIT（证明无长持月份行锁）
+        other_mgr = DatabaseManager(eph_pg_url)
+        try:
+            with other_mgr.session() as other_db:
+                r_b, _ = AIBudgetService.reserve_budget(
+                    other_db,
+                    budget_cfg=budget_cfg,
+                    task_type="pg_nb_b",
+                    model_tier="low_cost_fast",
+                    estimated_cost_usd=Decimal("10.00"),
+                    trace_id="tr_pg_nb_b",
+                    billing_month=nb_month,
+                )
+                assert r_b.status == "RESERVED"
+        finally:
+            other_mgr.engine.dispose()
+        release_provider.set()
+        th_a.join(timeout=15)
+        assert not th_a.is_alive()
+        assert not nb_errors
+        final_nb_mgr = DatabaseManager(eph_pg_url)
+        try:
+            with final_nb_mgr.session() as db:
+                st_nb = AIBudgetService.get_status(db, budget_cfg, nb_month)
+                assert st_nb.spent_usd == Decimal("5.00000000")
+                assert st_nb.reserved_usd == Decimal("10.00000000")
+                assert st_nb.remaining_usd == Decimal("35.00000000")
+        finally:
+            final_nb_mgr.engine.dispose()
