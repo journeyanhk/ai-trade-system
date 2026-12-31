@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable
@@ -10,13 +11,33 @@ from typing import Any, Callable
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from agents.budget import AIBudgetExhaustedError
-from agents.gateway import AIGateway, AILoopLimitExceededError, ProviderBillingUnknownError
+from agents.budget import AIBudgetConflictError, AIBudgetExhaustedError
+from agents.gateway import (
+    AIGateway,
+    AILoopLimitExceededError,
+    DuplicateIdempotentCallError,
+    ProviderBillingUnknownError,
+)
 from agents.hunter.models import AIHypothesisEnvelope, HunterRunReport, ResearchHypothesis
 from agents.hunter.scanner import DeterministicAnomalyScanner
 from agents.hunter.store import HunterRunStore
 from core.security import ActorRole, SecurityViolationError
 from core.types import new_id
+
+_SECRET_PATTERNS = [
+    re.compile(r"(?i)(sk-[a-z0-9_-]{6,})"),
+    re.compile(r"(?i)(bearer\s+[a-z0-9._-]+)"),
+    re.compile(r"(?i)(postgresql(\+[a-z0-9]+)?://\S+)"),
+    re.compile(r"(?i)(password\s*=\s*\S+)"),
+    re.compile(r"(/Users/\S+|/home/\S+|/private/\S+)"),
+]
+
+
+def _sanitize_error_message(msg: str) -> str:
+    out = str(msg)
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out[:240]
 
 
 class MarketHunterService:
@@ -119,9 +140,9 @@ class MarketHunterService:
                 funding_timeframe=funding_timeframe,
             )
         except SecurityViolationError as exc:
-            return _fail("FAILED", "PERMISSION_DENIED", str(exc))
+            return _fail("FAILED", "PERMISSION_DENIED", _sanitize_error_message(str(exc)))
         except Exception as exc:
-            return _fail("FAILED", "SCAN_ERROR", f"{type(exc).__name__}:{exc}")
+            return _fail("FAILED", "SCAN_ERROR", _sanitize_error_message(f"{type(exc).__name__}:{exc}"))
 
         if scan.insufficient_data:
             return self._persist(
@@ -195,13 +216,17 @@ class MarketHunterService:
                     idempotency_key=idempotency_key,
                 )
         except AIBudgetExhaustedError as exc:
-            return _fail("FAILED", "BUDGET_EXHAUSTED", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "BUDGET_EXHAUSTED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except AIBudgetConflictError as exc:
+            return _fail("FAILED", "IDEMPOTENCY_CONFLICT", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+        except DuplicateIdempotentCallError as exc:
+            return _fail("FAILED", "DUPLICATE_DISPATCH", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
         except AILoopLimitExceededError as exc:
-            return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "LOOP_LIMIT_EXCEEDED", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
         except ProviderBillingUnknownError as exc:
-            return _fail("FAILED", "BILLING_UNKNOWN", str(exc), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "BILLING_UNKNOWN", _sanitize_error_message(str(exc)), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
         except Exception as exc:
-            return _fail("FAILED", "PROVIDER_ERROR", f"{type(exc).__name__}:{exc}", scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
+            return _fail("FAILED", "PROVIDER_ERROR", _sanitize_error_message(f"{type(exc).__name__}:{exc}"), scan.manifest_digest, scan.scanned_symbols, scan.signals, scan.skipped_reasons)
 
         # P3-P1-01: 严格 JSON + Pydantic Schema 校验
         try:
@@ -258,13 +283,22 @@ class MarketHunterService:
                 ev_sigs.append(sig)
             if bad_ev or not ev_sigs:
                 continue
+            # MH-R2-08: 所有引用证据必须属于同一 (exchange, market_type, symbol)，禁止混用 spot 与 perp
+            ex_set = {s.exchange for s in ev_sigs}
+            mt_set = {s.market_type for s in ev_sigs}
+            if len(ex_set) > 1 or len(mt_set) > 1:
+                rejections.append(f"hyp[{idx}]:mixed_market_evidence_forbidden:{sorted(ex_set)}:{sorted(mt_set)}")
+                continue
+            if draft.exchange and next(iter(ex_set)) != draft.exchange.lower():
+                rejections.append(f"hyp[{idx}]:exchange_mismatch:{next(iter(ex_set))}->{draft.exchange}")
+                continue
             hypotheses.append(
                 ResearchHypothesis(
                     hypothesis_id=new_id("hyp"),
                     dataset_version_id=scan.dataset_version_id,
                     manifest_digest=scan.manifest_digest,
-                    exchange=ev_sigs[0].exchange,
-                    market_type=ev_sigs[0].market_type,
+                    exchange=next(iter(ex_set)),
+                    market_type=next(iter(mt_set)),
                     symbol=sym,
                     title=draft.title,
                     rationale=draft.rationale,

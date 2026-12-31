@@ -244,7 +244,7 @@ def test_mh_r1_22_23_25_gateway_isolated_tx_billing_unknown_and_idempotency(tmp_
     with pytest.raises(DuplicateIdempotentCallError):
         gw.call_with_isolated_tx(
             mgr.session,
-            task_type="simple_task", trace_id="tr_iso_2",
+            task_type="simple_task", trace_id="tr_iso",
             system_prompt="s", user_prompt="u", estimated_cost_usd=Decimal("12.00"),
             billing_month="2099-09", idempotency_key="idem_key_1",
         )

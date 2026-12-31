@@ -1047,6 +1047,8 @@ class ReadOnlyResearchDataView:
             "data_qualification": rec.data_qualification.value,
             "data_zone": rec.data_zone.value,
             "query_mode": rec.query_mode,
+            "research_as_of": rec.research_as_of,
+            "data_cutoff": rec.data_cutoff,
             "manifest_digest": rec.manifest_digest,
             "asset_universe_version_id": rec.asset_universe_version_id,
             "quality_report_ids": list(rec.quality_report_ids),

@@ -90,7 +90,7 @@ def test_r2_reg_01_released_idempotency_key_must_be_rejected(tmp_path: Path) -> 
     gw2 = AIGateway(provider=prov2, budget_cfg=cfg)
     with pytest.raises(DuplicateIdempotentCallError):
         gw2.call_with_isolated_tx(
-            mgr.session, task_type="simple_task", trace_id="tr_rel_2",
+            mgr.session, task_type="simple_task", trace_id="tr_rel_1",
             system_prompt="s", user_prompt="u", estimated_cost_usd=Decimal("5.00"),
             billing_month="2099-10", idempotency_key="idem_rel_1",
         )

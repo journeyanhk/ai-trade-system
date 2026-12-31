@@ -85,6 +85,13 @@ class DeterministicAnomalyScanner:
     ) -> HunterScanResult:
         summary = readonly_view.get_dataset_summary(dataset_version_id)
         manifest_digest = str(summary["manifest_digest"])
+        # MH-R2-06: 真实 PIT effective_cutoff = min(decision_time, manifest.research_as_of, manifest.data_cutoff)
+        cutoff_cands = [decision_time]
+        for k in ("research_as_of", "data_cutoff"):
+            v = summary.get(k)
+            if isinstance(v, datetime):
+                cutoff_cands.append(v)
+        effective_cutoff = min(cutoff_cands)
         skipped: list[str] = []
         signals: list[AnomalySignal] = []
         th_digest = self.thresholds.digest()
@@ -133,10 +140,11 @@ class DeterministicAnomalyScanner:
                 skipped.append(f"{ex}:{mt}:{sym}:{origin}:ohlcv_insufficient_bars({len(bars)})")
                 continue
 
-            evaluated_series += 1
             prev_bar, cur_bar = bars[-2], bars[-1]
-            # P3-P0-02: PRICE_JUMP 必须为连续两根已完成 K线，缺失时间槽禁止按单周期收益率计算
-            if tf_delta is not None and prev_bar["event_time"] + tf_delta != cur_bar["event_time"]:
+            # P3-P0-02 / MH-R2-07: 未知周期或缺失时间槽均禁止按单周期收益率计算 PRICE_JUMP
+            if tf_delta is None:
+                skipped.append(f"{ex}:{mt}:{sym}:{origin}:price_jump_unsupported_timeframe({tf})")
+            elif prev_bar["event_time"] + tf_delta != cur_bar["event_time"]:
                 skipped.append(
                     f"{ex}:{mt}:{sym}:{origin}:price_jump_slot_gap({prev_bar['event_time'].isoformat()}->{cur_bar['event_time'].isoformat()})"
                 )
@@ -146,6 +154,7 @@ class DeterministicAnomalyScanner:
                 if prev_close is None or cur_close is None or prev_close <= Decimal("0"):
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:price_jump_missing_or_invalid_close")
                 else:
+                    evaluated_series += 1
                     ret_abs = abs(cur_close - prev_close) / prev_close
                     if ret_abs >= self.thresholds.price_jump_ratio:
                         src_revs = (str(prev_bar["revision_id"]), str(cur_bar["revision_id"]))
@@ -165,7 +174,7 @@ class DeterministicAnomalyScanner:
                                 anomaly_type="PRICE_JUMP",
                                 event_time=cur_bar["event_time"],
                                 decision_time=decision_time,
-                                effective_cutoff=decision_time,
+                                effective_cutoff=effective_cutoff,
                                 metric_value=ret_abs,
                                 threshold=self.thresholds.price_jump_ratio,
                                 baseline_value=prev_close,
@@ -197,6 +206,7 @@ class DeterministicAnomalyScanner:
                     if avg_vol <= Decimal("0"):
                         skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_baseline_zero")
                     else:
+                        evaluated_series += 1
                         mult = cur_vol / avg_vol
                         if mult >= self.thresholds.volume_surge_multiple:
                             src_revs = tuple(str(r["revision_id"]) for r in bars)
@@ -216,7 +226,7 @@ class DeterministicAnomalyScanner:
                                     anomaly_type="VOLUME_SURGE",
                                     event_time=cur_bar["event_time"],
                                     decision_time=decision_time,
-                                    effective_cutoff=decision_time,
+                                    effective_cutoff=effective_cutoff,
                                     metric_value=mult,
                                     threshold=self.thresholds.volume_surge_multiple,
                                     baseline_value=avg_vol,
@@ -282,7 +292,7 @@ class DeterministicAnomalyScanner:
                             anomaly_type="FUNDING_EXTREME",
                             event_time=latest_f["event_time"],
                             decision_time=decision_time,
-                            effective_cutoff=decision_time,
+                            effective_cutoff=effective_cutoff,
                             metric_value=abs(rate_val),
                             threshold=self.thresholds.funding_abs_threshold,
                             baseline_value=None,

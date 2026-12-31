@@ -24,6 +24,13 @@ class HunterRunStore:
     def _init_schema(self) -> None:
         con = self._connect()
         try:
+            cols_info = con.execute("PRAGMA table_info(hunter_runs)").fetchall()
+            if cols_info:
+                col_names = {r[1] for r in cols_info}
+                if "report_content_digest" not in col_names:
+                    raise ValueError(
+                        "MIGRATION_REQUIRED: 检测到旧版 hunter_runs 缺少 report_content_digest 列，禁止静默清库或覆盖"
+                    )
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS hunter_runs (
@@ -44,8 +51,10 @@ class HunterRunStore:
             con.close()
 
     def save_run(self, report: HunterRunReport) -> HunterRunReport:
-        digest = report.report_content_digest or compute_report_content_digest(report)
-        stamped = report.model_copy(update={"report_content_digest": digest})
+        expected_digest = compute_report_content_digest(report)
+        if report.report_content_digest and report.report_content_digest != expected_digest:
+            raise ValueError("报告自带 report_content_digest 与正文计算结果不一致")
+        stamped = report.model_copy(update={"report_content_digest": expected_digest})
         con = self._connect()
         try:
             try:
@@ -76,8 +85,8 @@ class HunterRunStore:
         return stamped
 
     @staticmethod
-    def _verify_and_parse(row: tuple[str, str, str, str, str, str, str]) -> HunterRunReport:
-        run_id, trace_id, dsv_id, mf_digest, status, persisted_digest, report_json = row
+    def _verify_and_parse(row: tuple[str, str, str, str, str, str, str, str, str]) -> HunterRunReport:
+        run_id, trace_id, dsv_id, mf_digest, dec_time, status, persisted_digest, report_json, created_at = row
         rep = HunterRunReport.model_validate_json(report_json)
         expected = compute_report_content_digest(rep)
         if not persisted_digest or persisted_digest != expected or rep.report_content_digest != expected:
@@ -88,6 +97,8 @@ class HunterRunStore:
             or rep.dataset_version_id != dsv_id
             or rep.manifest_digest != mf_digest
             or rep.status != status
+            or rep.decision_time.isoformat() != dec_time
+            or rep.created_at.isoformat() != created_at
         ):
             raise ValueError(f"hunter_runs 索引列与报告正文不一致: run_id={run_id}")
         return rep
@@ -96,7 +107,7 @@ class HunterRunStore:
         con = self._connect()
         try:
             row = con.execute(
-                "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                "SELECT run_id, trace_id, dataset_version_id, manifest_digest, decision_time, status, report_content_digest, report_json, created_at "
                 "FROM hunter_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
@@ -109,13 +120,13 @@ class HunterRunStore:
         try:
             if dataset_version_id is not None:
                 rows = con.execute(
-                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, decision_time, status, report_content_digest, report_json, created_at "
                     "FROM hunter_runs WHERE dataset_version_id = ? ORDER BY created_at ASC",
                     (dataset_version_id,),
                 ).fetchall()
             else:
                 rows = con.execute(
-                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, status, report_content_digest, report_json "
+                    "SELECT run_id, trace_id, dataset_version_id, manifest_digest, decision_time, status, report_content_digest, report_json, created_at "
                     "FROM hunter_runs ORDER BY created_at ASC"
                 ).fetchall()
             return [self._verify_and_parse(r) for r in rows]
