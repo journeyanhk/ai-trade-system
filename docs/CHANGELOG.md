@@ -1,5 +1,9 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.3-dev] - 2026-12-31 (PHASE 3 R3 可信运行时、研究资格守卫与证据闭环)
+- **工作包 A**：`MarketHunterService.from_runtime()` 绑定数据库 `ACTIVE` 配置快照与固定 `HUNTER_AGENT` 只读视图，正式模式禁传 `db` 与 `billing_month`；分离 `logical_task_id` 与 `trace_id`；Provider 调用前拦截重复 `run_id`；新增 `reconcile_unknown_reservation()` 管理权限守卫；未分类发送后异常报告 `error_code="BILLING_UNKNOWN"`。
+- **工作包 B/C**：新增 `agents/hunter/eligibility.py`（`ResearchDataEligibility`）；成交量基准增加缺失时槽守卫（`volume_baseline_slot_gap`）；`HunterScanResult`/`HunterRunReport` 增加结构化覆盖计数字段与 `coverage_status`；AI `ValidationError` 仅写固定安全说明；单次全量 **`391 passed, 0 failed, 0 skipped`（`42.64s`，`TOTAL 8680 797 91%`）**。
+
 ## [0.3.2-dev] - 2026-12-31 (PHASE 3 R2 原子幂等派发、保守计费与验收闭环)
 - **`P3-R1-P0-A`**：月份锁内原子校验 `idempotency_key` 与 `request_digest`（Alembic 迁移 `c3d4e5f6a709`）；拒绝复用 `RELEASED` 预占；未分类发送后异常（如 `TimeoutError`）保守标记 `BILLING_UNKNOWN`；PG16 新增 `MH-R1-24` Provider 暂停期间同月并发预占测试。
 - **`scanner`/`store`/`service`**：`effective_cutoff` 取 `min(decision_time, manifest.research_as_of, manifest.data_cutoff)`；未知 OHLCV 周期拒绝绕过连续性；仅实际计算检测器递增 `evaluated_series_count`；拒绝同 symbol 不同 `market_type` 证据混用；敏感异常脱敏；旧 `hunter_runs` 缺列抛 `MIGRATION_REQUIRED`；校验 `decision_time`/`created_at` 索引列；单次全量 **`382 passed, 0 failed, 0 skipped`（`44.41s`，`TOTAL 8579 788 91%`）**。

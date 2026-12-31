@@ -1,11 +1,26 @@
-# PHASE 3 — MARKET HUNTER & UNIFIED AI GATEWAY (R2)
+# PHASE 3 — MARKET HUNTER & UNIFIED AI GATEWAY (R3)
 
 - **仓库**：`https://github.com/journeyanhk/ai-trade-system`
 - **分支**：`feature/phase3-market-hunter`
-- **R2 唯一固定基线**：`d9d90d89417fd099cca283daa467fba0deef91d1`（CI Run `52689696355`）
+- **R3 唯一固定基线**：`9bc7f8d96ee0b0e5b4576af56293ba4ee3f30b54`（CI Run `52885702480`）
 - **状态**：`IMPLEMENTATION_SUBMITTED` / `INDEPENDENT_REVIEW_PENDING`（**PHASE 3 未通过最终独立审批；离线 Mock 验证不等于真实 LLM 验证；研究异常不等于交易信号；保持 `Paper Only`**）
 
-## 一、R2 新增核心整改摘要
+## 一、R3 三大工作包整改摘要
+- **工作包 A（正式可信运行时）**：`MarketHunterService.from_runtime()` 强制从数据库 `ConfigService.get_active_snapshot()` 加载唯一 `ACTIVE` 配置快照（缺失 Fail-Closed 禁回退 YAML）、绑定固定 `HUNTER_AGENT` 只读视图与独立 `session_factory`；正式模式禁传入 `db`（`MH-R2-04`）与 `billing_month`（`R3-A2`）；分离 `logical_task_id` 与 `trace_id`（`R3-A3`）；调用 Provider 前拦截重复 `run_id`（`R3-A4`）；新增 `AIBudgetService.reconcile_unknown_reservation()` 仅允许管理角色对账释放 `BILLING_UNKNOWN`（`R3-A5`）；未分类异常报告 `error_code="BILLING_UNKNOWN"`。
+- **工作包 B（正式 `ResearchDataEligibility`）**：新增 `agents/hunter/eligibility.py`，在扫描与 AI 调用前校验 `FROZEN`、`VERIFIED_PIT`、`query_mode` 与非封存区域；成交量基准新增缺失时槽守卫（`volume_baseline_slot_gap`）；`HunterScanResult`/`HunterRunReport` 显式区分 `series_count`、`completed_detectors_count`、`skipped_detectors_count`、`quality_rejected_count`、`coverage_status`（`FULL`/`PARTIAL`/`INSUFFICIENT`/`QUALITY_REJECTED`）。
+- **工作包 C（脱敏与回归证据）**：AI 输出 `ValidationError` 仅写入固定安全说明 `"invalid_ai_output:schema_validation_failed"`（不持久化任何原始输入片段）；补齐双市场均合格成交量独立计算（`Spot=4x`, `Perp=5x`）与 `decision_time`/`created_at` 单独篡改检出。
+
+## 二、R3 新增与升级映射（完整保留 42 项原始编号）
+- `R3-A1/A2` / `MH-R1-19/20/22` / `MH-R2-04`：`tests/test_phase3_r3_acceptance.py::test_r3_a1_a2_from_runtime_binds_active_config_and_forbids_db_and_month`、`test_r3_a2_missing_active_config_fails_closed`
+- `R3-A3` / `MH-R1-25`：`tests/test_phase3_r3_regressions.py::test_r3_reg_02_same_logical_task_different_trace_id_must_dedup`
+- `R3-A4`：`tests/test_phase3_r3_regressions.py::test_r3_reg_01_duplicate_run_id_must_not_invoke_provider_twice`
+- `R3-A5`：`tests/test_phase3_r3_acceptance.py::test_r3_a5_reconcile_unknown_reservation_requires_admin_role`
+- `R3-B1`：`tests/test_phase3_r3_acceptance.py::test_r3_b1_eligibility_rejects_disallowed_qualification`
+- `R3-B3`：`tests/test_phase3_r3_regressions.py::test_r3_reg_03_volume_baseline_missing_slot_must_not_emit_normal_surge`
+- `R3-C1` / `MH-R2-09`：`tests/test_phase3_r3_regressions.py::test_r3_reg_04_ai_validation_error_must_not_persist_raw_input_secret`
+- `MH-R1-02` / `MH-R2-11` / `MH-R2-12`：`tests/test_phase3_r3_acceptance.py::test_r3_c2_dual_eligible_spot_perp_volumes_and_separate_index_tamper`
+
+## 三、R2 历史记录（基线 `d9d90d8`）
 - **`P3-R1-P0-A`（原子幂等派发权）**：`reserve_budget()` 在月份锁事务内校验 `idempotency_key` 与 `request_digest`（Alembic 迁移 `c3d4e5f6a709`）；同一 Key 并发最多一次派发，已 `RELEASED`/`SETTLED`/`RESERVED`/`BILLING_UNKNOWN` 均拒绝复用；不同请求语义抛 `AIBudgetConflictError`。
 - **未分类异常保守计费**：仅 `ProviderFailedBeforeDispatchError` 允许释放预占；`TimeoutError` 及任何未分类异常保守标记 `BILLING_UNKNOWN`。
 - **扫描器与报告加固**：`effective_cutoff = min(decision_time, manifest.research_as_of, manifest.data_cutoff)`；未知 OHLCV 周期拒绝绕过连续性守卫；仅实际完成计算的检测器递增 `evaluated_series_count`（非连续两根 K线返回 `INSUFFICIENT_DATA`）；严禁单假设混用同 symbol 不同 `market_type` 证据；异常信息脱敏（`[REDACTED]`）；旧版 `hunter_runs` 缺列抛 `MIGRATION_REQUIRED`；重开校对 `decision_time` / `created_at` 索引列与正文一致。

@@ -1,5 +1,15 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 3 R3 — 可信运行时、研究资格守卫与证据闭环
+
+- **分支**：`feature/phase3-market-hunter`（基线 `9bc7f8d96ee0b0e5b4576af56293ba4ee3f30b54`）
+- **前置失败回归**：`tests/test_phase3_r3_regressions.py`（修复前 `3 failed, 1 passed in 0.99s` → 修复后 `4 passed`）
+- **专项验收**：`tests/test_phase3_r3_acceptance.py`（`5 passed in 0.87s`）
+- **单次全量非 PG 测试**：**`391 passed, 0 failed, 0 skipped`**（`42.64s`，`105 warnings`）
+- **总覆盖率**：**`TOTAL 8680 797 91%`**
+
+---
+
 ## PHASE 3 R2 — 研究资格、原子幂等派发与验收闭环
 
 - **分支**：`feature/phase3-market-hunter`（基线 `d9d90d89417fd099cca283daa467fba0deef91d1`）
