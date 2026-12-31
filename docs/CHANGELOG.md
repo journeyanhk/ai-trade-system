@@ -1,5 +1,10 @@
 # CHANGELOG.md — 变更日志
 
+## [0.3.5-dev] - 2026-12-31 (PHASE 3 R5 正式幂等身份、原子终态提交与严格结算收口)
+- **`agents/hunter/service.py` & `store.py`**：正式 `from_runtime()` 拒绝调用方传入 `idempotency_key` 并强制派生稳定任务幂等 Key；`claim_run()` 在 `BEGIN IMMEDIATE` 内同时检查 `hunter_run_claims` 与历史 `hunter_runs`；新增原子 `finalize_claimed_run()` 并将全部终态分支统一收口。
+- **`agents/hunter/scanner.py` & `budget.py`**：解耦 `evaluated_series_count` 与 `completed_detectors_count`；新增相对 `decision_time` 的 `max_funding_age_seconds=86400` 陈旧 Funding 守卫；抽取私有 `_settle_locked_reservation()`，普通 `settle_reservation()` 严格拒绝非 `RESERVED`（含 `BILLING_UNKNOWN` 及 `0` 金额）。
+- **测试与文档**：新增 `tests/test_phase3_r5_regressions.py`、`tests/test_phase3_r5_acceptance.py` 及 PG16 `MH-R1-22`；更新 `PHASE3_MARKET_HUNTER.md` 42 行矩阵（`MH-R1-09`/`MH-R1-10` 诚实标为 `PARTIAL`）；单次全量 **`410 passed, 0 failed, 0 skipped`（`43.38s`）**。
+
 ## [0.3.4-dev] - 2026-12-31 (PHASE 3 R4 原子运行权、受控对账与覆盖统计闭环)
 - **`agents/hunter/store.py` & `service.py`**：新增 `hunter_run_claims` 原子运行权申请（并发同 `run_id` 不覆写主报告）；无显式 Key 时以 `logical_task_id` 自动派生稳定幂等 Key；统一通过 `_cov(scan)` 向全部终态传递真实覆盖统计。
 - **`agents/budget.py` & `scanner.py`**：移除公开 `allow_unknown_release` 布尔绕过；`reconcile_unknown_reservation()` 严格校验 `BILLING_UNKNOWN` 与显式 `actual_cost_usd`；Funding 计入 `series_count` 与跳过统计；R2 历史报告缺覆盖字段明确抛 `MIGRATION_REQUIRED`；更新 42 行验收矩阵；单次全量 **`400 passed, 0 failed, 0 skipped`（`43.30s`，`TOTAL 8717 795 91%`）**。

@@ -1,5 +1,15 @@
 # TEST_REPORT.md — 阶段测试与覆盖率报告
 
+## PHASE 3 R5 — 正式幂等身份、原子终态提交、系列计数与严格结算收口
+
+- **分支**：`feature/phase3-market-hunter`（基线 `082f81e76e19e8c2f122f5465fb4a65d3e0954c0`）
+- **前置失败回归**：`tests/test_phase3_r5_regressions.py`（`d43f07d`，修复前 `6 failed, 1 warning in 1.25s` → 修复后 `6 passed`，**红绿 Blob 严格一致**）
+- **专项验收**：`tests/test_phase3_r5_acceptance.py`（`4 passed`：原子回滚、`BILLING_UNKNOWN` 全生命周期、正式并发同 `run_id`、`V2` Funding `F1 -> F2` PIT 隔离）
+- **PG16 新增**：`tests/test_postgres_integration.py` 第 11 节 `MH-R1-22`（由 GitHub Actions CI 执行）
+- **单次全量非 PG 测试**：**`410 passed, 0 failed, 0 skipped`**（`43.38s`，`104 warnings`）
+
+---
+
 ## PHASE 3 R4 — 最终运行时正确性、原子运行权与覆盖统计收口
 
 - **分支**：`feature/phase3-market-hunter`（基线 `5f611bf582e94785fb5557a6aeed52efe4c9049c`）
