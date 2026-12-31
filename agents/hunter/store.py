@@ -82,9 +82,17 @@ class HunterRunStore:
         dataset_version_id: str,
         decision_time: datetime,
     ) -> None:
-        """R4-A2: 原子申请运行权；重复 run_id 立即拒绝，杜绝并发请求覆盖主报告。"""
+        """R4-A2 / R5-A3: 原子申请运行权；同时校验 hunter_run_claims 与历史 hunter_runs，杜绝并发覆盖与历史报告重跑。"""
         con = self._connect()
         try:
+            con.execute("BEGIN IMMEDIATE")
+            existing_run = con.execute(
+                "SELECT 1 FROM hunter_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if existing_run is not None:
+                con.execute("ROLLBACK")
+                raise ValueError(f"禁止重复运行已存在历史报告的 run_id: {run_id}")
             try:
                 con.execute(
                     """
@@ -102,11 +110,63 @@ class HunterRunStore:
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )
-                con.commit()
+                con.execute("COMMIT")
             except sqlite3.IntegrityError as exc:
+                con.execute("ROLLBACK")
                 raise ValueError(f"禁止重复运行已申请的 run_id: {run_id}") from exc
         finally:
             con.close()
+
+    def finalize_claimed_run(self, report: HunterRunReport) -> HunterRunReport:
+        """R5-A2: 单一 BEGIN IMMEDIATE 事务内原子写入不可变 hunter_runs 并更新 claim_status，任一步失败整体回滚。"""
+        expected_digest = compute_report_content_digest(report)
+        if report.report_content_digest and report.report_content_digest != expected_digest:
+            raise ValueError("报告自带 report_content_digest 与正文计算结果不一致")
+        stamped = report.model_copy(update={"report_content_digest": expected_digest})
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                claim_row = con.execute(
+                    "SELECT claim_status FROM hunter_run_claims WHERE run_id = ?",
+                    (stamped.run_id,),
+                ).fetchone()
+                if claim_row is None or claim_row[0] != "CLAIMED":
+                    raise ValueError(
+                        f"运行权状态无效，禁止提交报告: run_id={stamped.run_id}, claim_status={claim_row[0] if claim_row else None}"
+                    )
+                con.execute(
+                    """
+                    INSERT INTO hunter_runs (
+                        run_id, trace_id, dataset_version_id, manifest_digest,
+                        decision_time, status, report_content_digest, report_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stamped.run_id,
+                        stamped.trace_id,
+                        stamped.dataset_version_id,
+                        stamped.manifest_digest,
+                        stamped.decision_time.isoformat(),
+                        stamped.status,
+                        stamped.report_content_digest,
+                        stamped.model_dump_json(),
+                        stamped.created_at.isoformat(),
+                    ),
+                )
+                cur = con.execute(
+                    "UPDATE hunter_run_claims SET claim_status = ? WHERE run_id = ? AND claim_status = 'CLAIMED'",
+                    (stamped.status, stamped.run_id),
+                )
+                if cur.rowcount != 1:
+                    raise ValueError(f"更新 claim_status 失败 (rowcount={cur.rowcount}): run_id={stamped.run_id}")
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+        return stamped
 
     def update_claim_status(self, run_id: str, claim_status: str) -> None:
         con = self._connect()

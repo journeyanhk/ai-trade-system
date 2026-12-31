@@ -225,11 +225,11 @@ class AIBudgetService:
         return res
 
     @staticmethod
-    def settle_reservation(
+    def _settle_locked_reservation(
         db: Session,
         *,
         budget_cfg: AIBudgetConfig,
-        reservation_id: str,
+        res: AIBudgetReservation,
         actual_cost_usd: Decimal,
         input_tokens: int,
         output_tokens: int,
@@ -239,11 +239,6 @@ class AIBudgetService:
         actual = _validate_non_negative_amount(actual_cost_usd, field_name="actual_cost_usd", allow_zero=True)
         if input_tokens < 0 or output_tokens < 0 or latency_ms < 0:
             raise AIBudgetStateError("token 数量与耗时不能为负数")
-
-        res = AIBudgetService._load_locked_reservation(db, reservation_id)
-        if res.status not in {"RESERVED", "BILLING_UNKNOWN"}:
-            raise AIBudgetStateError(f"禁止重复结算或结算已释放预占: {reservation_id} (status={res.status})")
-
         res.status = "SETTLED"
         res.updated_at = utc_now()
         usage = AIBudgetUsage(
@@ -263,6 +258,32 @@ class AIBudgetService:
         db.add(usage)
         db.flush()
         return usage, AIBudgetService.get_status(db, budget_cfg, res.billing_month)
+
+    @staticmethod
+    def settle_reservation(
+        db: Session,
+        *,
+        budget_cfg: AIBudgetConfig,
+        reservation_id: str,
+        actual_cost_usd: Decimal,
+        input_tokens: int,
+        output_tokens: int,
+        latency_ms: int,
+        outcome: str,
+    ) -> tuple[AIBudgetUsage, BudgetStatus]:
+        res = AIBudgetService._load_locked_reservation(db, reservation_id)
+        if res.status != "RESERVED":
+            raise AIBudgetStateError(f"仅 RESERVED 状态允许普通结算: {reservation_id} (status={res.status})")
+        return AIBudgetService._settle_locked_reservation(
+            db,
+            budget_cfg=budget_cfg,
+            res=res,
+            actual_cost_usd=actual_cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            latency_ms=latency_ms,
+            outcome=outcome,
+        )
 
     @staticmethod
     def mark_billing_unknown(
@@ -307,10 +328,10 @@ class AIBudgetService:
         if confirmed_billed:
             if actual_cost_usd is None:
                 raise AIBudgetStateError("确认已收费时必须显式提供 actual_cost_usd，禁止默认 0")
-            _, st = AIBudgetService.settle_reservation(
+            _, st = AIBudgetService._settle_locked_reservation(
                 db,
                 budget_cfg=budget_cfg,
-                reservation_id=reservation_id,
+                res=res,
                 actual_cost_usd=actual_cost_usd,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,

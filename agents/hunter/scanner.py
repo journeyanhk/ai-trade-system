@@ -39,6 +39,7 @@ class HunterScanThresholds:
     funding_abs_threshold: Decimal = Decimal("0.0005") # 5 bps 资金费率绝对值
     min_volume_baseline_bars: int = 2
     supported_funding_timeframe: str = "8h"
+    max_funding_age_seconds: int = 86400
 
     def digest(self) -> str:
         return canonical_sha256(
@@ -48,6 +49,7 @@ class HunterScanThresholds:
                 "funding_abs_threshold": str(self.funding_abs_threshold),
                 "min_volume_baseline_bars": self.min_volume_baseline_bars,
                 "supported_funding_timeframe": self.supported_funding_timeframe,
+                "max_funding_age_seconds": self.max_funding_age_seconds,
             }
         )
 
@@ -134,7 +136,8 @@ class DeterministicAnomalyScanner:
             key = (ex, mt, sym, "ohlcv", timeframe, _row_origin(r))
             ohlcv_groups[key].append(r)
 
-        evaluated_series = 0
+        evaluated_series_keys: set[tuple[str, str, str, str, str, str]] = set()
+        completed_detectors = 0
         skipped_detectors = 0
         scanned_symbols: set[str] = set()
 
@@ -163,7 +166,8 @@ class DeterministicAnomalyScanner:
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:price_jump_missing_or_invalid_close")
                     skipped_detectors += 1
                 else:
-                    evaluated_series += 1
+                    completed_detectors += 1
+                    evaluated_series_keys.add(skey)
                     ret_abs = abs(cur_close - prev_close) / prev_close
                     if ret_abs >= self.thresholds.price_jump_ratio:
                         src_revs = (str(prev_bar["revision_id"]), str(cur_bar["revision_id"]))
@@ -224,7 +228,8 @@ class DeterministicAnomalyScanner:
                         skipped.append(f"{ex}:{mt}:{sym}:{origin}:volume_baseline_zero")
                         skipped_detectors += 1
                     else:
-                        evaluated_series += 1
+                        completed_detectors += 1
+                        evaluated_series_keys.add(skey)
                         mult = cur_vol / avg_vol
                         if mult >= self.thresholds.volume_surge_multiple:
                             src_revs = tuple(str(r["revision_id"]) for r in bars)
@@ -293,7 +298,15 @@ class DeterministicAnomalyScanner:
                     skipped.append(f"{ex}:{mt}:{sym}:{origin}:funding_rate_missing")
                     skipped_detectors += 1
                     continue
-                evaluated_series += 1
+                age_seconds = (decision_time - latest_f["event_time"]).total_seconds()
+                if age_seconds > self.thresholds.max_funding_age_seconds:
+                    skipped.append(
+                        f"{ex}:{mt}:{sym}:{origin}:funding_stale({int(age_seconds)}s>{self.thresholds.max_funding_age_seconds}s)"
+                    )
+                    skipped_detectors += 1
+                    continue
+                completed_detectors += 1
+                evaluated_series_keys.add(skey)
                 if abs(rate_val) >= self.thresholds.funding_abs_threshold:
                     src_revs = (str(latest_f["revision_id"]),)
                     src_hashes = (str(latest_f["content_hash"]),)
@@ -328,7 +341,7 @@ class DeterministicAnomalyScanner:
                     )
 
         total_series = len(ohlcv_groups) + len(f_groups)
-        if evaluated_series == 0 and not signals:
+        if completed_detectors == 0 and not signals:
             cov_status = "INSUFFICIENT"
         elif skipped_detectors > 0:
             cov_status = "PARTIAL"
@@ -340,11 +353,11 @@ class DeterministicAnomalyScanner:
             scanned_symbols=tuple(sorted(scanned_symbols)),
             signals=tuple(signals),
             skipped_reasons=tuple(skipped),
-            evaluated_series_count=evaluated_series,
+            evaluated_series_count=len(evaluated_series_keys),
             series_count=total_series,
-            completed_detectors_count=evaluated_series,
+            completed_detectors_count=completed_detectors,
             skipped_detectors_count=skipped_detectors,
             quality_rejected_count=0,
             coverage_status=cov_status,
-            insufficient_data=(evaluated_series == 0 and not signals),
+            insufficient_data=(completed_detectors == 0 and not signals),
         )

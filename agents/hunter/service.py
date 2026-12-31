@@ -133,6 +133,8 @@ class MarketHunterService:
                 raise SecurityViolationError("MH-R2-04: 正式运行时禁止传入调用方 db 回退单事务预算路径")
             if billing_month is not None:
                 raise SecurityViolationError("R3-A2: 正式运行时禁止调用方自行指定 billing_month")
+            if idempotency_key is not None:
+                raise SecurityViolationError("R5-A1: 正式运行时禁止调用方自行指定 idempotency_key")
             eff_billing_month = AIBudgetService.current_billing_month()
             eff_sf = self._session_factory
         else:
@@ -143,7 +145,7 @@ class MarketHunterService:
         tid = trace_id or new_id("tr_hunter")
         eff_task_id = logical_task_id or rid
 
-        # R4-A2: 原子申请运行权（仅胜者允许扫描、调用 Provider 与写主报告，杜绝并发覆盖）
+        # R4-A2 / R5-A3: 原子申请运行权（仅胜者允许扫描、调用 Provider 与写主报告，杜绝并发覆盖与历史报告重跑）
         self.run_store.claim_run(
             run_id=rid,
             logical_task_id=eff_task_id,
@@ -152,17 +154,18 @@ class MarketHunterService:
             decision_time=decision_time,
         )
 
-        # R4-A1: 即使未显式传入 run_id/idempotency_key，只要提供了 logical_task_id 也强制绑定稳定幂等 Key
-        eff_idem_key = idempotency_key or (
-            f"hunter_task:{logical_task_id}:{dataset_version_id}"
-            if logical_task_id is not None
-            else (f"hunter:{rid}:{dataset_version_id}" if run_id is not None else None)
-        )
+        # R5-A1: 正式运行时强制由受信任的 eff_task_id + dataset_version_id 派生稳定幂等 Key，禁止为 None
+        if self._formal_runtime:
+            eff_idem_key: str | None = f"hunter_task:{eff_task_id}:{dataset_version_id}"
+        else:
+            eff_idem_key = idempotency_key or (
+                f"hunter_task:{logical_task_id}:{dataset_version_id}"
+                if logical_task_id is not None
+                else (f"hunter:{rid}:{dataset_version_id}" if run_id is not None else None)
+            )
 
         def _persist_terminal(report: HunterRunReport) -> HunterRunReport:
-            saved = self._persist(report)
-            self.run_store.update_claim_status(rid, saved.status)
-            return saved
+            return self.run_store.finalize_claimed_run(report)
 
         def _cov(scan_obj: Any | None) -> dict[str, Any]:
             if scan_obj is None:
@@ -205,7 +208,7 @@ class MarketHunterService:
             summary = self.readonly_view.get_dataset_summary(dataset_version_id)
             elig = ResearchDataEligibility.evaluate(summary)
             if not elig.eligible:
-                return self._persist(
+                return _persist_terminal(
                     HunterRunReport(
                         run_id=rid,
                         trace_id=tid,
@@ -235,7 +238,7 @@ class MarketHunterService:
             return _fail("FAILED", "SCAN_ERROR", _sanitize_error_message(f"{type(exc).__name__}:{exc}"))
 
         if scan.insufficient_data:
-            return self._persist(
+            return _persist_terminal(
                 HunterRunReport(
                     run_id=rid,
                     trace_id=tid,
@@ -256,7 +259,7 @@ class MarketHunterService:
             )
 
         if not scan.signals:
-            return self._persist(
+            return _persist_terminal(
                 HunterRunReport(
                     run_id=rid,
                     trace_id=tid,
@@ -334,7 +337,7 @@ class MarketHunterService:
                 raise ValueError("AI JSON 根对象必须为 dict")
             envelope = AIHypothesisEnvelope.model_validate(parsed)
         except (ValueError, ValidationError, TypeError):
-            return self._persist(
+            return _persist_terminal(
                 HunterRunReport(
                     run_id=rid,
                     trace_id=tid,
