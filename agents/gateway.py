@@ -3,17 +3,46 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Protocol
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from agents.budget import AIBudgetExhaustedError, AIBudgetService, BudgetStatus
+from agents.budget import (
+    AIBudgetConflictError,
+    AIBudgetDuplicateDispatchError,
+    AIBudgetExhaustedError,
+    AIBudgetService,
+    BudgetStatus,
+)
 from core.config_schema import AIBudgetConfig
 from core.types import quantize_money
+
+
+def compute_request_digest(
+    *,
+    task_type: str,
+    logical_task_id: str,
+    model_tier: str,
+    max_tokens: int,
+    system_prompt: str,
+    user_prompt: str,
+) -> str:
+    payload = {
+        "task_type": task_type,
+        "logical_task_id": logical_task_id,
+        "model_tier": model_tier,
+        "max_tokens": max_tokens,
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class AILoopLimitExceededError(RuntimeError):
@@ -163,29 +192,37 @@ class AIGateway:
         billing_month: str | None = None,
         idempotency_key: str | None = None,
     ) -> GatewayCallResult:
-        """P3-P0-03 三段式独立事务调用（不持月份锁等待外部模型网络）。"""
+        """P3-P0-03 / P3-R1-P0-A 三段式独立事务调用：月份锁内原子申请幂等派发权，不持锁等待网络，未分类异常保守标记 BILLING_UNKNOWN。"""
         self._consume_task_quota(trace_id)
         model_tier = self.resolve_model_tier(task_type)
+        req_digest = compute_request_digest(
+            task_type=task_type,
+            logical_task_id=trace_id,
+            model_tier=model_tier,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
 
-        with session_factory() as db1:
-            if idempotency_key is not None:
-                prev = AIBudgetService.get_reservation_by_idempotency_key(db1, idempotency_key)
-                if prev is not None and prev.status in {"RESERVED", "BILLING_UNKNOWN", "SETTLED"}:
-                    raise DuplicateIdempotentCallError(
-                        f"idempotency_key={idempotency_key!r} 已存在 (status={prev.status})，禁止重复计费调用"
-                    )
-            res, st_after_res = AIBudgetService.reserve_budget(
-                db1,
-                budget_cfg=self.budget_cfg,
-                task_type=task_type,
-                model_tier=model_tier,
-                estimated_cost_usd=estimated_cost_usd,
-                trace_id=trace_id,
-                billing_month=billing_month,
-                idempotency_key=idempotency_key,
-            )
-            res_id = res.reservation_id
-            warn_on_res = st_after_res.state == "WARNING"
+        try:
+            with session_factory() as db1:
+                res, st_after_res = AIBudgetService.reserve_budget(
+                    db1,
+                    budget_cfg=self.budget_cfg,
+                    task_type=task_type,
+                    model_tier=model_tier,
+                    estimated_cost_usd=estimated_cost_usd,
+                    trace_id=trace_id,
+                    billing_month=billing_month,
+                    idempotency_key=idempotency_key,
+                    request_digest=req_digest,
+                )
+                res_id = res.reservation_id
+                warn_on_res = st_after_res.state == "WARNING"
+        except AIBudgetDuplicateDispatchError as exc:
+            raise DuplicateIdempotentCallError(str(exc)) from exc
+        except IntegrityError as exc:
+            raise DuplicateIdempotentCallError(f"并发重复 idempotency_key={idempotency_key!r}") from exc
 
         t_start = time.monotonic()
         try:
@@ -195,13 +232,14 @@ class AIGateway:
                 user_prompt=user_prompt,
                 max_tokens=max_tokens,
             )
-        except ProviderBillingUnknownError:
-            with session_factory() as db2:
-                AIBudgetService.mark_billing_unknown(db2, budget_cfg=self.budget_cfg, reservation_id=res_id)
-            raise
-        except Exception:
+        except ProviderFailedBeforeDispatchError:
             with session_factory() as db2:
                 AIBudgetService.release_reservation(db2, budget_cfg=self.budget_cfg, reservation_id=res_id)
+            raise
+        except Exception:
+            # P3-R2: ProviderBillingUnknownError / TimeoutError / 任何未分类发送后异常均保守标记 BILLING_UNKNOWN
+            with session_factory() as db2:
+                AIBudgetService.mark_billing_unknown(db2, budget_cfg=self.budget_cfg, reservation_id=res_id)
             raise
 
         latency_ms = resp.latency_ms if resp.latency_ms >= 0 else int((time.monotonic() - t_start) * 1000)
@@ -254,22 +292,30 @@ class AIGateway:
     ) -> GatewayCallResult:
         self._consume_task_quota(trace_id)
         model_tier = self.resolve_model_tier(task_type)
-        if idempotency_key is not None:
-            prev = AIBudgetService.get_reservation_by_idempotency_key(db, idempotency_key)
-            if prev is not None and prev.status in {"RESERVED", "BILLING_UNKNOWN", "SETTLED"}:
-                raise DuplicateIdempotentCallError(
-                    f"idempotency_key={idempotency_key!r} 已存在 (status={prev.status})，禁止重复计费调用"
-                )
-        res, st_after_res = AIBudgetService.reserve_budget(
-            db,
-            budget_cfg=self.budget_cfg,
+        req_digest = compute_request_digest(
             task_type=task_type,
+            logical_task_id=trace_id,
             model_tier=model_tier,
-            estimated_cost_usd=estimated_cost_usd,
-            trace_id=trace_id,
-            billing_month=billing_month,
-            idempotency_key=idempotency_key,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
         )
+        try:
+            res, st_after_res = AIBudgetService.reserve_budget(
+                db,
+                budget_cfg=self.budget_cfg,
+                task_type=task_type,
+                model_tier=model_tier,
+                estimated_cost_usd=estimated_cost_usd,
+                trace_id=trace_id,
+                billing_month=billing_month,
+                idempotency_key=idempotency_key,
+                request_digest=req_digest,
+            )
+        except AIBudgetDuplicateDispatchError as exc:
+            raise DuplicateIdempotentCallError(str(exc)) from exc
+        except IntegrityError as exc:
+            raise DuplicateIdempotentCallError(f"并发重复 idempotency_key={idempotency_key!r}") from exc
         t_start = time.monotonic()
         try:
             resp = self.provider.invoke(
@@ -278,11 +324,11 @@ class AIGateway:
                 user_prompt=user_prompt,
                 max_tokens=max_tokens,
             )
-        except ProviderBillingUnknownError:
-            AIBudgetService.mark_billing_unknown(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
+        except ProviderFailedBeforeDispatchError:
+            AIBudgetService.release_reservation(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
             raise
         except Exception:
-            AIBudgetService.release_reservation(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
+            AIBudgetService.mark_billing_unknown(db, budget_cfg=self.budget_cfg, reservation_id=res.reservation_id)
             raise
 
         latency_ms = resp.latency_ms if resp.latency_ms >= 0 else int((time.monotonic() - t_start) * 1000)

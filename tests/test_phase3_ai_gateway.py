@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from agents.budget import AIBudgetExhaustedError, AIBudgetService
-from agents.gateway import AIGateway, AILoopLimitExceededError, OfflineMockProvider, ProviderResponse
+from agents.gateway import (
+    AIGateway,
+    AILoopLimitExceededError,
+    OfflineMockProvider,
+    ProviderFailedBeforeDispatchError,
+    ProviderResponse,
+)
 from core.config_schema import AIBudgetConfig
 from core.database import DatabaseManager
 from core.models import Base
@@ -72,12 +78,12 @@ def test_gateway_releases_reservation_on_provider_error_and_enforces_loop_limit(
     Base.metadata.create_all(mgr.engine)
 
     def _boom(*args):
-        raise RuntimeError("transient_network_error")
+        raise ProviderFailedBeforeDispatchError("transient_pre_dispatch_error")
 
     gw_err = AIGateway(provider=OfflineMockProvider(handler=_boom), budget_cfg=_cfg(monthly="50.00", max_calls=2))
     month = "2099-04"
     with mgr.session() as db:
-        with pytest.raises(RuntimeError, match="transient_network_error"):
+        with pytest.raises(ProviderFailedBeforeDispatchError, match="transient_pre_dispatch_error"):
             gw_err.call(
                 db, task_type="simple_task", trace_id="t_loop",
                 system_prompt="s", user_prompt="u", estimated_cost_usd=Decimal("10.00"),

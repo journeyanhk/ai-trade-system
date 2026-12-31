@@ -23,6 +23,14 @@ class AIBudgetStateError(ValueError):
     """重复结算、非法状态、BILLING_UNKNOWN 误释放或非法金额。"""
 
 
+class AIBudgetConflictError(ValueError):
+    """同一 idempotency_key 对应不同请求语义（request_digest 冲突）。"""
+
+
+class AIBudgetDuplicateDispatchError(RuntimeError):
+    """同一 idempotency_key 已占用或已释放，禁止直接复用派发。"""
+
+
 @dataclass(frozen=True)
 class BudgetStatus:
     billing_month: str
@@ -158,6 +166,7 @@ class AIBudgetService:
         trace_id: str,
         billing_month: str | None = None,
         idempotency_key: str | None = None,
+        request_digest: str | None = None,
     ) -> tuple[AIBudgetReservation, BudgetStatus]:
         est = _validate_non_negative_amount(estimated_cost_usd, field_name="estimated_cost_usd")
         month = billing_month or AIBudgetService.current_billing_month()
@@ -167,7 +176,13 @@ class AIBudgetService:
         if idempotency_key is not None:
             existing = AIBudgetService.get_reservation_by_idempotency_key(db, idempotency_key)
             if existing is not None:
-                return existing, AIBudgetService.get_status(db, budget_cfg, existing.billing_month)
+                if request_digest is not None and existing.request_digest is not None and existing.request_digest != request_digest:
+                    raise AIBudgetConflictError(
+                        f"idempotency_key={idempotency_key!r} 请求语义冲突: existing={existing.request_digest[:12]} != new={request_digest[:12]}"
+                    )
+                raise AIBudgetDuplicateDispatchError(
+                    f"idempotency_key={idempotency_key!r} 已存在 (status={existing.status})，禁止重复派发或复用已释放预占"
+                )
 
         st = AIBudgetService.get_status(db, budget_cfg, month)
         if st.state == "HARD_STOP" or est > st.remaining_usd:
@@ -185,6 +200,7 @@ class AIBudgetService:
             status="RESERVED",
             trace_id=trace_id,
             idempotency_key=idempotency_key,
+            request_digest=request_digest,
             created_at=now,
             updated_at=now,
         )
